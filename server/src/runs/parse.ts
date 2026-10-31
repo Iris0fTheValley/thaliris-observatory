@@ -23,6 +23,18 @@ function textOf(c: unknown): string {
   return c == null ? '' : JSON.stringify(c);
 }
 
+/** Shrink a raw CLI object kept for the "raw" expander: real claude system events carry tool/command catalogues and
+ *  hook payloads (tens of KB) that would otherwise be persisted and streamed for every run. */
+export function slim(v: unknown, depth = 0): unknown {
+  if (typeof v === 'string') return v.length > 1000 ? `${v.slice(0, 1000)}… [+${v.length - 1000} chars]` : v;
+  if (Array.isArray(v)) return v.length > 8 ? `[${v.length} items]` : v.map((x) => slim(x, depth + 1));
+  if (v && typeof v === 'object') {
+    if (depth > 6) return '[object]';
+    return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, slim(x, depth + 1)]));
+  }
+  return v;
+}
+
 export function normalizeClaude(o: any, facts: StreamFacts): Partial0[] {
   if (!o || typeof o !== 'object') return [{ kind: 'other', raw: o }];
   if (typeof o.session_id === 'string') facts.sessionId = o.session_id;
@@ -30,9 +42,9 @@ export function normalizeClaude(o: any, facts: StreamFacts): Partial0[] {
     case 'system':
       if (o.subtype === 'init') {
         if (typeof o.model === 'string') facts.model = o.model;
-        return [{ kind: 'init', text: `session ${o.session_id ?? '?'} model ${o.model ?? '?'} permissionMode ${o.permissionMode ?? '?'}`, raw: o }];
+        return [{ kind: 'init', text: `session ${o.session_id ?? '?'} model ${o.model ?? '?'} permissionMode ${o.permissionMode ?? '?'}`, raw: slim(o) }];
       }
-      return [{ kind: 'other', text: o.subtype, raw: o }];
+      return [{ kind: 'other', text: o.subtype, raw: slim(o) }];
     case 'assistant': {
       const blocks = Array.isArray(o.message?.content) ? o.message.content : [];
       if (typeof o.message?.model === 'string') facts.model = o.message.model;
@@ -65,7 +77,7 @@ export function normalizeClaude(o: any, facts: StreamFacts): Partial0[] {
       return [{ kind: o.is_error ? 'error' : 'result', text: typeof o.result === 'string' ? o.result : o.subtype, usage: facts.usage, raw: o }];
     }
     default:
-      return [{ kind: 'other', raw: o }];
+      return [{ kind: 'other', text: typeof o.type === 'string' ? o.type : undefined, raw: slim(o) }];
   }
 }
 
@@ -76,6 +88,7 @@ export function normalizeCodex(o: any, facts: StreamFacts): Partial0[] {
     if (typeof o.thread_id === 'string') facts.sessionId = o.thread_id;
     return [{ kind: 'init', text: `thread ${o.thread_id ?? '?'}`, raw: o }];
   }
+  if (type === 'turn.started') return [{ kind: 'other', text: type, raw: o }];
   if (type === 'turn.completed') {
     if (o.usage) {
       const u = fromCodexUsage(o.usage);

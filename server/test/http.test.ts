@@ -223,6 +223,7 @@ test('runs: codex exec --json defaults to the read-only sandbox and parses usage
   assert.equal(argv[i + 1], 'read-only');
   assert.equal(argv[argv.length - 1], '-', 'prompt via stdin');
   assert.ok(argv.includes('--json'));
+  assert.ok(argv.includes('--skip-git-repo-check'), 'real codex refuses non-git cwd without it');
 });
 
 test('runs: dangerous modes and bad input are refused', async () => {

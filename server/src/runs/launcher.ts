@@ -138,7 +138,8 @@ export class RunManager extends EventEmitter {
       return { cmd, args };
     }
     const [cmd, ...pre] = this.rt.config.codexCommand;
-    const args = [...pre, 'exec', '--json', '--sandbox', req.mode, '--cd', req.cwd];
+    // --skip-git-repo-check: the user picked this cwd explicitly; without it codex refuses any non-git/untrusted dir. The sandbox still bounds writes.
+    const args = [...pre, 'exec', '--json', '--skip-git-repo-check', '--sandbox', req.mode, '--cd', req.cwd];
     if (req.model) args.push('--model', req.model);
     args.push('-'); // prompt from stdin
     return { cmd, args };
