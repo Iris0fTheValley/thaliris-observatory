@@ -33,3 +33,4 @@ const shutdown = async () => {
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+process.on('SIGBREAK', shutdown); // Windows Ctrl+Break / console close
