@@ -16,6 +16,16 @@ Desktop) and the **Thaliris** orchestration ledger, side by side.
 Everything stays on your machine: the server binds `127.0.0.1`, reads harness data **read-only**,
 and keeps its own cache in `~/.thaliris-observatory/`.
 
+## 一键启动
+
+双击仓库根目录的 **`Observatory.cmd`**；或先运行一次 `npm run shortcut`，之后双击桌面上的 **Thaliris Observatory** 快捷方式。
+首次运行会自动 `npm install` 并构建界面；之后只在依赖或界面源码（`web/src`、`web/index.html`、`shared/api.ts` 等）变化时才重新安装/构建。
+
+* 服务窗口标题为 “Thaliris Observatory”，窗口里是服务日志；**关闭该窗口即停止服务**。
+* 服务就绪（`/api/health` 应答）后自动用默认浏览器打开 http://127.0.0.1:7842（端口取自 `~/.thaliris-observatory/config.json`）。
+* 已有 Observatory 在运行时，只会再打开浏览器，不会启动第二个实例；端口被其他程序占用时会明确提示。
+* 需要 Node.js 24+，缺少时给出中文提示。`npm run shortcut` 不会覆盖桌面上已有的同名快捷方式。
+
 ## Requirements
 
 Node.js **24+** (uses built-in TypeScript type stripping, `node:sqlite` and zstd). npm. No Docker.
@@ -36,7 +46,8 @@ npm run dev          # API server (watch) + Vite dev server on http://localhost:
 npm run update-prices   # refresh the trimmed LiteLLM price snapshot used for cost estimates
 ```
 
-After pulling UI changes, run `npm run build -w web` (or delete `web/dist`) so `npm start` serves the new build.
+`npm start` and `Observatory.cmd` rebuild `web/dist` automatically when it is missing or older than `web/src`, `web/index.html`,
+`web/package.json` or `shared/api.ts`; `npm run launch` is the one-click flow (install check, already-running detection, open browser) without the `.cmd`.
 
 ## Views
 

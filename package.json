@@ -8,6 +8,8 @@
   "workspaces": ["server", "web"],
   "scripts": {
     "start": "node scripts/start.mjs",
+    "launch": "node scripts/launch.mjs",
+    "shortcut": "node scripts/shortcut.mjs",
     "dev": "node scripts/dev.mjs",
     "server": "npm run start -w server",
     "test": "npm test -w server && npm run typecheck -w web --if-present",
