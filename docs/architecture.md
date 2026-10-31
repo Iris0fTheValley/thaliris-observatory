@@ -62,7 +62,12 @@ Codex session detail (~75 MB rollout, ~9.5k timeline events) parses in ~0.25–0
 
 * **Claude:** one API response is split into one line per content block, each repeating the same
   `usage` → requests are deduplicated by `message.id`. `Usage.input` = uncached input;
-  `cacheWrite` = `cache_creation_input_tokens` (5m/1h split is not priced separately).
+  `cacheWrite` = `cache_creation_input_tokens`; `Usage.cacheWrite1h` (optional) is the subset written to the
+  1-hour cache tier (`cache_creation.ephemeral_1h_input_tokens`), which Claude Code uses by default and
+  bills at 2x input (the 5-minute tier is 1.25x). Pricing the 1h tokens at the 5m rate under-estimated a
+  one-request opus-5-5 run by ~38% (0.196 vs native 0.314); with the split the estimate equals the native
+  `cost-state.totalCostUSD`/`result.total_cost_usd` to the last digit. Transcripts without a `cache_creation`
+  split are priced at the 5m rate (the split is unknown there, so such estimates may still be low).
 * **Codex:** `token_usage_record` (per response, with `thread_id`/`turn_id`) is the usage source; only
   records whose `thread_id` equals the file's thread are counted. Files without any such record fall
   back to deltas of `token_count.info.total_token_usage` (duplicate totals skipped). The two streams
@@ -74,6 +79,14 @@ Codex session detail (~75 MB rollout, ~9.5k timeline events) parses in ~0.25–0
   Long-context tiers (`*_above_<N>k_tokens`) apply when the request's prompt tokens exceed N. A model
   missing from the table yields `usd: null, provenance: 'unknown'`; aggregates over partly-unpriced
   requests stay `estimate` with a `note`.
+  The 1h cache-write rate is `cache_creation_input_token_cost_above_1hr` (tiered variant
+  `..._above_1hr_above_<N>k_tokens`); an Anthropic entry lacking it falls back to 2x input.
+* **Known estimate-vs-native residuals** (the estimate is built only from calls that reach the transcript):
+  calls Claude Code makes but never logs there (e.g. a background haiku title/summary call) appear in the
+  stream `result.modelUsage` / `cost-state.modelUsage` and so in the native total, not in the estimate;
+  server-side tool fees (web search requests) are not priced; `cost-state` is cumulative, written
+  periodically and may lag. This is why `SessionSummary.nativeCost` is exposed next to `cost`; the gap is
+  shown, not hidden or back-filled. The reconciled sample run had no such residual (single opus-5-5 call).
 * **Codex quota** (native): latest `rate_limits` snapshot per `limit_id` across all rollouts; each
   window is labelled from `window_minutes` (300 → `5h`, 10080 → `7d`, else `<n>m`), never from
   primary/secondary. A window whose `resets_at` has passed is returned with `stale: true` and a note.

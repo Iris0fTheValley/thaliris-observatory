@@ -58,21 +58,26 @@ interface Rates {
   in: number;
   out: number;
   read: number;
-  write: number;
+  write: number; // 5-minute cache write
+  write1h: number; // 1-hour cache write
 }
 interface Compiled {
   base: Rates;
   tiers: { above: number; r: Rates }[]; // ascending thresholds (prompt tokens)
 }
 const compiled = new Map<PriceEntry, Compiled>();
-const FIELDS = { in: 'input_cost_per_token', out: 'output_cost_per_token', read: 'cache_read_input_token_cost', write: 'cache_creation_input_token_cost' } as const;
+const FIELDS = { in: 'input_cost_per_token', out: 'output_cost_per_token', read: 'cache_read_input_token_cost', write: 'cache_creation_input_token_cost', write1h: 'cache_creation_input_token_cost_above_1hr' } as const;
 
 function compile(p: PriceEntry): Compiled {
   let c = compiled.get(p);
   if (c) return c;
   const num = (k: string) => (typeof p[k] === 'number' ? (p[k] as number) : undefined);
   const inR = num(FIELDS.in) ?? 0;
-  const base: Rates = { in: inR, out: num(FIELDS.out) ?? 0, read: num(FIELDS.read) ?? inR, write: num(FIELDS.write) ?? inR };
+  const writeR = num(FIELDS.write) ?? inR;
+  // Anthropic 1h cache writes cost 2x input. LiteLLM carries it as `cache_creation_input_token_cost_above_1hr`; when an
+  // Anthropic entry lacks it, fall back to the published 2x-input rule rather than the (cheaper) 5m rate.
+  const write1hDefault = p.litellm_provider === 'anthropic' ? Math.max(writeR, 2 * inR) : writeR;
+  const base: Rates = { in: inR, out: num(FIELDS.out) ?? 0, read: num(FIELDS.read) ?? inR, write: writeR, write1h: num(FIELDS.write1h) ?? write1hDefault };
   const ths = new Set<number>();
   for (const k of Object.keys(p)) {
     const m = /_above_(\d+)k_tokens$/.exec(k);
@@ -83,7 +88,7 @@ function compile(p: PriceEntry): Compiled {
     .map((above) => {
       const k = above / 1000;
       const t = (f: string, d: number) => num(`${f}_above_${k}k_tokens`) ?? d;
-      return { above, r: { in: t(FIELDS.in, base.in), out: t(FIELDS.out, base.out), read: t(FIELDS.read, base.read), write: t(FIELDS.write, base.write) } };
+      return { above, r: { in: t(FIELDS.in, base.in), out: t(FIELDS.out, base.out), read: t(FIELDS.read, base.read), write: t(FIELDS.write, base.write), write1h: t(FIELDS.write1h, base.write1h) } };
     });
   c = { base, tiers };
   compiled.set(p, c);
@@ -91,7 +96,7 @@ function compile(p: PriceEntry): Compiled {
 }
 
 /** Cost of ONE model request. Unknown model → usd null (never 0). Tiered (long-context) rates apply when the
- *  request's prompt tokens exceed a tier threshold. Claude 1h cache-write pricing is not distinguished. */
+ *  request's prompt tokens exceed a tier threshold. `cacheWrite1h` (subset of cacheWrite) is billed at the 1h write rate. */
 export function requestCostUsd(model: string | undefined, u: Usage): number | null {
   const p = priceFor(model);
   if (!p) return null;
@@ -99,7 +104,8 @@ export function requestCostUsd(model: string | undefined, u: Usage): number | nu
   const prompt = promptTokens(u);
   let r = c.base;
   for (const t of c.tiers) if (prompt > t.above) r = t.r;
-  return u.input * r.in + u.output * r.out + u.cacheRead * r.read + u.cacheWrite * r.write;
+  const w1h = Math.min(u.cacheWrite, u.cacheWrite1h ?? 0);
+  return u.input * r.in + u.output * r.out + u.cacheRead * r.read + (u.cacheWrite - w1h) * r.write + w1h * r.write1h;
 }
 
 /** Accumulates request costs; any unpriced request with tokens makes the total unknown-with-note. */

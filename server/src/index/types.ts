@@ -105,4 +105,4 @@ export interface FileEntry {
   error?: string;
 }
 
-export const PARSER_VERSION = 4;
+export const PARSER_VERSION = 5;

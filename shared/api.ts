@@ -17,6 +17,9 @@ export interface Usage {
   input: number;
   cacheRead: number;
   cacheWrite: number;
+  /** (added) Subset of `cacheWrite` written to the 1-hour cache tier (Claude `cache_creation.ephemeral_1h_input_tokens`),
+   *  billed at 2x input instead of the 5-minute 1.25x. Absent/0 = all of `cacheWrite` is the 5-minute tier (or unknown). */
+  cacheWrite1h?: number;
   output: number;
   reasoning?: number;
   total: number;
