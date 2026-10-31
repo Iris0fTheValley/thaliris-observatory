@@ -121,6 +121,8 @@ export function connectEvents(): () => void {
           invalidate(['overview']);
           break;
         case 'index_progress':
+          // while indexing, totals grow: refresh the overview (batched) so first load visibly fills in
+          if (ev.progress.phase !== 'ready') invalidate(['overview']);
           if (ev.progress.phase === 'ready') {
             invalidate(['overview']);
             invalidate(['sessions']);

@@ -140,6 +140,18 @@ Additional query parameters: `/api/sessions` also accepts `status`, `parentId`, 
 `thalirisTaskId`; `/api/usage` accepts `harness`; `/api/quota` accepts `range` (history window);
 `/api/runs/:id/events` honours `Last-Event-ID` / `?after=<seq>`; `GET /api/runs/:id` returns one `RunInfo`.
 
+`GET /api/sessions/:h/:id` (session detail) also accepts, both added for the web UI timeline:
+
+* `filter=chat|tools|reasoning|subagents|errors` — server-side timeline filter. `offset`/`limit` then page over
+  the matching events, `timelineMatched` (added) is their count and `timelineTotal` stays the unfiltered count.
+  A `tool_call` and its `tool_result` stay together (`errors` includes the call of an errored result,
+  `subagents` the result of a spawning call); an unknown filter name matches nothing. Reason: filtering a
+  10k-event session client-side meant downloading every page (~30 MB).
+* `timelineOnly=1` — `children`, `requests` and `toolStats` come back as empty arrays. Used when paging the
+  timeline after the first page; on the largest local session these extras were ~1.2 MB of every 600-event page.
+
+Both are covered by `server/test/http.test.ts` and `server/test/timeline-filter.test.ts`.
+
 `GET /api/runs/options` (added with the web UI) returns `RunOptions`: per harness the modes that
 `POST /api/runs` accepts right now, the default (safe) mode and the dangerous modes, plus
 `allowDangerousRunModes`. It mirrors `RunManager.validate()` so the launch form never offers a mode the
@@ -178,8 +190,9 @@ to keep the bundle small (~135 KB gzip) and the visual language consistent. Type
 
 * **Live updates:** one `EventSource('/api/events')`; events invalidate the affected TanStack queries,
   batched to at most one refetch per key every ~2.5 s (busy sessions emit many events).
-* **Large sessions:** the session timeline is fetched in pages of 600 events (`offset`/`limit`) on demand
-  as you scroll (oldest- or newest-first); a type filter or "加载全部" loads the remaining pages. Tool results
+* **Large sessions:** the session timeline is fetched in pages of 600 events (`offset`/`limit`, `timelineOnly=1`
+  after the first page) on demand as you scroll (oldest- or newest-first). Type filters run on the server
+  (`filter=`), so a filtered view downloads only matching events; "加载全部" is an explicit choice. Tool results
   are folded into their call row when both are loaded. Per-request charts bin to ≤ 220 columns.
 * **Provenance:** `Val`/`CostVal`/`Prov` in `web/src/components/ui.tsx` render 原生 / 估算 / 未知; an
   unknown value renders as 未知, never 0.
@@ -188,4 +201,20 @@ to keep the bundle small (~135 KB gzip) and the visual language consistent. Type
   for state and always paired with an icon or label.
 * **Demo mode** (演示模式) adds `.privacy` to `<html>` and masks every `.sensitive` element (titles,
   prompts, paths, transcript text) — use it before taking screenshots.
+* **Thaliris "now" vs ledger status:** ledger `ACTIVE` only means the task is open. What runs *now* is derived
+  client-side from the task's linked sessions (`thalirisTaskId`, status `live`/`idle`); task lists sort by
+  running → most recent activity (newer of `state.json` mtime and linked-session activity), and ACTIVE tasks with
+  no activity for 24 h are shown as 闲置 (dimmed), not hidden.
+* **Dispatch Gantt ends:** Codex handoff records carry no end time. A bar ends at the ledger end if present;
+  else extends to now only while the linked child session is `live`; else ends at that session's last activity
+  (lighter bar, dashed edge, duration prefixed ≈, tooltip says 估算); with neither, only a start marker (◆) is
+  drawn. A `started`/`running` status without a live session renders as a neutral dashed chip.
+  ([screenshot](screenshots/thaliris-dispatch-dark.jpg), demo mode)
+* **Not yet indexed:** a session URL that answers 404 (fresh run, index still building) shows a pending state
+  and re-polls every 4 s; a run's 对应会话 link waits until the session appears in `/api/sessions`. While the index
+  builds, every view shows a progress banner (files, bytes, %, ETA) and the overview refetches as totals grow.
+* **Command palette:** Ctrl/⌘+K or `/` — jump to views, sessions (live first), Thaliris tasks, runs; toggle
+  theme and demo mode. Titles in results are `.sensitive` like everywhere else.
+* **Flow labels:** per sankey column, larger nodes claim label slots first (≥ 13 px apart); the rest appear on
+  hover. Labels carry a background-coloured halo so they stay readable over bands.
 * No inline scripts (CSP `script-src 'self'`); the token is read from the injected meta tag at request time.

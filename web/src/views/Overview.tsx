@@ -1,11 +1,13 @@
+import { useMemo } from 'react';
 import { Link } from 'wouter';
-import type { Harness, RunInfo, SessionSummary } from '../lib/api.ts';
+import type { Harness, RunInfo, SessionSummary, ThalirisTaskSummary } from '../lib/api.ts';
 import { useOverview, useUsage } from '../lib/api.ts';
-import { ago, baseName, bytes, compact, normRole, ROLE_LABEL, sessionName, trunc } from '../lib/format.ts';
+import { ago, baseName, compact, normRole, ROLE_LABEL, sessionName, trunc } from '../lib/format.ts';
 import { useNow } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
 import { Card, CostVal, Empty, ErrorBox, HarnessTag, Loading, Prov, Sens, Stat, StatusDot, Tok } from '../components/ui.tsx';
-import { Occupancy, QuotaMeter, SessionLink, sessionHref } from '../components/domain.tsx';
+import { Occupancy, QuotaMeter, STALE_MS, SessionLink, sessionHref, taskActivityFrom, taskLastSeen } from '../components/domain.tsx';
+import { LiveCount } from './Thaliris.tsx';
 import { roleColor } from '../lib/colors.ts';
 
 export function OverviewView() {
@@ -20,13 +22,7 @@ export function OverviewView() {
       {!d && !ov.error && <Loading rows={8} />}
       {d && (
         <div className="stack">
-          {d.indexing.phase !== 'ready' && (
-            <div className="callout row">
-              <span className="sdot idle" /> 正在建立索引：{d.indexing.filesDone}/{d.indexing.filesTotal} 文件 · {bytes(d.indexing.bytesDone)} / {bytes(d.indexing.bytesTotal)}。数字会随索引推进而增长。
-            </div>
-          )}
-
-          <Card flush>
+          <Card flush className="ov-kpi">
             <div className="stat-strip">
               <Stat
                 label="运行中"
@@ -70,8 +66,8 @@ export function OverviewView() {
             </div>
           </Card>
 
-          <div className="grid cols-3">
-            <Card className="span-2" title="正在发生" sub={`${d.live.length} 个活跃会话（含空闲）`} actions={<Link href="/sessions" className="small">全部会话 →</Link>} flush>
+          <div className="grid cols-3 ov-now">
+            <Card className="span-2" title="正在发生" sub={`${d.live.filter((s) => s.status === 'live').length} 个运行中 · ${d.live.filter((s) => s.status !== 'live').length} 个空闲`} actions={<Link href="/sessions" className="small">全部会话 →</Link>} flush>
               <LiveBoard live={d.live} now={now} />
             </Card>
             <div className="stack">
@@ -83,8 +79,8 @@ export function OverviewView() {
                   ))}
                 </div>
               </Card>
-              <Card title="Thaliris 进行中" actions={<Link href="/thaliris" className="small">调度 →</Link>} flush>
-                <ActiveTasks tasks={d.thaliris.filter((t) => t.status === 'ACTIVE')} />
+              <Card title="Thaliris 任务" sub="按正在运行 → 最近活动" actions={<Link href="/thaliris" className="small">调度 →</Link>} flush>
+                <ActiveTasks tasks={d.thaliris.filter((t) => t.status === 'ACTIVE')} sessions={d.live.concat(d.recent)} now={now} />
               </Card>
             </div>
           </div>
@@ -153,9 +149,9 @@ function LiveBoard({ live, now }: { live: SessionSummary[]; now: number }) {
   return (
     <div style={{ maxHeight: 520, overflow: 'auto' }}>
       {roots.map((s) => {
-        const ch = kids.get(`${s.harness}:${s.id}`) ?? [];
+        const ch = [...(kids.get(`${s.harness}:${s.id}`) ?? [])].sort((a, b) => rank(a) - rank(b) || b.lastActivityAt.localeCompare(a.lastActivityAt));
         return (
-          <div className="live-card" key={`${s.harness}:${s.id}`}>
+          <div className={`live-card ${s.status === 'live' ? '' : 'idle'}`} key={`${s.harness}:${s.id}`}>
             <div style={{ paddingTop: 4 }}>
               <StatusDot s={s.status} pulse />
             </div>
@@ -173,7 +169,7 @@ function LiveBoard({ live, now }: { live: SessionSummary[]; now: number }) {
                 <Sens>{baseName(s.project)}</Sens>
                 {s.model && <span className="mono">{s.model}</span>}
                 <span>{compact(s.requests)} 请求</span>
-                {s.errors > 0 && <span style={{ color: 'var(--crit-ink)' }}>{s.errors} 错误</span>}
+                {s.errors > 0 && <span style={{ color: 'var(--crit-ink)' }} title="整个会话累计的工具/请求错误数">累计 {s.errors} 错误</span>}
               </div>
             </div>
             <div className="right small muted nowrap" style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
@@ -194,8 +190,11 @@ function LiveBoard({ live, now }: { live: SessionSummary[]; now: number }) {
                   {ch.map((c) => (
                     <div key={c.id} className="row small" style={{ minWidth: 0 }}>
                       <StatusDot s={c.status} pulse />
-                      <i style={{ width: 8, height: 8, borderRadius: 2, background: roleColor(c.agentRole), flex: 'none' }} />
-                      <Link href={sessionHref(c)} className="ellipsis" style={{ maxWidth: 220 }}>
+                      <span className="chip sq" style={{ height: 18, flex: 'none' }} title={c.agentRole ?? '子代理'}>
+                        <i className="dot" style={{ background: roleColor(c.agentRole) }} />
+                        {c.agentRole ? (ROLE_LABEL[normRole(c.agentRole)] ?? normRole(c.agentRole)) : '子代理'}
+                      </span>
+                      <Link href={sessionHref(c)} className="ellipsis" style={{ maxWidth: 200 }}>
                         <Sens>{sessionName(c)}</Sens>
                       </Link>
                       <span className="mono muted ellipsis grow">
@@ -214,24 +213,44 @@ function LiveBoard({ live, now }: { live: SessionSummary[]; now: number }) {
   );
 }
 
-function ActiveTasks({ tasks }: { tasks: { id: string; goal?: string; milestone?: string; counts: { requirements: number; handoffs: number; openObservations: number; unresolvedJudgments: number }; harness?: Harness; updatedAt?: string }[] }) {
+/** Uses the overview's live + 24h sessions only (not all sessions): enough for "running now" and the 24h staleness cut. */
+function ActiveTasks({ tasks, sessions, now }: { tasks: ThalirisTaskSummary[]; sessions: SessionSummary[]; now: number }) {
+  const act = useMemo(() => taskActivityFrom(sessions), [sessions]);
   if (!tasks.length) return <Empty title="没有进行中的 Thaliris 任务" />;
+  const seen = (t: ThalirisTaskSummary) => taskLastSeen(t, act?.get(t.id));
+  const sorted = [...tasks].sort((a, b) => ((act?.get(b.id)?.live ?? 0) > 0 ? 1 : 0) - ((act?.get(a.id)?.live ?? 0) > 0 ? 1 : 0) || (seen(b) ?? '').localeCompare(seen(a) ?? ''));
+  const fresh = sorted.filter((t) => (act?.get(t.id)?.live ?? 0) > 0 || now - Date.parse(seen(t) ?? '1970') <= STALE_MS);
+  const stale = sorted.length - fresh.length;
   return (
-    <div style={{ maxHeight: 300, overflow: 'auto' }}>
-      {tasks.slice(0, 8).map((t) => (
-        <Link key={t.id} href={`/thaliris/${t.id}`} style={{ display: 'block', padding: '9px 14px', borderBottom: '1px solid var(--line)', color: 'inherit', textDecoration: 'none' }}>
-          <div className="ellipsis" style={{ fontWeight: 550 }}>
-            <Sens>{t.goal ?? t.id}</Sens>
-          </div>
-          <div className="row small muted wrap" style={{ gap: 10, marginTop: 2 }}>
-            {t.harness && <HarnessTag h={t.harness} short />}
-            {t.milestone && <span className="ellipsis" style={{ maxWidth: 180 }}><Sens>{t.milestone}</Sens></span>}
-            <span>{t.counts.handoffs} 交接</span>
-            <span>{t.counts.requirements} 需求</span>
-            {t.counts.openObservations > 0 && <span style={{ color: 'var(--warn-ink)' }}>{t.counts.openObservations} 待处理观察</span>}
-          </div>
+    <div style={{ maxHeight: 340, overflow: 'auto' }}>
+      {fresh.length === 0 && <Empty title="24 小时内没有活动的任务">账本中有 {tasks.length} 个 ACTIVE 任务，但都没有近期活动。</Empty>}
+      {fresh.slice(0, 8).map((t) => {
+        const a = act?.get(t.id);
+        return (
+          <Link key={t.id} href={`/thaliris/${t.id}`} className="task-line">
+            <div className="row" style={{ minWidth: 0 }}>
+              <span className="ellipsis grow" style={{ fontWeight: 550 }}>
+                <Sens>{t.goal ?? t.id}</Sens>
+              </span>
+              <LiveCount a={a} />
+            </div>
+            <div className="row small muted wrap" style={{ gap: 10, marginTop: 2 }}>
+              {t.harness && <HarnessTag h={t.harness} short />}
+              <span>{t.counts.handoffs} 交接</span>
+              <span>{t.counts.requirements} 需求</span>
+              {t.counts.openObservations > 0 && <span style={{ color: 'var(--warn-ink)' }}>{t.counts.openObservations} 待处理观察</span>}
+              {t.counts.unresolvedJudgments > 0 && <span style={{ color: 'var(--warn-ink)' }}>{t.counts.unresolvedJudgments} 未决判断</span>}
+              <span className="grow" />
+              <span className="nowrap">{ago(seen(t), now)}</span>
+            </div>
+          </Link>
+        );
+      })}
+      {stale > 0 && (
+        <Link href="/thaliris" className="task-line small muted" style={{ display: 'block' }}>
+          另有 {stale} 个 ACTIVE 任务超过 24 小时没有活动 →
         </Link>
-      ))}
+      )}
     </div>
   );
 }

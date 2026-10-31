@@ -273,6 +273,28 @@ function Sankey({ nodes, links, unit }: { nodes: N[]; links: L[]; unit: string }
     }
   }, [nodes, links, width, height, narrow]);
 
+  // Label collision avoidance: per column, larger nodes claim their label slot first; the rest show on hover.
+  const shown = useMemo(() => {
+    const out = new Set<string>();
+    if (!layout) return out;
+    const byCol = new Map<number, SN[]>();
+    for (const n of layout.nodes) {
+      const k = Math.round(n.x0 ?? 0);
+      byCol.set(k, [...(byCol.get(k) ?? []), n]);
+    }
+    for (const col of byCol.values()) {
+      const placed: number[] = [];
+      for (const n of [...col].sort((a, b) => (b.value ?? 0) - (a.value ?? 0))) {
+        const c = ((n.y0 ?? 0) + (n.y1 ?? 0)) / 2;
+        if (placed.every((p) => Math.abs(p - c) >= 13)) {
+          placed.push(c);
+          out.add(n.id);
+        }
+      }
+    }
+    return out;
+  }, [layout]);
+  const hiddenLabels = layout ? layout.nodes.length - shown.size : 0;
   const path = sankeyLinkHorizontal<N, L>();
   const related = (l: SL) => {
     if (!hover) return true;
@@ -317,14 +339,14 @@ function Sankey({ nodes, links, unit }: { nodes: N[]; links: L[]; unit: string }
                   style={{ cursor: n.href ? 'pointer' : 'default' }}
                 >
                   <rect x={n.x0} y={n.y0} width={(n.x1 ?? 0) - (n.x0 ?? 0)} height={h} rx={2} fill={n.color} />
-                  {!narrow && (
+                  {!narrow && (shown.has(n.id) || hover === n.id) && (
                     <text
                       x={leftSide ? (n.x0 ?? 0) - 6 : (n.x1 ?? 0) + 6}
                       y={((n.y0 ?? 0) + (n.y1 ?? 0)) / 2}
                       dy="0.32em"
                       textAnchor={leftSide ? 'end' : 'start'}
                       className={n.sens ? 'sensitive' : ''}
-                      style={{ fill: 'var(--ink-2)', fontSize: 11 }}
+                      style={{ fill: 'var(--ink-2)', fontSize: 11, paintOrder: 'stroke', stroke: 'var(--panel)', strokeWidth: 3, strokeLinejoin: 'round', pointerEvents: 'none' }}
                     >
                       {label}
                       <tspan style={{ fill: 'var(--ink-4)' }}> {compact(n.value ?? 0)}</tspan>
@@ -337,6 +359,7 @@ function Sankey({ nodes, links, unit }: { nodes: N[]; links: L[]; unit: string }
         </svg>
       )}
       {narrow && <div className="tiny faint">窄屏下隐藏节点标签，悬停/点按节点查看。</div>}
+      {!narrow && hiddenLabels > 0 && <div className="tiny faint">{hiddenLabels} 个小节点的标签为避免重叠而隐藏，悬停节点查看。</div>}
     </div>
   );
 }

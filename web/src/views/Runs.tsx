@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Link, useLocation } from 'wouter';
 import type { Harness, RunInfo, RunStreamEvent } from '../lib/api.ts';
-import { ApiError, queryClient, startRun, stopRun, useRun, useRunOptions, useRuns, useSessions } from '../lib/api.ts';
+import { ApiError, queryClient, startRun, stopRun, useRun, useRunOptions, useRuns, useSessions, useSessionsWhere } from '../lib/api.ts';
 import { ago, clock, compact, duration, fullTime, int, trunc } from '../lib/format.ts';
 import { useNow } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
@@ -249,6 +249,8 @@ export function RunDetailView({ id }: { id: string }) {
   const [open, setOpen] = useState<Set<number>>(new Set());
   const now = useNow(1000);
   const info = r.data;
+  const runSes = useSessionsWhere({ harness: info?.harness, q: info?.sessionId }, !!info?.sessionId);
+  const indexed = info?.sessionId ? runSes.data?.some((x) => x.harness === info.harness && x.id === info.sessionId) : undefined;
 
   useEffect(() => {
     const es = new EventSource(`/api/runs/${encodeURIComponent(id)}/events`);
@@ -360,11 +362,16 @@ export function RunDetailView({ id }: { id: string }) {
             </div>
             <div className="row small muted wrap" style={{ gap: 12 }}>
               <span className="mono sensitive">{info.cwd}</span>
-              {info.sessionId && (
-                <Link href={`/sessions/${info.harness}/${encodeURIComponent(info.sessionId)}`} className="chip accent">
-                  对应会话 →
-                </Link>
-              )}
+              {info.sessionId &&
+                (indexed ? (
+                  <Link href={`/sessions/${info.harness}/${encodeURIComponent(info.sessionId)}`} className="chip accent">
+                    对应会话 →
+                  </Link>
+                ) : (
+                  <span className="chip" style={{ borderStyle: 'dashed' }} title={`会话 ${info.sessionId} 还没有出现在索引中：harness 写出转录文件后会被发现（会话列表每 20 秒左右刷新）`}>
+                    <span className="sdot idle" /> 会话索引中…
+                  </span>
+                ))}
             </div>
             <details>
               <summary className="small muted" style={{ cursor: 'pointer' }}>

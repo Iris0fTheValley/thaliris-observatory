@@ -165,11 +165,15 @@ export async function sessionDetail(ix: Indexer, harness: Harness, id: string, q
   const e = ix.findEntry(harness, id);
   if (!e) return undefined;
   const summary = ix.summarize(e, ix.thaliris);
-  const children = ix.summaries().filter((s) => s.harness === harness && s.parentId === id);
+  // (added) timelineOnly=1: paging requests skip the per-session extras the first page already delivered
+  const timelineOnly = q.get('timelineOnly') === '1';
+  const children = timelineOnly ? [] : ix.summaries().filter((s) => s.harness === harness && s.parentId === id);
   const d = await parsed(ix, e);
   const offset = Math.max(0, Number(q.get('offset') ?? 0) || 0);
   const limit = Math.min(Math.max(Number(q.get('limit') ?? 2000) || 2000, 1), 20000);
-  const timeline = d.timeline.slice(offset, offset + limit);
+  const filter = q.get('filter');
+  const matched = filter && filter !== 'all' ? filterTimeline(d.timeline, filter) : undefined;
+  const timeline = (matched ?? d.timeline).slice(offset, offset + limit);
   const tools = new Map<string, { calls: number; errors: number; ms: number; timed: number }>();
   for (const ev of e.state.toolEvents) {
     const t = tools.get(ev.n) ?? { calls: 0, errors: 0, ms: 0, timed: 0 };
@@ -187,9 +191,37 @@ export async function sessionDetail(ix: Indexer, harness: Harness, id: string, q
     children,
     timeline,
     timelineTotal: d.timeline.length,
-    requests: d.requests.map((r) => ({ requestId: r.id, ts: new Date(r.t).toISOString(), model: r.m, usage: r.u, cost: costOf(r.m, r.u) })),
-    toolStats,
+    ...(matched ? { timelineMatched: matched.length } : {}),
+    requests: timelineOnly ? [] : d.requests.map((r) => ({ requestId: r.id, ts: new Date(r.t).toISOString(), model: r.m, usage: r.u, cost: costOf(r.m, r.u) })),
+    toolStats: timelineOnly ? [] : toolStats,
   };
+}
+
+type TL = SessionDetail['timeline'];
+/** Timeline filters used by the session view (`?filter=`). Paging (offset/limit) applies to the filtered list.
+ *  A tool_call and its tool_result are kept together so the UI can fold them into one row. Unknown names match nothing. */
+export const TIMELINE_FILTERS = ['chat', 'tools', 'reasoning', 'subagents', 'errors'] as const;
+export function filterTimeline(tl: TL, filter: string): TL {
+  switch (filter) {
+    case 'chat':
+      return tl.filter((e) => e.kind === 'user' || e.kind === 'assistant');
+    case 'tools':
+      return tl.filter((e) => e.kind === 'tool_call' || e.kind === 'tool_result');
+    case 'reasoning':
+      return tl.filter((e) => e.kind === 'reasoning');
+    case 'subagents': {
+      const ids = new Set<string>();
+      for (const e of tl) if (e.tool?.childSessionId && e.tool.id) ids.add(e.tool.id);
+      return tl.filter((e) => e.kind === 'subagent_spawn' || e.kind === 'subagent_done' || !!e.tool?.childSessionId || (!!e.tool?.id && ids.has(e.tool.id)));
+    }
+    case 'errors': {
+      const bad = new Set<string>();
+      for (const e of tl) if (e.tool?.isError && e.tool.id) bad.add(e.tool.id);
+      return tl.filter((e) => e.kind === 'error' || !!e.tool?.isError || (e.kind === 'tool_call' && !!e.tool?.id && bad.has(e.tool.id)));
+    }
+    default:
+      return [];
+  }
 }
 
 export async function sessionContext(ix: Indexer, harness: Harness, id: string): Promise<ContextComposition[] | undefined> {

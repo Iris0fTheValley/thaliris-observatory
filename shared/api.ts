@@ -133,11 +133,16 @@ export interface ToolStat {
   harness?: Harness; // (added) set in cross-session stats
 }
 
+/** GET /api/sessions/:h/:id?offset&limit[&filter][&timelineOnly=1]. (added) timelineOnly=1 returns children,
+ *  requests and toolStats as empty arrays (for paging the timeline after the first page). */
 export interface SessionDetail {
   summary: SessionSummary;
   children: SessionSummary[];
   timeline: TimelineEvent[];
   timelineTotal?: number; // (added) total events before pagination
+  /** (added) Only with `?filter=chat|tools|reasoning|subagents|errors`: number of events matching the filter.
+   *  offset/limit then page over the matching events; timelineTotal stays the unfiltered count. */
+  timelineMatched?: number;
   requests: RequestRecord[];
   toolStats: ToolStat[];
 }

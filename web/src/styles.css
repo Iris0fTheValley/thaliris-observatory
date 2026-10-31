@@ -434,6 +434,14 @@ select.input { padding-right: 24px; }
 .gantt-track { position: relative; height: 100%; }
 .gantt-bar { position: absolute; top: 9px; height: 12px; border-radius: 3px; min-width: 3px; }
 .gantt-bar.open { background-image: repeating-linear-gradient(135deg, rgba(255,255,255,0.22) 0 4px, transparent 4px 8px); }
+/* end inferred from the child session's last activity (estimate): lighter, dashed right edge */
+.gantt-bar.est { opacity: 0.55; border-right: 2px dashed var(--ink-3); border-radius: 3px 0 0 3px; }
+/* start known, end unknown: a start marker only — no bar that would pretend the work is still running */
+.gantt-tick { position: absolute; top: 10px; width: 9px; height: 9px; transform: translateX(-4px) rotate(45deg); border-radius: 1px; opacity: 0.7; }
+.gantt-row.quiet { color: var(--ink-3); }
+.gantt-row.quiet .mono { color: var(--ink-3); }
+.tbl tr.dim td { opacity: 0.62; }
+.tbl tr.dim:hover td { opacity: 1; }
 .matrix { border-collapse: separate; border-spacing: 0; }
 .matrix th, .matrix td { border-bottom: 1px solid var(--line); padding: 5px 8px; white-space: nowrap; }
 .matrix th { font-weight: 500; color: var(--ink-3); font-size: 11px; background: var(--panel); position: sticky; top: 0; }
@@ -535,3 +543,66 @@ select.input { padding-right: 24px; }
   .content.flush > * { flex-shrink: 0; }
   .content.flush .tabpanel, .content.flush > .card { min-height: 78vh !important; }
 }
+
+/* ---------------------------------------------------------------- index banner (first load) */
+.index-banner { flex: none; padding: 8px 20px 0; border-bottom: 1px solid var(--line); background: var(--panel); }
+.index-bar { height: 3px; margin: 8px -20px 0; background: var(--grid); overflow: hidden; }
+.index-bar > i { display: block; height: 100%; background: var(--accent); transition: width 0.4s ease-out; }
+@media (prefers-reduced-motion: reduce) { .index-bar > i { transition: none; } }
+
+/* ---------------------------------------------------------------- command palette */
+kbd { font: 10.5px var(--mono); color: var(--ink-3); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; line-height: 15px; }
+.palette-btn {
+  display: flex; align-items: center; gap: 8px; margin: 0 12px 4px; padding: 0 8px; height: 28px;
+  border-radius: 6px; border: 1px solid var(--line-2); background: var(--panel-2); color: var(--ink-3); cursor: pointer; font-size: 12px;
+}
+.palette-btn:hover { color: var(--ink); border-color: var(--ink-4); }
+.palette-btn svg { width: 14px; height: 14px; flex: none; }
+.palette-btn kbd { margin-left: auto; }
+.topbar .palette-top { display: none; }
+.palette-scrim { position: fixed; inset: 0; z-index: 90; background: rgba(0, 0, 0, 0.45); display: flex; justify-content: center; align-items: flex-start; padding: 12vh 16px 16px; }
+.palette { width: min(640px, 100%); max-height: 70vh; display: flex; flex-direction: column; background: var(--raised); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
+.palette-input { display: flex; align-items: center; gap: 10px; padding: 0 14px; height: 46px; border-bottom: 1px solid var(--line); }
+.palette-input svg { width: 16px; height: 16px; color: var(--ink-3); flex: none; }
+.palette-input input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 14px; color: var(--ink); }
+.palette-list { overflow: auto; padding: 4px 0; flex: 1; min-height: 0; }
+.palette-item { display: flex; align-items: center; gap: 10px; padding: 7px 14px; cursor: pointer; min-width: 0; }
+.palette-item.on { background: var(--accent-wash); }
+.palette-kind { flex: none; width: 76px; font-size: 10.5px; color: var(--ink-4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.palette-foot { padding: 6px 14px; border-top: 1px solid var(--line); }
+
+/* ---------------------------------------------------------------- overview */
+.live-card.idle .doing { color: var(--ink-3); background: transparent; }
+.live-card.idle > div:nth-child(2) a { color: color-mix(in srgb, var(--accent-ink) 75%, var(--ink-3)); }
+.task-line { display: block; padding: 9px 14px; border-bottom: 1px solid var(--line); color: inherit; text-decoration: none; }
+.task-line:hover { background: var(--hover); text-decoration: none; }
+.task-line:last-child { border-bottom: 0; }
+
+@media (max-width: 1100px) {
+  .palette-btn { justify-content: center; margin: 0 8px 4px; padding: 0; }
+  .palette-btn kbd { display: none; }
+}
+@media (max-width: 760px) {
+  .topbar .palette-top { display: inline-flex; }
+  .palette-btn { display: none; }
+  .shell.nav-open .palette-btn { display: flex; }
+  .index-banner { padding: 8px 12px 0; }
+  .index-bar { margin: 8px -12px 0; }
+  /* "what is happening now" comes before the totals on a phone */
+  .ov-now { order: -1; }
+  .ov-kpi .stat { padding: 9px 12px; }
+  .ov-kpi .stat .value { font-size: 18px; }
+  .palette-kind { width: 64px; }
+}
+@media (max-width: 1100px) { .palette-btn .label { display: none; } }
+@media (max-width: 760px) { .shell.nav-open .palette-btn .label { display: initial; } }
+@media (max-width: 760px) {
+  /* session header: keep the numbers, drop the footnotes so the timeline is reachable */
+  .sess-head .stat-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .sess-head .stat { padding: 8px 10px; }
+  .sess-head .stat .foot { display: none; }
+  .sess-head .stat .value.sm { font-size: 15px; }
+  .sess-head .stat .label { font-size: 11px; }
+  .sess-head .live-card { padding-bottom: 6px !important; }
+}
+@media (max-width: 760px) { .sess-head .cellbar { width: 44px !important; min-width: 44px !important; } }

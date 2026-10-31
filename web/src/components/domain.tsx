@@ -1,11 +1,54 @@
 // Domain widgets shared by several views.
+import { useMemo } from 'react';
 import { Link } from 'wouter';
 import type { QuotaWindow, SessionSummary } from '../lib/api.ts';
+import { useSessions } from '../lib/api.ts';
 import { compact, duration, fullTime, sessionName, usd } from '../lib/format.ts';
 import { HarnessTag, Prov, Sens } from './ui.tsx';
 import { IconAlert } from './icons.tsx';
 
 export const sessionHref = (s: { harness: string; id: string }) => `/sessions/${s.harness}/${encodeURIComponent(s.id)}`;
+
+export interface TaskActivity {
+  live: number;
+  idle: number;
+  sessions: number;
+  /** Latest lastActivityAt among the task's linked sessions (Controller + handoff children). */
+  lastActivityAt?: string;
+}
+
+/** Ledger status ACTIVE only says the task is open; what is running *now* comes from its linked sessions. */
+export function useTaskActivity(): Map<string, TaskActivity> | undefined {
+  const ss = useSessions();
+  return useMemo(() => (ss.data ? taskActivityFrom(ss.data) : undefined), [ss.data]);
+}
+
+/** Same, from a subset (e.g. the overview's live + recent sessions) to avoid fetching all sessions. */
+export function taskActivityFrom(sessions: SessionSummary[]): Map<string, TaskActivity> {
+  const m = new Map<string, TaskActivity>();
+  const seenKeys = new Set<string>();
+  for (const s of sessions) {
+    const k = `${s.harness}:${s.id}`;
+    if (seenKeys.has(k)) continue;
+    seenKeys.add(k);
+    if (!s.thalirisTaskId) continue;
+    const a = m.get(s.thalirisTaskId) ?? { live: 0, idle: 0, sessions: 0 };
+    a.sessions++;
+    if (s.status === 'live') a.live++;
+    if (s.status === 'idle') a.idle++;
+    if (!a.lastActivityAt || s.lastActivityAt > a.lastActivityAt) a.lastActivityAt = s.lastActivityAt;
+    m.set(s.thalirisTaskId, a);
+  }
+  return m;
+}
+
+/** Most recent sign of life for a task: its state.json mtime or any linked session activity. */
+export function taskLastSeen(t: { updatedAt?: string }, a?: TaskActivity): string | undefined {
+  const xs = [t.updatedAt, a?.lastActivityAt].filter(Boolean) as string[];
+  return xs.length ? xs.sort().at(-1) : undefined;
+}
+
+export const STALE_MS = 24 * 3600_000;
 
 export function SessionLink({ s, className }: { s: SessionSummary; className?: string }) {
   return (

@@ -90,18 +90,35 @@ export const useHealth = () => useQuery({ queryKey: ['health'], queryFn: ({ sign
 export const useSessions = () =>
   useQuery({ queryKey: ['sessions'], queryFn: ({ signal }) => get<SessionSummary[]>('/api/sessions?limit=5000', signal), staleTime: 20_000 });
 
+/** A filtered slice of /api/sessions (server-side filters), so detail views do not refetch all ~1 MB of sessions
+ *  on every live update. Shares the ['sessions'] key prefix, so SSE invalidation still refreshes it. */
+export const useSessionsWhere = (where: Record<string, string | undefined>, enabled = true) =>
+  useQuery({
+    queryKey: ['sessions', 'where', where],
+    queryFn: ({ signal }) => get<SessionSummary[]>(`/api/sessions${qs({ limit: 5000, ...where })}`, signal),
+    staleTime: 20_000,
+    enabled,
+  });
+
 export const sessionKey = (h: Harness, id: string) => ['session', h, id] as const;
 
 export const TIMELINE_PAGE = 600;
 
+export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 404;
+
+/** A session that is not indexed yet (fresh run, index still building) answers 404: keep polling quietly. */
 export const useSessionDetail = (h: Harness, id: string) =>
   useQuery({
     queryKey: [...sessionKey(h, id), 'head'],
     queryFn: ({ signal }) => get<SessionDetail>(`/api/sessions/${h}/${encodeURIComponent(id)}${qs({ offset: 0, limit: TIMELINE_PAGE })}`, signal),
+    refetchInterval: (q) => (isNotFound(q.state.error) ? 4000 : false),
   });
 
-export const fetchTimelinePage = (h: Harness, id: string, page: number) =>
-  get<SessionDetail>(`/api/sessions/${h}/${encodeURIComponent(id)}${qs({ offset: page * TIMELINE_PAGE, limit: TIMELINE_PAGE })}`);
+/** Timeline filters evaluated server-side (`?filter=`), so a filtered view never downloads the whole transcript. */
+export type TimelineFilter = 'all' | 'chat' | 'tools' | 'reasoning' | 'subagents' | 'errors';
+
+export const fetchTimelinePage = (h: Harness, id: string, page: number, filter: TimelineFilter = 'all', signal?: AbortSignal) =>
+  get<SessionDetail>(`/api/sessions/${h}/${encodeURIComponent(id)}${qs({ offset: page * TIMELINE_PAGE, limit: TIMELINE_PAGE, filter: filter === 'all' ? undefined : filter, timelineOnly: 1 })}`, signal);
 
 export const useSessionContext = (h: Harness, id: string, enabled = true) =>
   useQuery({

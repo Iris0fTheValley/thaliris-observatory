@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Link } from 'wouter';
 import type { ContextComposition, Harness, RequestRecord, SessionDetail, SessionSummary, TimelineEvent } from '../lib/api.ts';
-import { TIMELINE_PAGE, fetchTimelinePage, useSessionContext, useSessionDetail, useSessions } from '../lib/api.ts';
-import { ago, bytes, clock, compact, dateTime, duration, fullTime, int, ms, normRole, ROLE_LABEL, sessionName, usd } from '../lib/format.ts';
+import { TIMELINE_PAGE, fetchTimelinePage, isNotFound, useSessionContext, useSessionDetail, useSessionsWhere } from '../lib/api.ts';
+import type { TimelineFilter } from '../lib/api.ts';
+import { HARNESS_LABEL, ago, bytes, clock, compact, dateTime, duration, fullTime, int, ms, normRole, ROLE_LABEL, sessionName, usd } from '../lib/format.ts';
 import { SEGMENTS, SEGMENT_BY_KIND, TOKEN_TYPES, roleColor } from '../lib/colors.ts';
-import { useLocal, useNow } from '../lib/store.ts';
+import { useLive, useLocal, useNow } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
 import { Card, CellBar, CopyText, CostVal, Empty, ErrorBox, HarnessTag, Legend, Loading, Prov, Sens, Seg, Stat, StatusChip, StatusDot, TipRows, Tok, Val } from '../components/ui.tsx';
 import { Columns, StackArea, StackBar } from '../components/charts.tsx';
@@ -20,8 +21,8 @@ export function SessionDetailView({ harness, id }: { harness: Harness; id: strin
   const [tab, setTab] = useLocal<Tab>('session.tab', 'timeline');
   const d = head.data;
   const s = d?.summary;
-  const all = useSessions();
-  const parent = s?.parentId ? all.data?.find((x) => x.harness === harness && x.id === s.parentId) : undefined;
+  const par = useSessionsWhere({ harness, q: s?.parentId }, !!s?.parentId);
+  const parent = s?.parentId ? par.data?.find((x) => x.harness === harness && x.id === s.parentId) : undefined;
 
   return (
     <Shell
@@ -43,7 +44,8 @@ export function SessionDetailView({ harness, id }: { harness: Harness; id: strin
       title={s ? <Sens>{sessionName(s)}</Sens> : id.slice(0, 12)}
       actions={s && <StatusChip s={s.status} source={s.statusSource} />}
     >
-      {head.error && (
+      {head.error && isNotFound(head.error) && !d && <SessionPending harness={harness} id={id} />}
+      {head.error && !isNotFound(head.error) && (
         <div style={{ padding: 16 }}>
           <ErrorBox error={head.error} />
         </div>
@@ -81,12 +83,34 @@ export function SessionDetailView({ harness, id }: { harness: Harness; id: strin
   );
 }
 
+/** 404 is usually "not indexed yet" (a run that just started, or the index is still building): say so and keep polling. */
+function SessionPending({ harness, id }: { harness: Harness; id: string }) {
+  const live = useLive();
+  const indexing = live.progress && live.progress.phase !== 'ready';
+  return (
+    <div style={{ padding: 16 }}>
+      <div className="callout">
+        <h4>
+          <span className="sdot idle" /> 还没有索引到这个会话
+        </h4>
+        <div className="small muted">
+          {HARNESS_LABEL[harness]} 会话 <span className="mono">{id}</span> 暂时不在索引中。
+          {indexing ? ' 索引仍在建立，完成后会自动出现。' : ' 刚启动的会话要等 harness 写出第一条转录记录后才会被发现；页面每 4 秒自动重试。'}
+        </div>
+        <div className="small" style={{ marginTop: 8 }}>
+          <Link href="/sessions">← 返回会话列表</Link>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function SessionHeader({ d }: { d: SessionDetail }) {
   const s = d.summary;
   const now = useNow(30_000);
   const dur = Date.parse(s.lastActivityAt) - Date.parse(s.startedAt);
   return (
-    <div style={{ padding: '12px 16px 0', flex: 'none' }}>
+    <div className="sess-head" style={{ padding: '12px 16px 0', flex: 'none' }}>
       <div className="row wrap small muted" style={{ gap: 10, marginBottom: 10 }}>
         <HarnessTag h={s.harness} />
         {s.parentId && (
@@ -112,7 +136,7 @@ function SessionHeader({ d }: { d: SessionDetail }) {
         <span title={`${fullTime(s.startedAt)} → ${fullTime(s.lastActivityAt)}`}>
           {dateTime(s.startedAt)} 开始 · 持续 {duration(dur)} · 最后活动 {ago(s.lastActivityAt, now)}
         </span>
-        <span className="mono faint">
+        <span className="mono faint hide-sm">
           {s.id} <CopyText text={s.id} />
         </span>
       </div>
@@ -147,91 +171,101 @@ function SessionHeader({ d }: { d: SessionDetail }) {
 
 // ------------------------------------------------------------------ timeline
 
-type Filter = 'all' | 'chat' | 'reasoning' | 'tools' | 'sub' | 'errors';
+type Filter = TimelineFilter;
 const FILTERS: { v: Filter; l: string }[] = [
   { v: 'all', l: '全部' },
   { v: 'chat', l: '对话' },
   { v: 'tools', l: '工具' },
   { v: 'reasoning', l: '推理' },
-  { v: 'sub', l: '子代理' },
+  { v: 'subagents', l: '子代理' },
   { v: 'errors', l: '错误' },
 ];
 
 const isErr = (e: TimelineEvent) => e.kind === 'error' || !!e.tool?.isError;
-function passes(e: TimelineEvent, f: Filter) {
-  switch (f) {
-    case 'all':
-      return true;
-    case 'chat':
-      return e.kind === 'user' || e.kind === 'assistant';
-    case 'reasoning':
-      return e.kind === 'reasoning';
-    case 'tools':
-      return e.kind === 'tool_call' || e.kind === 'tool_result';
-    case 'sub':
-      return e.kind === 'subagent_spawn' || e.kind === 'subagent_done' || !!e.tool?.childSessionId;
-    case 'errors':
-      return isErr(e);
-  }
-}
 
 function Timeline({ d, harness, id }: { d: SessionDetail; harness: Harness; id: string }) {
-  const total = d.timelineTotal ?? d.timeline.length;
-  const pageCount = Math.max(1, Math.ceil(total / TIMELINE_PAGE));
   const [newestFirst, setNewestFirst] = useLocal('timeline.newest', false);
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilterRaw] = useState<Filter>('all');
   const [hideReasoning, setHideReasoning] = useLocal('timeline.hideReasoning', false);
-  const [pages, setPages] = useState<Map<number, TimelineEvent[]>>(() => new Map([[0, d.timeline]]));
+  const seed = (f: Filter, newest: boolean) => new Map<number, TimelineEvent[]>(f === 'all' && !newest ? [[0, d.timeline]] : []);
+  const [pages, setPages] = useState<Map<number, TimelineEvent[]>>(() => seed('all', newestFirst));
+  // Filtered views page over the server's matching events; their total is only known after the first page.
+  const [matched, setMatched] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<unknown>(null);
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [wantAll, setWantAll] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
+  const gen = useRef(0); // bumps on filter/order change so late responses are dropped
 
-  // page 0 always comes from the (live-refreshed) head query
+  const unfilteredTotal = d.timelineTotal ?? d.timeline.length;
+  const total = filter === 'all' ? unfilteredTotal : matched;
+  const pageCount = total === undefined ? 1 : Math.max(1, Math.ceil(total / TIMELINE_PAGE));
+
+  const reset = (f: Filter, newest: boolean) => {
+    gen.current++;
+    setPages(seed(f, newest));
+    setMatched(undefined);
+    setLoading(false);
+    setErr(null);
+    setWantAll(false);
+  };
+  const setFilter = (f: Filter) => {
+    setFilterRaw(f);
+    reset(f, newestFirst);
+  };
+
+  // page 0 of the unfiltered timeline always comes from the (live-refreshed) head query
   useEffect(() => {
-    setPages((p) => new Map(p).set(0, d.timeline));
-  }, [d.timeline]);
-  // a live session grows: the tail pages are stale once the total changes — refetch them
-  const prevTotal = useRef(total);
+    if (filter === 'all') setPages((p) => (p.has(0) || !newestFirst ? new Map(p).set(0, d.timeline) : p));
+  }, [d.timeline]); // eslint-disable-line react-hooks/exhaustive-deps
+  // a live session grows: the tail pages are stale once the total changes — drop them so they refetch
+  const prevTotal = useRef(unfilteredTotal);
   useEffect(() => {
-    if (prevTotal.current === total) return;
-    const firstStale = Math.floor(Math.max(0, prevTotal.current - 1) / TIMELINE_PAGE);
-    prevTotal.current = total;
+    if (prevTotal.current === unfilteredTotal) return;
+    prevTotal.current = unfilteredTotal;
+    const known = filter === 'all' ? unfilteredTotal - 1 : (matched ?? 1) - 1;
+    const firstStale = Math.floor(Math.max(0, known) / TIMELINE_PAGE);
     setPages((m) => {
       const n = new Map(m);
-      for (const k of [...n.keys()]) if (k > 0 && k >= firstStale) n.delete(k);
+      for (const k of [...n.keys()]) if ((filter !== 'all' || k > 0) && k >= firstStale) n.delete(k);
       return n;
     });
-  }, [total]);
+  }, [unfilteredTotal]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // page order: oldest-first walks 0..n-1, newest-first walks n-1..0
-  const order = useMemo(() => Array.from({ length: pageCount }, (_, i) => (newestFirst ? pageCount - 1 - i : i)), [pageCount, newestFirst]);
+  // page order: oldest-first walks 0..n-1, newest-first walks n-1..0 (a filtered view first needs page 0 for its total)
+  const order = useMemo(() => {
+    if (total === undefined) return [0];
+    return Array.from({ length: pageCount }, (_, i) => (newestFirst ? pageCount - 1 - i : i));
+  }, [pageCount, newestFirst, total]);
   const loadedPrefix = useMemo(() => {
+    if (total === undefined) return 0;
     let n = 0;
     while (n < order.length && pages.has(order[n])) n++;
     return n;
-  }, [order, pages]);
-  const complete = loadedPrefix >= order.length;
+  }, [order, pages, total]);
+  const complete = total !== undefined && loadedPrefix >= order.length;
 
   const loadNext = useCallback(async () => {
     if (loading || complete) return;
-    const p = order[loadedPrefix];
+    const p = total === undefined ? 0 : order[loadedPrefix];
+    const g = gen.current;
     setLoading(true);
     try {
-      const r = await fetchTimelinePage(harness, id, p);
+      const r = await fetchTimelinePage(harness, id, p, filter);
+      if (g !== gen.current) return;
+      if (filter !== 'all') setMatched(r.timelineMatched ?? 0);
       setPages((m) => new Map(m).set(p, r.timeline));
     } catch (e) {
-      setErr(e);
+      if (g === gen.current) setErr(e);
     } finally {
-      setLoading(false);
+      if (g === gen.current) setLoading(false);
     }
-  }, [loading, complete, order, loadedPrefix, harness, id]);
+  }, [loading, complete, order, loadedPrefix, harness, id, filter, total]);
 
-  const needAll = wantAll || filter !== 'all';
   useEffect(() => {
-    if (needAll && !complete && !loading && !err) void loadNext();
-  }, [needAll, complete, loading, err, loadNext]);
+    if ((wantAll || total === undefined) && !complete && !loading && !err) void loadNext();
+  }, [wantAll, total, complete, loading, err, loadNext]);
 
   const { rows, results, errorIdx } = useMemo(() => {
     const evs: TimelineEvent[] = [];
@@ -248,9 +282,7 @@ function Timeline({ d, harness, id }: { d: SessionDetail; harness: Harness; id: 
     const rows = evs.filter((e) => {
       if (hideReasoning && e.kind === 'reasoning' && filter !== 'reasoning') return false;
       // fold results into their call when the call is loaded
-      if (e.kind === 'tool_result' && e.tool?.id && calls.has(e.tool.id) && filter !== 'errors') return false;
-      if (e.kind === 'tool_result' && e.tool?.id && calls.has(e.tool.id) && filter === 'errors') return false;
-      return passes(e, filter) || (filter === 'errors' && e.kind === 'tool_call' && !!e.tool?.id && !!results.get(e.tool.id)?.tool?.isError);
+      return !(e.kind === 'tool_result' && e.tool?.id && calls.has(e.tool.id));
     });
     const errorIdx = rows.map((e, i) => (isErr(e) || (e.kind === 'tool_call' && e.tool?.id && results.get(e.tool.id)?.tool?.isError) ? i : -1)).filter((i) => i >= 0);
     return { rows, results, errorIdx };
@@ -269,6 +301,9 @@ function Timeline({ d, harness, id }: { d: SessionDetail; harness: Harness; id: 
   useEffect(() => {
     if (!complete && !loading && !err && rows.length - lastIdx < 40) void loadNext();
   }, [lastIdx, rows.length, complete, loading, err, loadNext]);
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [filter, newestFirst]);
 
   const [errCursor, setErrCursor] = useState(-1);
   const jumpErr = () => {
@@ -288,6 +323,7 @@ function Timeline({ d, harness, id }: { d: SessionDetail; harness: Harness; id: 
       return n;
     });
 
+  const loadedCount = [...pages.values()].reduce((a, p) => a + p.length, 0);
   return (
     <>
       <div className="toolbar" style={{ padding: '10px 16px 0', marginBottom: 8 }}>
@@ -295,18 +331,34 @@ function Timeline({ d, harness, id }: { d: SessionDetail; harness: Harness; id: 
         <label className="check">
           <input type="checkbox" checked={hideReasoning} onChange={(e) => setHideReasoning(e.target.checked)} /> 隐藏推理
         </label>
-        <Seg value={newestFirst ? 'new' : 'old'} onChange={(x) => { setNewestFirst(x === 'new'); setPages(new Map(x === 'new' ? [] : [[0, d.timeline]])); }} options={[{ v: 'old', l: '最早在前' }, { v: 'new', l: '最新在前' }]} label="顺序" />
+        <Seg
+          value={newestFirst ? 'new' : 'old'}
+          onChange={(x) => {
+            setNewestFirst(x === 'new');
+            reset(filter, x === 'new');
+          }}
+          options={[{ v: 'old', l: '最早在前' }, { v: 'new', l: '最新在前' }]}
+          label="顺序"
+        />
         <span className="grow" />
-        <span className="small muted">
-          已加载 {int(Math.min(total, [...pages.values()].reduce((a, p) => a + p.length, 0)))} / {int(total)} 事件
-          {loading && ' · 加载中…'}
+        <span className="small muted num" title={filter === 'all' ? undefined : '筛选在服务器端完成：只下载匹配的事件'}>
+          {total === undefined ? (
+            '筛选中…'
+          ) : (
+            <>
+              已加载 {int(Math.min(total, loadedCount))} / {int(total)}
+              {filter !== 'all' && <span className="faint"> · 共 {int(unfilteredTotal)} 事件</span>}
+              {filter === 'all' && ' 事件'}
+            </>
+          )}
+          {loading && total !== undefined && ' · 加载中…'}
         </span>
-        {!complete && (
-          <button className="btn sm" onClick={() => setWantAll(true)} disabled={wantAll}>
+        {!complete && total !== undefined && (
+          <button className="btn sm" onClick={() => setWantAll(true)} disabled={wantAll} title={`逐页加载剩余 ${int(total - Math.min(total, loadedCount))} 个事件`}>
             <IconArrowDown /> 加载全部
           </button>
         )}
-        <button className="btn sm" onClick={jumpErr} disabled={!errorIdx.length} title="跳到下一个错误（仅已加载部分）">
+        <button className="btn sm" onClick={jumpErr} disabled={!errorIdx.length} title={filter === 'errors' ? '跳到下一个错误' : '跳到下一个错误（仅已加载部分；选「错误」筛选可查看全部）'}>
           <IconAlert /> 下一个错误 {errorIdx.length ? `(${errorIdx.length})` : ''}
         </button>
       </div>
@@ -316,7 +368,10 @@ function Timeline({ d, harness, id }: { d: SessionDetail; harness: Harness; id: 
         </div>
       )}
       <div ref={scrollRef} className="card" style={{ margin: '0 16px 16px', overflow: 'auto', flex: 1, minHeight: 0 }}>
-        {rows.length === 0 && !loading && <Empty title={complete ? '没有符合条件的事件' : '加载中…'} />}
+        {rows.length === 0 && (loading || total === undefined) && <Loading rows={6} />}
+        {rows.length === 0 && !loading && total !== undefined && (
+          <Empty title={complete ? (filter === 'errors' ? '没有错误' : '没有符合条件的事件') : '加载中…'}>{complete && filter !== 'all' ? `在 ${int(unfilteredTotal)} 个事件中没有匹配「${FILTERS.find((f) => f.v === filter)?.l}」的事件。` : undefined}</Empty>
+        )}
         <div style={{ height: v.getTotalSize(), position: 'relative' }}>
           {items.map((vi) => {
             const e = rows[vi.index];

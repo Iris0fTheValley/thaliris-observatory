@@ -108,6 +108,22 @@ test('api: GET endpoints answer with contract shapes', async () => {
   const d = JSON.parse((await req('GET', `/api/sessions/claude/${IDS.claudeSession}?offset=0&limit=3`)).body);
   assert.equal(d.timeline.length, 3);
   assert.ok(d.timelineTotal > 3);
+  assert.equal(d.timelineMatched, undefined);
+  // server-side timeline filter: pages over matching events only, total stays unfiltered
+  const tf = JSON.parse((await req('GET', `/api/sessions/claude/${IDS.claudeSession}?filter=tools&offset=0&limit=1`)).body);
+  assert.equal(tf.timelineTotal, d.timelineTotal);
+  assert.ok(tf.timelineMatched >= 2 && tf.timelineMatched < tf.timelineTotal);
+  assert.equal(tf.timeline.length, 1);
+  assert.ok(['tool_call', 'tool_result'].includes(tf.timeline[0].kind));
+  const tf2 = JSON.parse((await req('GET', `/api/sessions/claude/${IDS.claudeSession}?filter=tools&offset=1&limit=1000`)).body);
+  assert.equal(tf2.timeline.length, tf.timelineMatched - 1);
+  assert.ok(tf.requests.length > 0 && tf.toolStats.length > 0);
+  const lean = JSON.parse((await req('GET', `/api/sessions/claude/${IDS.claudeSession}?filter=tools&offset=0&limit=1&timelineOnly=1`)).body);
+  assert.deepEqual([lean.requests, lean.toolStats, lean.children], [[], [], []]);
+  assert.deepEqual(lean.timeline, tf.timeline);
+  assert.equal(lean.summary.id, IDS.claudeSession);
+  const sub = JSON.parse((await req('GET', `/api/sessions/claude/${IDS.claudeSession}?filter=subagents`)).body);
+  assert.ok(sub.timeline.some((e: any) => e.tool?.childSessionId === IDS.claudeAgent));
   const ctx = JSON.parse((await req('GET', `/api/sessions/codex/${IDS.codexParent}/context`)).body);
   assert.equal(ctx.length, 2);
   for (const g of ['hour', 'day', 'model', 'harness', 'project', 'session']) {

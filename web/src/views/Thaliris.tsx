@@ -1,13 +1,14 @@
 import { useMemo, useState } from 'react';
 import { Link, useLocation } from 'wouter';
-import type { ThalirisHandoff, ThalirisTaskDetail } from '../lib/api.ts';
-import { useSessions, useTask, useTasks } from '../lib/api.ts';
+import type { SessionSummary, ThalirisHandoff, ThalirisTaskDetail, ThalirisTaskSummary } from '../lib/api.ts';
+import { useSessionsWhere, useTask, useTasks } from '../lib/api.ts';
 import { ago, baseName, compact, dateTime, duration, fullTime, normRole, ROLE_LABEL } from '../lib/format.ts';
 import { roleColor, SLOTS, OTHER } from '../lib/colors.ts';
-import { useNow } from '../lib/store.ts';
+import { useLocal, useNow } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
 import { Card, CopyText, Empty, ErrorBox, HarnessTag, Legend, Loading, Prov, Sens, Seg, Stat, TipRows, tip } from '../components/ui.tsx';
-import { sessionHref } from '../components/domain.tsx';
+import { STALE_MS, sessionHref, taskActivityFrom, taskLastSeen, useTaskActivity } from '../components/domain.tsx';
+import type { TaskActivity } from '../components/domain.tsx';
 import { IconAlert, IconCheck, IconInfo, IconSearch, IconX } from '../components/icons.tsx';
 
 // ------------------------------------------------------------------ list
@@ -18,9 +19,15 @@ export function TasksView() {
   const [st, setSt] = useState('all');
   const [text, setText] = useState('');
   const now = useNow(60_000);
-  const list = (q.data ?? []).filter((t) => (st === 'all' || t.status === st) && (!text || [t.id, t.goal, t.milestone, t.workspace].some((v) => v?.toLowerCase().includes(text.toLowerCase()))));
+  const act = useTaskActivity();
+  const seen = (t: ThalirisTaskSummary) => taskLastSeen(t, act?.get(t.id));
+  const list = (q.data ?? [])
+    .filter((t) => (st === 'all' || (st === 'running' ? (act?.get(t.id)?.live ?? 0) > 0 : t.status === st)) && (!text || [t.id, t.goal, t.milestone, t.workspace].some((v) => v?.toLowerCase().includes(text.toLowerCase()))))
+    .sort((a, b) => (act?.get(b.id)?.live ?? 0 ? 1 : 0) - (act?.get(a.id)?.live ?? 0 ? 1 : 0) || (seen(b) ?? '').localeCompare(seen(a) ?? ''));
   const statuses = [...new Set((q.data ?? []).map((t) => t.status))];
   const tot = q.data ?? [];
+  const runningTasks = tot.filter((t) => (act?.get(t.id)?.live ?? 0) > 0).length;
+  const staleActive = tot.filter((t) => t.status === 'ACTIVE' && !(act?.get(t.id)?.live) && now - Date.parse(seen(t) ?? '1970') > STALE_MS).length;
   return (
     <Shell title="Thaliris 调度">
       {q.error && <ErrorBox error={q.error} />}
@@ -30,7 +37,11 @@ export function TasksView() {
           <Card flush>
             <div className="stat-strip">
               <Stat label="任务" value={tot.length} foot={statuses.map((s) => `${s} ${tot.filter((t) => t.status === s).length}`).join(' · ')} />
-              <Stat label="进行中" value={tot.filter((t) => t.status === 'ACTIVE').length} />
+              <Stat
+                label="正在运行"
+                value={act ? runningTasks : '…'}
+                foot={`有运行中子会话的任务 · 账本 ACTIVE ${tot.filter((t) => t.status === 'ACTIVE').length}${staleActive ? `（其中 ${staleActive} 个超过 24h 无活动）` : ''}`}
+              />
               <Stat label="交接 (handoff)" value={compact(tot.reduce((a, t) => a + t.counts.handoffs, 0))} foot="所有任务合计" />
               <Stat label="待处理观察" value={tot.reduce((a, t) => a + t.counts.openObservations, 0)} foot={`${tot.reduce((a, t) => a + t.counts.unresolvedJudgments, 0)} 个未解决判断`} />
             </div>
@@ -40,7 +51,8 @@ export function TasksView() {
               <IconSearch />
               <input className="input" placeholder="搜索目标 / 里程碑 / 工作区 / id" value={text} onChange={(e) => setText(e.target.value)} aria-label="搜索任务" />
             </div>
-            <Seg value={st} onChange={setSt} options={[{ v: 'all', l: '全部' }, ...statuses.map((s) => ({ v: s, l: s }))]} label="状态" />
+            <Seg value={st} onChange={setSt} options={[{ v: 'all', l: '全部' }, { v: 'running', l: '正在运行' }, ...statuses.map((s) => ({ v: s, l: s }))]} label="状态" />
+            <span className="small muted hide-sm">按「正在运行 → 最近活动」排序</span>
           </div>
           <Card flush>
             <div className="tbl-wrap">
@@ -49,46 +61,62 @@ export function TasksView() {
                   <tr>
                     <th>状态</th>
                     <th>目标</th>
-                    <th className="hide-sm">里程碑</th>
                     <th className="hide-sm">工作区</th>
-                    <th>Harness</th>
+                    <th className="hide-sm">Harness</th>
+                    <th title="关联子会话中正在运行 / 空闲的数量">运行中</th>
                     <th className="num">需求</th>
                     <th className="num">交接</th>
-                    <th className="num">待处理观察</th>
-                    <th className="num">未解决判断</th>
-                    <th className="num" title="state.json 文件修改时间，不是账本时间戳">更新（文件时间）</th>
+                    <th className="num" title="待处理观察 (open observations)">观察</th>
+                    <th className="num" title="未解决判断 (unresolved judgments)">判断</th>
+                    <th className="num" title="state.json 修改时间与关联会话最后活动中较新的一个（文件/会话时间，不是账本时间戳）">最后活动</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((t) => (
-                    <tr key={t.id} className="clickable" onClick={() => nav(`/thaliris/${t.id}`)}>
+                  {list.map((t) => {
+                    const a = act?.get(t.id);
+                    const last = seen(t);
+                    const stale = !a?.live && now - Date.parse(last ?? '1970') > STALE_MS;
+                    return (
+                    <tr key={t.id} className={`clickable ${stale && t.status === 'ACTIVE' ? 'dim' : ''}`} onClick={() => nav(`/thaliris/${t.id}`)}>
                       <td>
-                        <TaskStatus s={t.status} />
+                        <TaskStatus s={t.status} stale={stale} />
                       </td>
                       <td style={{ maxWidth: 420 }}>
                         <div className="ellipsis" style={{ fontWeight: 550 }}>
                           <Sens>{t.goal ?? '（无目标描述）'}</Sens>
                         </div>
-                        <div className="tiny faint mono">{t.id.slice(0, 8)} · rev {t.revision}</div>
-                      </td>
-                      <td className="hide-sm ellipsis" style={{ maxWidth: 200 }}>
-                        <Sens>{t.milestone ?? '—'}</Sens>
+                        <div className="tiny faint row" style={{ gap: 6, minWidth: 0 }}>
+                          <span className="mono nowrap">
+                            {t.id.slice(0, 8)} · rev {t.revision}
+                          </span>
+                          {t.milestone && (
+                            <span className="ellipsis" title="里程碑">
+                              · <Sens>{t.milestone}</Sens>
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="hide-sm muted ellipsis" style={{ maxWidth: 160 }} title={t.workspace}>
                         <Sens>{baseName(t.workspace)}</Sens>
                       </td>
-                      <td>{t.harness ? <HarnessTag h={t.harness} short /> : <span className="faint">—</span>}</td>
+                      <td className="hide-sm">{t.harness ? <HarnessTag h={t.harness} short /> : <span className="faint">—</span>}</td>
+                      <td>
+                        <LiveCount a={a} />
+                      </td>
                       <td className="num">{t.counts.requirements}</td>
                       <td className="num">{t.counts.handoffs}</td>
                       <td className="num" style={{ color: t.counts.openObservations ? 'var(--warn-ink)' : undefined }}>
-                        {t.counts.openObservations}
+                        {t.counts.openObservations || <span className="faint">0</span>}
                       </td>
-                      <td className="num">{t.counts.unresolvedJudgments}</td>
-                      <td className="num small muted" title={t.updatedAt ? fullTime(t.updatedAt) : undefined}>
-                        {ago(t.updatedAt, now)}
+                      <td className="num" style={{ color: t.counts.unresolvedJudgments ? 'var(--warn-ink)' : undefined }}>
+                        {t.counts.unresolvedJudgments || <span className="faint">0</span>}
+                      </td>
+                      <td className="num small muted nowrap" title={last ? fullTime(last) : undefined}>
+                        {ago(last, now)}
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
               {list.length === 0 && <Empty title="没有匹配的任务" />}
@@ -100,9 +128,32 @@ export function TasksView() {
   );
 }
 
-function TaskStatus({ s }: { s: string }) {
-  const cls = s === 'ACTIVE' ? 'accent' : s === 'DONE' ? '' : 'warn';
-  return <span className={`chip ${cls}`}>{s}</span>;
+function TaskStatus({ s, stale }: { s: string; stale?: boolean }) {
+  const cls = s === 'ACTIVE' ? (stale ? '' : 'accent') : s === 'DONE' ? '' : 'warn';
+  return (
+    <span className={`chip ${cls}`} title={s === 'ACTIVE' && stale ? '账本状态为 ACTIVE（任务未关闭），但超过 24 小时没有文件或会话活动' : '账本中的 Core status'}>
+      {s}
+      {s === 'ACTIVE' && stale && <span className="faint"> · 闲置</span>}
+    </span>
+  );
+}
+
+export function LiveCount({ a }: { a?: TaskActivity }) {
+  if (!a || (!a.live && !a.idle)) return <span className="faint small">—</span>;
+  return (
+    <span className="row small" style={{ gap: 6 }} title={`关联会话：${a.live} 运行中 · ${a.idle} 空闲 · 共 ${a.sessions}`}>
+      {a.live > 0 && (
+        <span className="row" style={{ gap: 4, color: 'var(--good-ink)' }}>
+          <span className="sdot live pulse" /> {a.live}
+        </span>
+      )}
+      {a.idle > 0 && (
+        <span className="row muted" style={{ gap: 4 }}>
+          <span className="sdot idle" /> {a.idle}
+        </span>
+      )}
+    </span>
+  );
 }
 
 // ------------------------------------------------------------------ detail
@@ -129,6 +180,8 @@ export function TaskDetailView({ id }: { id: string }) {
 }
 
 function TaskBody({ t }: { t: ThalirisTaskDetail }) {
+  const linked = useSessionsWhere({ thalirisTaskId: t.id });
+  const a = useMemo(() => (linked.data ? taskActivityFrom(linked.data).get(t.id) : undefined), [linked.data, t.id]);
   return (
     <div className="stack">
       <div className="row wrap small muted" style={{ gap: 12 }}>
@@ -152,11 +205,12 @@ function TaskBody({ t }: { t: ThalirisTaskDetail }) {
           </Link>
         )}
         <Link href={`/sessions?task=${encodeURIComponent(t.id)}`} className="chip">
-          关联会话
+          关联会话{a ? ` ${a.sessions}` : ''}
         </Link>
+        {a && (a.live > 0 || a.idle > 0) && <LiveCount a={a} />}
       </div>
       <Facts t={t} />
-      <Dispatch t={t} />
+      <Dispatch t={t} sessions={linked.data} />
       <div className="grid cols-2">
         <Matrix t={t} />
         <Observations t={t} />
@@ -187,7 +241,7 @@ function Facts({ t }: { t: ThalirisTaskDetail }) {
               {it.icon}
               {it.k}
             </div>
-            <div className="v">{it.v ? <Sens>{it.v}</Sens> : <span className="val-unknown">未报告 <Prov p="unknown" note="账本里没有这一项的记录" /></span>}</div>
+            <div className="v">{it.v ? it.v : <span className="val-unknown">未报告 <Prov p="unknown" note="账本里没有这一项的记录" /></span>}</div>
             <div className="src">{it.src}</div>
           </div>
         ))}
@@ -205,17 +259,26 @@ function nsClass(ns?: string) {
   if (BAD_NS.has(ns)) return 'crit';
   return '';
 }
-function NativeStatus({ ns }: { ns?: string }) {
+/** `live`: the linked child session is running now. An ACTIVE-looking status without that (no end record, no live
+ *  session) is shown neutral and dashed — the ledger never recorded the end, it is not evidence of work running now. */
+function NativeStatus({ ns, live, ended, plain }: { ns?: string; live?: boolean; ended?: boolean; plain?: boolean }) {
   if (!ns) return <span className="chip" style={{ borderStyle: 'dashed', color: 'var(--ink-3)' }}>未知</span>;
+  const activeLooking = ACTIVE_NS.has(ns);
+  if (activeLooking && live === false)
+    return (
+      <span className="chip" style={{ borderStyle: 'dashed', color: 'var(--ink-3)' }} title={ended ? `账本状态 ${ns}，没有结束记录；对应子会话已不再活动` : `账本状态 ${ns}，没有结束记录，也没有运行中的子会话`}>
+        {ns}
+      </span>
+    );
   return (
     <span className={`chip ${nsClass(ns)}`}>
-      {ns === 'completed' ? <IconCheck width={11} height={11} /> : BAD_NS.has(ns) ? <IconX width={11} height={11} /> : ACTIVE_NS.has(ns) ? <span className="sdot live" style={{ width: 6, height: 6 }} /> : null}
+      {ns === 'completed' ? <IconCheck width={11} height={11} /> : BAD_NS.has(ns) ? <IconX width={11} height={11} /> : activeLooking && !plain ? <span className="sdot live" style={{ width: 6, height: 6 }} /> : null}
       {ns}
     </span>
   );
 }
 
-function orderHandoffs(hs: ThalirisHandoff[]): { h: ThalirisHandoff; depth: number }[] {
+function orderHandoffs(hs: ThalirisHandoff[], newestFirst = false): { h: ThalirisHandoff; depth: number }[] {
   const ids = new Set(hs.map((h) => h.id));
   const kids = new Map<string, ThalirisHandoff[]>();
   const roots: ThalirisHandoff[] = [];
@@ -231,15 +294,47 @@ function orderHandoffs(hs: ThalirisHandoff[]): { h: ThalirisHandoff; depth: numb
       walk(kids.get(h.id) ?? [], d + 1);
     }
   };
+  if (newestFirst) {
+    // newest root first (undated last); children stay chronological under their parent
+    const dated = roots.filter((h) => h.startedAt).sort((a, b) => b.startedAt!.localeCompare(a.startedAt!));
+    for (const h of [...dated, ...roots.filter((x) => !x.startedAt)]) {
+      out.push({ h, depth: 0 });
+      walk(kids.get(h.id) ?? [], 1);
+    }
+    return out;
+  }
   walk(roots, 0);
   return out;
 }
 
-function Dispatch({ t }: { t: ThalirisTaskDetail }) {
+/** How a handoff's bar ends. Codex dispatch records carry no end time, so the end is usually inferred. */
+type EndKind = 'native' | 'live' | 'session' | 'none';
+interface HSpan {
+  s0?: number;
+  s1?: number;
+  end: EndKind;
+}
+function spanOf(h: ThalirisHandoff, ses: SessionSummary | undefined, now: number): HSpan {
+  const s0 = h.startedAt ? Date.parse(h.startedAt) : undefined;
+  if (s0 === undefined) return { end: 'none' };
+  if (h.endedAt) return { s0, s1: Date.parse(h.endedAt), end: 'native' };
+  if (ses?.status === 'live') return { s0, s1: now, end: 'live' };
+  if (ses) return { s0, s1: Math.max(s0, Date.parse(ses.lastActivityAt)), end: 'session' };
+  return { s0, end: 'none' };
+}
+const END_NOTE: Record<EndKind, string> = {
+  native: '结束时间来自账本记录',
+  live: '子会话仍在运行：条延伸到现在',
+  session: '账本没有结束记录；结束时间 ≈ 子会话最后活动（估算）',
+  none: '账本没有结束记录，也没有找到对应子会话：只标出开始时刻',
+};
+
+/** `sessions`: the task's linked sessions (server filter thalirisTaskId), not all sessions. */
+function Dispatch({ t, sessions }: { t: ThalirisTaskDetail; sessions?: SessionSummary[] }) {
   const now = useNow(5000);
-  const sessions = useSessions();
   const [roleF, setRoleF] = useState<string>('all');
-  const ordered = useMemo(() => orderHandoffs(t.handoffs), [t.handoffs]);
+  const [newestFirst, setNewestFirst] = useLocal('dispatch.newest', true);
+  const ordered = useMemo(() => orderHandoffs(t.handoffs, newestFirst), [t.handoffs, newestFirst]);
   const roles = useMemo(() => {
     const m = new Map<string, number>();
     for (const h of t.handoffs) m.set(normRole(h.role) || '(未知角色)', (m.get(normRole(h.role) || '(未知角色)') ?? 0) + 1);
@@ -250,23 +345,38 @@ function Dispatch({ t }: { t: ThalirisTaskDetail }) {
     for (const h of t.handoffs) m.set(h.nativeStatus ?? '未知', (m.get(h.nativeStatus ?? '未知') ?? 0) + 1);
     return [...m].sort((a, b) => b[1] - a[1]);
   }, [t.handoffs]);
-  const times = t.handoffs.flatMap((h) => [h.startedAt, h.endedAt].filter(Boolean).map((x) => Date.parse(x!)));
-  const t0 = times.length ? Math.min(...times) : 0;
-  const anyOpen = t.handoffs.some((h) => h.startedAt && !h.endedAt && ACTIVE_NS.has(h.nativeStatus ?? ''));
-  const t1 = times.length ? Math.max(...times, anyOpen ? now : 0) : 1;
+  const sesByKey = useMemo(() => new Map((sessions ?? []).map((s) => [`${s.harness}:${s.id}`, s])), [sessions]);
+  const sesOf = (h: ThalirisHandoff) => (h.sessionId && h.harness ? sesByKey.get(`${h.harness}:${h.sessionId}`) : undefined);
+  const spans = useMemo(() => new Map(t.handoffs.map((h) => [h.id, spanOf(h, sesOf(h), now)])), [t.handoffs, sesByKey, now]); // eslint-disable-line react-hooks/exhaustive-deps
+  const pts = [...spans.values()].flatMap((s) => [s.s0, s.s1].filter((x): x is number => x !== undefined));
+  const t0 = pts.length ? Math.min(...pts) : 0;
+  const t1 = pts.length ? Math.max(...pts) : 1;
   const span = Math.max(1, t1 - t0);
-  const sesByKey = useMemo(() => new Map((sessions.data ?? []).map((s) => [`${s.harness}:${s.id}`, s])), [sessions.data]);
+  const liveN = [...spans.values()].filter((s) => s.end === 'live').length;
+  const inferredN = [...spans.values()].filter((s) => s.end === 'session').length;
+  const noEndN = [...spans.values()].filter((s) => s.end === 'none' && s.s0 !== undefined).length;
   const rows = ordered.filter(({ h }) => roleF === 'all' || (normRole(h.role) || '(未知角色)') === roleF);
+  const cands = new Set(t.handoffs.map((h) => h.candidate).filter(Boolean));
+  const oneCand = cands.size === 1 ? [...cands][0] : undefined;
   const ROLE_ORDER = ['investigator', 'implementer', 'focused-implementer', 'reviewer', 'reasoning-specialist', 'verifier', 'curator'];
   const roleCol = (r: string) => (ROLE_ORDER.includes(r) ? SLOTS[ROLE_ORDER.indexOf(r)] : OTHER);
-  const grid = '118px minmax(150px, 1.2fr) minmax(130px, 1fr) 96px minmax(160px, 3fr) 70px 64px';
+  const grid = '120px minmax(150px, 1.1fr) minmax(130px, 1fr) 104px minmax(180px, 3fr) 76px 64px';
 
   return (
     <Card
       title="调度"
-      sub={`Controller → ${t.handoffs.length} 个交接 (handoff)`}
+      sub={
+        <>
+          Controller → {t.handoffs.length} 个交接 (handoff){oneCand && <> · 候选 <Sens className="mono">{oneCand}</Sens></>}
+        </>
+      }
       flush
-      actions={<Seg value={roleF} onChange={setRoleF} options={[{ v: 'all', l: '全部角色' }, ...roles.slice(0, 6).map(([r]) => ({ v: r, l: ROLE_LABEL[r] ?? r }))]} label="角色筛选" />}
+      actions={
+        <div className="row wrap">
+          <Seg value={roleF} onChange={setRoleF} options={[{ v: 'all', l: '全部角色' }, ...roles.slice(0, 6).map(([r]) => ({ v: r, l: ROLE_LABEL[r] ?? r }))]} label="角色筛选" />
+          <Seg value={newestFirst ? 'new' : 'old'} onChange={(v) => setNewestFirst(v === 'new')} options={[{ v: 'new', l: '最新在前' }, { v: 'old', l: '最早在前' }]} label="顺序" />
+        </div>
+      }
     >
       {t.handoffs.length === 0 ? (
         <Empty title="还没有交接">Controller 尚未派发任何角色子代理。</Empty>
@@ -293,34 +403,35 @@ function Dispatch({ t }: { t: ThalirisTaskDetail }) {
             </div>
             <div>
               <div className="small muted" style={{ marginBottom: 6 }}>
-                原生状态 (native status)
+                原生状态 (native status) · 子会话运行中 <b style={{ color: liveN ? 'var(--good-ink)' : undefined }}>{liveN}</b>
               </div>
               <div className="row wrap" style={{ gap: 6 }}>
                 {statuses.map(([s, n]) => (
                   <span key={s} className="row" style={{ gap: 4 }}>
-                    <NativeStatus ns={s === '未知' ? undefined : s} />
+                    <NativeStatus ns={s === '未知' ? undefined : s} plain />
                     <span className="small num">{n}</span>
                   </span>
                 ))}
               </div>
               <div className="tiny faint" style={{ marginTop: 6 }}>
                 原生状态只说明进程/派发是否结束，不代表工作被 Controller 接受。
+                {inferredN + noEndN > 0 && ` ${inferredN + noEndN} 个交接在账本中没有结束时间：${inferredN ? `${inferredN} 个按子会话最后活动估算（浅色条）` : ''}${inferredN && noEndN ? '，' : ''}${noEndN ? `${noEndN} 个找不到子会话，只标开始时刻（◆）` : ''}。`}
               </div>
             </div>
           </div>
           <div className="tbl-wrap" style={{ maxHeight: 560 }}>
-            <div style={{ minWidth: 860 }}>
+            <div style={{ minWidth: 880 }}>
               <div className="vt-head" style={{ gridTemplateColumns: grid }}>
                 <span>交接</span>
-                <span>角色 · 候选</span>
+                <span>角色{oneCand ? '' : ' · 候选'}</span>
                 <span>模型 · effort</span>
                 <span>原生状态</span>
                 <span className="row between">
                   <span>{t0 ? dateTime(new Date(t0).toISOString()) : '时间轴'}</span>
-                  <span>{t0 ? dateTime(new Date(t1).toISOString()) : ''}</span>
+                  <span>{t0 ? (liveN ? '现在' : dateTime(new Date(t1).toISOString())) : ''}</span>
                 </span>
                 <span className="right">耗时</span>
-                <span className="right">会话</span>
+                <span className="right" title="子会话 token（点击打开）">会话</span>
               </div>
               {/* Controller root */}
               <div className="gantt-row" style={{ gridTemplateColumns: grid }}>
@@ -328,9 +439,7 @@ function Dispatch({ t }: { t: ThalirisTaskDetail }) {
                 <span className="small muted">{t.harness ? <HarnessTag h={t.harness} short /> : '—'}</span>
                 <span className="small muted">派发 {t.handoffs.length}</span>
                 <span />
-                <span className="gantt-track">
-                  {t0 > 0 && <span className="gantt-bar" style={{ left: 0, width: '100%', background: 'var(--grid)', top: 13, height: 4 }} />}
-                </span>
+                <span className="gantt-track">{t0 > 0 && <span className="gantt-bar" style={{ left: 0, width: '100%', background: 'var(--grid)', top: 13, height: 4 }} />}</span>
                 <span className="right small muted num">{t0 ? duration(span) : '—'}</span>
                 <span className="right">
                   {t.controllerSessionId && t.harness ? (
@@ -344,24 +453,35 @@ function Dispatch({ t }: { t: ThalirisTaskDetail }) {
               </div>
               {rows.map(({ h, depth }) => {
                 const r = normRole(h.role);
-                const s0 = h.startedAt ? Date.parse(h.startedAt) : undefined;
-                const open = s0 !== undefined && !h.endedAt && ACTIVE_NS.has(h.nativeStatus ?? '');
-                const s1 = h.endedAt ? Date.parse(h.endedAt) : open ? now : undefined;
-                const left = s0 !== undefined ? ((s0 - t0) / span) * 100 : 0;
-                const width = s0 !== undefined && s1 !== undefined ? Math.max(0.4, ((s1 - s0) / span) * 100) : 0;
-                const ses = h.sessionId && h.harness ? sesByKey.get(`${h.harness}:${h.sessionId}`) : undefined;
+                const sp = spans.get(h.id)!;
+                const ses = sesOf(h);
+                const left = sp.s0 !== undefined ? ((sp.s0 - t0) / span) * 100 : 0;
+                const width = sp.s0 !== undefined && sp.s1 !== undefined ? Math.max(0.4, ((sp.s1 - sp.s0) / span) * 100) : 0;
+                const tipRows = () => (
+                  <TipRows
+                    title={`${h.id} · ${ROLE_LABEL[r] ?? r}`}
+                    rows={[
+                      { k: '开始', v: fullTime(h.startedAt) },
+                      { k: '结束', v: sp.end === 'native' ? fullTime(h.endedAt) : sp.end === 'live' ? '仍在运行' : sp.end === 'session' ? `≈ ${fullTime(new Date(sp.s1!).toISOString())}（估算）` : '无结束记录' },
+                      { k: '依据', v: END_NOTE[sp.end] },
+                      { k: '需求', v: h.requirementRefs.join(', ') || '—' },
+                      ...(h.candidate && !oneCand ? [{ k: '候选', v: <Sens>{h.candidate}</Sens> }] : []),
+                      ...(ses ? [{ k: 'token', v: compact(ses.usage.total) }] : []),
+                    ]}
+                  />
+                );
                 return (
-                  <div key={h.id} className="gantt-row" style={{ gridTemplateColumns: grid }}>
+                  <div key={h.id} className={`gantt-row ${sp.end === 'none' ? 'quiet' : ''}`} style={{ gridTemplateColumns: grid }}>
                     <span className="mono small row" style={{ paddingLeft: depth * 12 + 10, gap: 4, minWidth: 0 }} title={h.id}>
                       <span className="faint">└</span>
                       <span className="ellipsis">{h.id.replace(/^handoff-/, '')}</span>
                     </span>
                     <span className="row small" style={{ minWidth: 0 }}>
                       <i style={{ width: 8, height: 8, borderRadius: 2, background: roleColor(h.role), flex: 'none' }} />
-                      <span className="ellipsis">{ROLE_LABEL[r] ?? (r || '未知角色')}</span>
-                      {h.candidate && (
-                        <span className="chip" style={{ height: 17, maxWidth: 96, flexShrink: 1, overflow: 'hidden' }} title={`candidate: ${h.candidate}`}>
-                          <span className="ellipsis">{h.candidate}</span>
+                      <span className="nowrap">{ROLE_LABEL[r] ?? (r || '未知角色')}</span>
+                      {h.candidate && !oneCand && (
+                        <span className="chip" style={{ height: 17, maxWidth: 110, flexShrink: 1, overflow: 'hidden' }} title={`candidate: ${h.candidate}`}>
+                          <Sens className="ellipsis">{h.candidate}</Sens>
                         </span>
                       )}
                     </span>
@@ -371,39 +491,28 @@ function Dispatch({ t }: { t: ThalirisTaskDetail }) {
                       {h.effort && <span> · {h.effort}</span>}
                     </span>
                     <span>
-                      <NativeStatus ns={h.nativeStatus} />
+                      <NativeStatus ns={h.nativeStatus} live={sp.end === 'live'} ended={sp.end === 'native' || sp.end === 'session'} />
                     </span>
-                    <span className="gantt-track">
+                    <span className="gantt-track" onMouseMove={(e) => sp.s0 !== undefined && tip.show(e, tipRows())} onMouseLeave={() => tip.hide()}>
                       {width > 0 ? (
                         <span
-                          className={`gantt-bar ${open ? 'open' : ''}`}
+                          className={`gantt-bar ${sp.end === 'live' ? 'open' : ''} ${sp.end === 'session' ? 'est' : ''}`}
                           style={{ left: `${left}%`, width: `${width}%`, background: roleColor(h.role), outline: BAD_NS.has(h.nativeStatus ?? '') ? '1.5px solid var(--crit)' : undefined }}
-                          onMouseMove={(e) =>
-                            tip.show(
-                              e,
-                              <TipRows
-                                title={`${h.id} · ${ROLE_LABEL[r] ?? r}`}
-                                rows={[
-                                  { k: '开始', v: fullTime(h.startedAt) },
-                                  { k: '结束', v: h.endedAt ? fullTime(h.endedAt) : open ? '无结束记录（按原生状态视为未结束）' : '未知' },
-                                  { k: '需求', v: h.requirementRefs.join(', ') || '—' },
-                                  ...(ses ? [{ k: 'token', v: compact(ses.usage.total) }] : []),
-                                ]}
-                              />,
-                            )
-                          }
-                          onMouseLeave={() => tip.hide()}
                         />
+                      ) : sp.s0 !== undefined ? (
+                        <span className="gantt-tick" style={{ left: `${left}%`, background: roleColor(h.role) }} />
                       ) : (
                         <span className="tiny faint" style={{ lineHeight: '30px' }}>
                           无时间记录
                         </span>
                       )}
                     </span>
-                    <span className="right small muted num">{s0 !== undefined && s1 !== undefined ? duration(s1 - s0) : '—'}</span>
+                    <span className="right small muted num" title={END_NOTE[sp.end]}>
+                      {sp.s0 !== undefined && sp.s1 !== undefined ? `${sp.end === 'session' ? '≈' : ''}${duration(sp.s1 - sp.s0)}` : '—'}
+                    </span>
                     <span className="right small">
                       {h.sessionId && h.harness ? (
-                        <Link href={sessionHref({ harness: h.harness, id: h.sessionId })} title={ses ? `${compact(ses.usage.total)} token` : '会话'}>
+                        <Link href={sessionHref({ harness: h.harness, id: h.sessionId })} title={ses ? `${compact(ses.usage.total)} token` : '会话（可能尚未索引）'}>
                           {ses ? compact(ses.usage.total) : '打开'}
                         </Link>
                       ) : (
@@ -454,7 +563,7 @@ function Matrix({ t }: { t: ThalirisTaskDetail }) {
               <th>最新结论</th>
               {cands.map((c) => (
                 <th key={c} className="mono" title={c}>
-                  {c.length > 12 ? `${c.slice(0, 11)}…` : c}
+                  <Sens>{c.length > 12 ? `${c.slice(0, 11)}…` : c}</Sens>
                 </th>
               ))}
             </tr>

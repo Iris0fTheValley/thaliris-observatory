@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Link, useLocation } from 'wouter';
 import { useOverview } from '../lib/api.ts';
@@ -8,6 +8,12 @@ import {
   IconCoins, IconDatabase, IconDispatch, IconEye, IconEyeOff, IconFlow, IconGauge, IconMenu, IconMonitor, IconMoon, IconPlay, IconRadar, IconSessions, IconSun, IconWrench,
 } from './icons.tsx';
 import { TooltipLayer } from './ui.tsx';
+import { Palette, usePaletteHotkey } from './Palette.tsx';
+import { IndexBanner } from './IndexBanner.tsx';
+import { IconSearch } from './icons.tsx';
+
+let navFlat: { href: string; label: string }[] | undefined;
+const NAV_FLAT = () => (navFlat ??= NAV.flatMap((g) => g.items.map((i) => ({ href: i.href, label: i.label }))));
 
 const NAV: { group: string; items: { href: string; label: string; icon: (p: React.SVGProps<SVGSVGElement>) => ReactNode; badge?: 'live' | 'tasks' | 'runs' }[] }[] = [
   {
@@ -50,6 +56,9 @@ function Logo() {
 export function Shell({ title, crumbs, actions, children, flush }: { title: ReactNode; crumbs?: ReactNode; actions?: ReactNode; children: ReactNode; flush?: boolean }) {
   const [loc] = useLocation();
   const [open, setOpen] = useState(false);
+  const [pal, setPalRaw] = useState(false);
+  const setPal = useCallback((f: (o: boolean) => boolean) => setPalRaw(f), []);
+  usePaletteHotkey(setPal);
   const p = usePrefs();
   const live = useLive();
   const ov = useOverview('24h');
@@ -72,6 +81,11 @@ export function Shell({ title, crumbs, actions, children, flush }: { title: Reac
             <div className="brand-sub">本地多 harness 观测与控制</div>
           </div>
         </div>
+        <button className="palette-btn" onClick={() => setPalRaw(true)} title="快速跳转 (Ctrl/⌘+K 或 /)">
+          <IconSearch />
+          <span className="label">跳转…</span>
+          <kbd className="label">⌘K</kbd>
+        </button>
         <nav className="nav" aria-label="主导航">
           {NAV.map((g) => (
             <div key={g.group}>
@@ -95,11 +109,6 @@ export function Shell({ title, crumbs, actions, children, flush }: { title: Reac
             <span className={`sdot ${live.connected ? 'live pulse' : 'err'}`} />
             <span className="label muted">{live.connected ? '实时已连接' : '重连中…'}</span>
           </div>
-          {prog && prog.phase !== 'ready' && (
-            <div className="small label muted" title="索引进度">
-              索引 {prog.filesDone}/{prog.filesTotal}
-            </div>
-          )}
           <div className="row">
             <button className="btn ghost sm" onClick={() => prefs.set({ theme: nextTheme[p.theme] })} title={`主题：${themeLabel}（点击切换）`}>
               <ThemeIcon />
@@ -124,10 +133,15 @@ export function Shell({ title, crumbs, actions, children, flush }: { title: Reac
           </div>
           <span className="spacer" />
           {actions}
+          <button className="btn ghost icon palette-top" onClick={() => setPalRaw(true)} aria-label="快速跳转">
+            <IconSearch />
+          </button>
         </header>
+        {prog && prog.phase !== 'ready' && <IndexBanner p={prog} />}
         <div className={`content ${flush ? 'flush' : ''}`}>{children}</div>
       </main>
       <TooltipLayer />
+      {pal && <Palette nav={NAV_FLAT()} onClose={() => setPalRaw(false)} />}
     </div>
   );
 }
