@@ -1,8 +1,16 @@
 import type {
   ContextComposition,
+  Cost,
+  SessionFacets,
+  SessionRef,
+  SessionRow,
+  SessionTreePage,
+  SessionTreeRow,
+  ThalirisTaskActivity,
   FlowGraph,
   Harness,
   HarnessTotals,
+  NavCounts,
   QuotaResponse,
   QuotaWindow,
   SessionDetail,
@@ -98,11 +106,29 @@ export function quota(ix: Indexer, historyRange = '7d'): QuotaResponse {
   return { windows, history };
 }
 
+/** (added) Per task: sessions linked by thalirisTaskId (controller + handoff children) and what of them runs now. */
+export function taskActivity(sums: SessionSummary[]): Map<string, ThalirisTaskActivity> {
+  const m = new Map<string, ThalirisTaskActivity>();
+  for (const s of sums) {
+    if (!s.thalirisTaskId) continue;
+    const a = m.get(s.thalirisTaskId) ?? noActivity();
+    a.linkedSessions++;
+    if (s.status === 'live') a.liveSessions++;
+    if (s.status === 'idle') a.idleSessions++;
+    if (!a.lastActivityAt || s.lastActivityAt > a.lastActivityAt) a.lastActivityAt = s.lastActivityAt;
+    m.set(s.thalirisTaskId, a);
+  }
+  return m;
+}
+
+const noActivity = (): ThalirisTaskActivity => ({ linkedSessions: 0, liveSessions: 0, idleSessions: 0, provenance: 'linked sessions' });
+
 export function thalirisSummaries(ix: Indexer): ThalirisTaskSummary[] {
   const th = ix.thaliris;
   if (!th) return [];
   const look = ix.lookup();
-  const list = [...th.tasks.values()].map((t) => summarizeTask(t, th, look));
+  const act = taskActivity(ix.summaries());
+  const list = [...th.tasks.values()].map((t) => ({ ...summarizeTask(t, th, look), activity: act.get(t.id) ?? noActivity() }));
   const rank = (s: string) => (s === 'ACTIVE' ? 0 : s === 'DONE' ? 2 : 1);
   return list.sort((a, b) => rank(a.status) - rank(b.status) || (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''));
 }
@@ -111,10 +137,22 @@ export function thalirisTask(ix: Indexer, id: string): ThalirisTaskDetail | unde
   const th = ix.thaliris;
   const t = th?.tasks.get(id);
   if (!th || !t) return undefined;
-  return taskDetail(t, th, ix.lookup());
+  return { ...taskDetail(t, th, ix.lookup()), activity: taskActivity(ix.summaries().filter((s) => s.thalirisTaskId === id)).get(id) ?? noActivity() };
 }
 
 // ------------------------------------------------------------ endpoints
+
+/** GET /api/counts (added): navigation badges without the whole overview. */
+export function navCounts(ix: Indexer, runs: { status: string }[]): NavCounts {
+  let activeTasks = 0;
+  for (const t of ix.thaliris?.tasks.values() ?? []) if (String(t.state?.status ?? '') === 'ACTIVE') activeTasks++;
+  return {
+    liveSessions: ix.summaries().filter((s) => s.status === 'live').length,
+    activeTasks,
+    runningRuns: runs.filter((r) => r.status === 'running' || r.status === 'starting').length,
+    indexing: ix.progress,
+  };
+}
 
 export function overview(ix: Indexer, range: string, runs: unknown[]) {
   const since = Date.now() - rangeToMs(range, '24h');
@@ -133,7 +171,7 @@ export function overview(ix: Indexer, range: string, runs: unknown[]) {
   };
 }
 
-export function listSessions(ix: Indexer, q: URLSearchParams): SessionSummary[] {
+export function listSessions(ix: Indexer, q: URLSearchParams): SessionSummary[] | SessionRow[] {
   let list = ix.summaries();
   const harness = q.get('harness');
   const project = q.get('project');
@@ -145,10 +183,13 @@ export function listSessions(ix: Indexer, q: URLSearchParams): SessionSummary[] 
   const task = q.get('thalirisTaskId');
   if (harness) list = list.filter((s) => s.harness === harness);
   if (project) list = list.filter((s) => s.project.toLowerCase().includes(project.toLowerCase()));
-  if (status) list = list.filter((s) => s.status === status);
+  if (status === 'active') list = list.filter((s) => s.status === 'live' || s.status === 'idle'); // (added)
+  else if (status) list = list.filter((s) => s.status === status);
   if (parent) list = list.filter((s) => s.parentId === parent);
   if (topLevel === '1' || topLevel === 'true') list = list.filter((s) => !s.parentId);
   if (task) list = list.filter((s) => s.thalirisTaskId === task);
+  const id = q.get('id'); // (added) exact session id
+  if (id) list = list.filter((s) => s.id === id);
   if (since) {
     const t = /^\d+[hdm]$/.test(since) ? Date.now() - rangeToMs(since) : Date.parse(since);
     if (Number.isFinite(t)) list = list.filter((s) => Date.parse(s.lastActivityAt) >= t);
@@ -158,7 +199,220 @@ export function listSessions(ix: Indexer, q: URLSearchParams): SessionSummary[] 
       [s.id, s.title, s.project, s.model, s.agentRole, s.agentNickname, s.thalirisTaskId].some((v) => v && v.toLowerCase().includes(text)),
     );
   const limit = Math.min(Math.max(Number(q.get('limit') ?? 200) || 200, 1), 5000);
-  return list.slice(0, limit);
+  const page = list.slice(0, limit);
+  return q.get('fields') === 'lean' ? page.map(leanRow) : page;
+}
+
+// ------------------------------------------------------------ (added) lean rows, session tree, facets
+
+/** Codex titles are often the whole first prompt (KBs). List views show one ellipsized line, so lean rows and refs
+ *  carry at most TITLE_MAX characters (search still matches the full title on the server). */
+export const TITLE_MAX = 160;
+const shortTitle = (t: string | undefined) => (t && t.length > TITLE_MAX ? `${t.slice(0, TITLE_MAX - 1)}…` : t);
+
+export function leanRow(s: SessionSummary): SessionRow {
+  return {
+    id: s.id,
+    harness: s.harness,
+    project: s.project,
+    title: shortTitle(s.title),
+    model: s.model,
+    models: s.models,
+    startedAt: s.startedAt,
+    lastActivityAt: s.lastActivityAt,
+    status: s.status,
+    parentId: s.parentId,
+    agentRole: s.agentRole,
+    agentNickname: s.agentNickname,
+    depth: s.depth,
+    thalirisTaskId: s.thalirisTaskId,
+    thalirisRole: s.thalirisRole,
+    cost: s.cost,
+    requests: s.requests,
+    toolCalls: s.toolCalls,
+    errors: s.errors,
+    childCount: s.childCount,
+    contextWindow: s.contextWindow,
+    contextWindowProvenance: s.contextWindowProvenance,
+    lastContextTokens: s.lastContextTokens,
+    tokens: s.usage.total,
+  };
+}
+
+export function sessionRef(s: SessionSummary): SessionRef {
+  return { harness: s.harness, id: s.id, title: shortTitle(s.title), agentNickname: s.agentNickname, agentRole: s.agentRole, thalirisRole: s.thalirisRole, parentId: s.parentId };
+}
+
+/** Sum of per-session estimates. Unpriced parts are excluded and the note says so; when nothing is priced the
+ *  result stays null/unknown (never 0). */
+export function sumCosts(costs: Cost[]): Cost {
+  let usd = 0;
+  let known = 0;
+  let unknown = 0;
+  let partial = false;
+  for (const c of costs) {
+    if (c.usd === null) unknown++;
+    else {
+      usd += c.usd;
+      known++;
+      if (c.note?.startsWith('partial')) partial = true;
+    }
+  }
+  if (!known) return unknown ? { usd: null, provenance: 'unknown', note: 'no priced session' } : { usd: 0, provenance: 'estimate', note: 'no sessions' };
+  if (unknown || partial) return { usd, provenance: 'estimate', note: 'partial: unpriced sessions/requests excluded' };
+  return { usd, provenance: 'estimate' };
+}
+
+const SINCE_MS: Record<string, number> = { '24h': 864e5, '7d': 7 * 864e5, '30d': 30 * 864e5 };
+const keyOf = (s: { harness: string; id: string }) => `${s.harness}:${s.id}`;
+const parentKey = (s: SessionSummary) => (s.parentId ? `${s.harness}:${s.parentId}` : undefined);
+
+/** GET /api/sessions/tree (added). Filters: harness, status (live|idle|ended|active), project (exact cwd), thalirisTaskId
+ *  (alias task), q (substring of id/title/project/model/role/nickname/task), since (24h|7d|30d|<n>h|ISO). sort:
+ *  recent (own lastActivityAt) | tokens | cost (subtree). Paging is over root rows (offset, limit: default 100, max 500).
+ *  expand: comma-separated row keys, or "*" for every row of the page; auto=1 also opens every ancestor of a match
+ *  while filtering. Children of a row are only included when the row is open. */
+export function sessionTree(ix: Indexer, q: URLSearchParams): SessionTreePage {
+  const all = ix.summaries();
+  const byKey = new Map(all.map((s) => [keyOf(s), s]));
+  const kids = new Map<string, SessionSummary[]>();
+  const roots: SessionSummary[] = [];
+  for (const s of all) {
+    const pk = parentKey(s);
+    if (pk && byKey.has(pk)) {
+      const l = kids.get(pk);
+      if (l) l.push(s);
+      else kids.set(pk, [s]);
+    } else roots.push(s);
+  }
+  const subtree = new Map<string, SessionTreeRow['subtree']>();
+  const sub = (s: SessionSummary, guard = 0): SessionTreeRow['subtree'] => {
+    const k = keyOf(s);
+    const hit = subtree.get(k);
+    if (hit) return hit;
+    let sessions = 1;
+    let tokens = s.usage.total;
+    const costs: Cost[] = [s.cost];
+    if (guard < 64)
+      for (const c of kids.get(k) ?? []) {
+        const r = sub(c, guard + 1);
+        sessions += r.sessions;
+        tokens += r.tokens;
+        costs.push(r.cost);
+      }
+    const out = { sessions, tokens, cost: sumCosts(costs) };
+    subtree.set(k, out);
+    return out;
+  };
+
+  const opt = (k: string) => {
+    const v = q.get(k);
+    return v && v !== 'all' ? v : undefined;
+  };
+  const h = opt('harness');
+  const st = opt('status');
+  const project = opt('project');
+  const task = opt('thalirisTaskId') ?? opt('task');
+  const text = q.get('q')?.trim().toLowerCase() || undefined;
+  const sinceP = opt('since');
+  let sinceT = 0;
+  if (sinceP) {
+    const t = SINCE_MS[sinceP] ? Date.now() - SINCE_MS[sinceP] : /^\d+[hdm]$/.test(sinceP) ? Date.now() - rangeToMs(sinceP) : Date.parse(sinceP);
+    if (Number.isFinite(t)) sinceT = t;
+  }
+  const filtering = !!(h || st || project || task || text || sinceT);
+  const match = (s: SessionSummary) =>
+    (!h || s.harness === h) &&
+    (!st || s.status === st || (st === 'active' && (s.status === 'live' || s.status === 'idle'))) &&
+    (!project || s.project === project) &&
+    (!task || s.thalirisTaskId === task) &&
+    (!sinceT || Date.parse(s.lastActivityAt) >= sinceT) &&
+    (!text || [s.id, s.title, s.project, s.model, s.agentRole, s.agentNickname, s.thalirisTaskId].some((v) => v?.toLowerCase().includes(text)));
+
+  // matched rows, plus every ancestor of a match (shown dimmed)
+  const matched = new Set<string>();
+  const shown = new Set<string>();
+  const ancestors = new Set<string>();
+  const mCosts: Cost[] = [];
+  let mTokens = 0;
+  for (const s of all) {
+    if (filtering && !match(s)) continue;
+    const k = keyOf(s);
+    matched.add(k);
+    shown.add(k);
+    mTokens += s.usage.total;
+    mCosts.push(s.cost);
+    let cur = s;
+    for (let i = 0; i < 64; i++) {
+      const pk = parentKey(cur);
+      const p = pk ? byKey.get(pk) : undefined;
+      if (!p || ancestors.has(pk!)) break;
+      ancestors.add(pk!);
+      shown.add(pk!);
+      cur = p;
+    }
+  }
+
+  const sort = q.get('sort') ?? 'recent';
+  const sortFn = (a: SessionSummary, b: SessionSummary) =>
+    sort === 'tokens'
+      ? sub(b).tokens - sub(a).tokens
+      : sort === 'cost'
+        ? (sub(b).cost.usd ?? -1) - (sub(a).cost.usd ?? -1)
+        : b.lastActivityAt.localeCompare(a.lastActivityAt);
+  const visibleKids = (k: string) => (kids.get(k) ?? []).filter((c) => shown.has(keyOf(c)));
+  const shownRoots = roots.filter((r) => shown.has(keyOf(r))).sort(sortFn);
+  const offset = Math.max(0, Number(q.get('offset') ?? 0) || 0);
+  const limit = Math.min(Math.max(Number(q.get('limit') ?? 100) || 100, 1), 500);
+  const expandP = q.get('expand') ?? '';
+  const expandAll = expandP === '*';
+  const expand = new Set(expandAll ? [] : expandP.split(',').filter(Boolean));
+  const auto = filtering && (q.get('auto') === '1' || q.get('auto') === 'true');
+  const isOpen = (k: string) => expandAll || expand.has(k) || (auto && ancestors.has(k));
+
+  const rows: SessionTreeRow[] = [];
+  const seen = new Set<string>();
+  const walk = (list: SessionSummary[], depth: number) => {
+    for (const s of list) {
+      const k = keyOf(s);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const vk = visibleKids(k);
+      const open = vk.length > 0 && isOpen(k);
+      rows.push({ ...leanRow(s), key: k, treeDepth: depth, matched: matched.has(k), visibleChildren: vk.length, children: kids.get(k)?.length ?? 0, open, subtree: sub(s) });
+      if (open && depth < 64) walk([...vk].sort(sortFn), depth + 1);
+    }
+  };
+  walk(shownRoots.slice(offset, offset + limit), 0);
+  return {
+    rows,
+    roots: shownRoots.length,
+    offset,
+    limit,
+    total: all.length,
+    matched: { sessions: matched.size, tokens: mTokens, cost: sumCosts(mCosts) },
+    filtering,
+  };
+}
+
+/** GET /api/sessions/facets (added): cwds of top-level sessions and models per harness, most recently used first. */
+export function sessionFacets(ix: Indexer): SessionFacets {
+  const projects: string[] = [];
+  const seenP = new Set<string>();
+  const models: SessionFacets['models'] = { claude: [], codex: [] };
+  const seenM = { claude: new Set<string>(), codex: new Set<string>() };
+  for (const s of ix.summaries()) {
+    if (!s.parentId && s.project && !seenP.has(s.project)) {
+      seenP.add(s.project);
+      projects.push(s.project);
+    }
+    for (const m of s.models ?? (s.model ? [s.model] : []))
+      if (!seenM[s.harness].has(m)) {
+        seenM[s.harness].add(m);
+        models[s.harness].push(m);
+      }
+  }
+  return { projects: projects.slice(0, 300), models: { claude: models.claude.slice(0, 60), codex: models.codex.slice(0, 60) } };
 }
 
 export async function sessionDetail(ix: Indexer, harness: Harness, id: string, q: URLSearchParams): Promise<SessionDetail | undefined> {
@@ -277,7 +531,10 @@ export function usage(ix: Indexer, range: string, groupBy: string, harnessFilter
       groups.set(key, g);
     }
   }
-  const out = [...groups].map(([key, g]) => ({ key, usage: g.usage, cost: g.acc.result(), requests: g.requests }));
+  const out: UsagePoint[] = [...groups].map(([key, g]) => {
+    const s = groupBy === 'session' ? byKey.get(key) : undefined;
+    return { key, ...(s ? { session: sessionRef(s) } : {}), usage: g.usage, cost: g.acc.result(), requests: g.requests };
+  });
   if (groupBy === 'hour' || groupBy === 'day' || !groupBy) out.sort((a, b) => a.key.localeCompare(b.key));
   else out.sort((a, b) => b.usage.total - a.usage.total);
   return out;
@@ -287,6 +544,7 @@ export function tools(ix: Indexer, range: string, harnessFilter?: string | null)
   const since = Date.now() - rangeToMs(range, '7d');
   const stats = new Map<string, { harness: Harness; calls: number; errors: number; ms: number; timed: number }>();
   const recent: ToolsResponse['recent'] = [];
+  const byKey = new Map(ix.summaries().map((s) => [keyOf(s), s]));
   for (const e of ix.states()) {
     if (harnessFilter && e.harness !== harnessFilter) continue;
     for (const ev of e.state.toolEvents) {
@@ -306,9 +564,17 @@ export function tools(ix: Indexer, range: string, harnessFilter?: string | null)
         recent.push({ ts: new Date(r.t).toISOString(), harness: e.harness, sessionId: e.state.id, name: r.n, target: r.target, isError: r.e ? true : undefined, durationMs: r.d });
   }
   recent.sort((a, b) => b.ts.localeCompare(a.ts));
+  const top = recent.slice(0, 200);
+  const sessions: Record<string, SessionRef> = {};
+  for (const r of top) {
+    const k = `${r.harness}:${r.sessionId}`;
+    const s = byKey.get(k);
+    if (s && !sessions[k]) sessions[k] = sessionRef(s);
+  }
   return {
     stats: [...stats].map(([k, s]) => ({ name: k.split('|')[1], harness: s.harness, calls: s.calls, errors: s.errors, avgMs: s.timed ? Math.round(s.ms / s.timed) : undefined })).sort((a, b) => b.calls - a.calls),
-    recent: recent.slice(0, 200),
+    recent: top,
+    sessions,
   };
 }
 
@@ -351,7 +617,7 @@ export function flow(ix: Indexer, range: string, sessionKey?: string | null): Fl
     const s = byKey.get(key);
     if (!s) continue;
     const nid = `session:${key}`;
-    nodes.set(nid, { id: nid, kind: s.parentId ? 'subagent' : 'session', label: s.title ?? s.agentNickname ?? s.id.slice(0, 8), harness: s.harness });
+    nodes.set(nid, { id: nid, kind: s.parentId ? 'subagent' : 'session', label: shortTitle(s.title) ?? s.agentNickname ?? s.id.slice(0, 8), harness: s.harness, session: { ...sessionRef(s), title: undefined } });
     if (s.userPrompts) edge('user', nid, 'prompt', undefined, s.userPrompts);
     if (s.parentId) {
       const pk = `session:${s.harness}:${s.parentId}`;

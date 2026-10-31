@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { Link, useLocation } from 'wouter';
 import type { Harness, RunInfo, RunStreamEvent } from '../lib/api.ts';
-import { ApiError, queryClient, startRun, stopRun, useRun, useRunOptions, useRuns, useSessions, useSessionsWhere } from '../lib/api.ts';
+import { ApiError, queryClient, startRun, stopRun, useRun, useRunOptions, useRuns, useSessionFacets, useSessionsWhere } from '../lib/api.ts';
 import { ago, clock, compact, duration, fullTime, int, trunc } from '../lib/format.ts';
 import { useNow } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
@@ -81,7 +81,7 @@ export function RunsView() {
 
 function LaunchForm() {
   const opts = useRunOptions();
-  const sessions = useSessions();
+  const facets = useSessionFacets();
   const [, nav] = useLocation();
   const [harness, setHarness] = useState<Harness>('claude');
   const [cwd, setCwd] = useState('');
@@ -101,8 +101,8 @@ function LaunchForm() {
   const effMode = mode && modes.includes(mode) ? mode : defMode;
   const isDanger = dangerous.includes(effMode);
 
-  const projects = useMemo(() => [...new Set((sessions.data ?? []).filter((s) => !s.parentId).map((s) => s.project))].slice(0, 40), [sessions.data]);
-  const models = useMemo(() => [...new Set((sessions.data ?? []).filter((s) => s.harness === harness).flatMap((s) => s.models ?? (s.model ? [s.model] : [])))].slice(0, 30), [sessions.data, harness]);
+  const projects = useMemo(() => (facets.data?.projects ?? []).slice(0, 40), [facets.data]);
+  const models = useMemo(() => (facets.data?.models[harness] ?? []).slice(0, 30), [facets.data, harness]);
 
   const errors = {
     cwd: !cwd.trim() ? '必填：工作目录' : !isAbs(cwd) ? '必须是绝对路径' : '',
@@ -249,7 +249,7 @@ export function RunDetailView({ id }: { id: string }) {
   const [open, setOpen] = useState<Set<number>>(new Set());
   const now = useNow(1000);
   const info = r.data;
-  const runSes = useSessionsWhere({ harness: info?.harness, q: info?.sessionId }, !!info?.sessionId);
+  const runSes = useSessionsWhere({ harness: info?.harness, id: info?.sessionId }, !!info?.sessionId, 5);
   const indexed = info?.sessionId ? runSes.data?.some((x) => x.harness === info.harness && x.id === info.sessionId) : undefined;
 
   useEffect(() => {

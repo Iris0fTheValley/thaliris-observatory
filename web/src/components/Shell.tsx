@@ -1,7 +1,7 @@
 import { useCallback, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Link, useLocation } from 'wouter';
-import { useOverview } from '../lib/api.ts';
+import { useNavCounts } from '../lib/api.ts';
 import { prefs, useLive, usePrefs } from '../lib/store.ts';
 import type { Theme } from '../lib/store.ts';
 import {
@@ -61,11 +61,12 @@ export function Shell({ title, crumbs, actions, children, flush }: { title: Reac
   usePaletteHotkey(setPal);
   const p = usePrefs();
   const live = useLive();
-  const ov = useOverview('24h');
-  const liveCount = ov.data?.live.filter((s) => s.status === 'live').length;
-  const activeTasks = ov.data?.thaliris.filter((t) => t.status === 'ACTIVE').length;
-  const activeRuns = ov.data?.runs.filter((r) => r.status === 'running' || r.status === 'starting').length;
-  const prog = live.progress ?? ov.data?.indexing;
+  // nav badges from GET /api/counts (~300 B), not the whole overview, so list pages stay light
+  const nc = useNavCounts();
+  const liveCount = nc.data?.liveSessions;
+  const activeTasks = nc.data?.activeTasks;
+  const activeRuns = nc.data?.runningRuns;
+  const prog = live.progress ?? nc.data?.indexing;
   const isActive = (href: string) => (href === '/' ? loc === '/' : loc === href || loc.startsWith(`${href}/`));
   const nextTheme: Record<Theme, Theme> = { system: 'dark', dark: 'light', light: 'system' };
   const ThemeIcon = p.theme === 'dark' ? IconMoon : p.theme === 'light' ? IconSun : IconMonitor;

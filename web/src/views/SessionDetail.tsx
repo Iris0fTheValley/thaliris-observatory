@@ -21,7 +21,7 @@ export function SessionDetailView({ harness, id }: { harness: Harness; id: strin
   const [tab, setTab] = useLocal<Tab>('session.tab', 'timeline');
   const d = head.data;
   const s = d?.summary;
-  const par = useSessionsWhere({ harness, q: s?.parentId }, !!s?.parentId);
+  const par = useSessionsWhere({ harness, id: s?.parentId }, !!s?.parentId, 5);
   const parent = s?.parentId ? par.data?.find((x) => x.harness === harness && x.id === s.parentId) : undefined;
 
   return (

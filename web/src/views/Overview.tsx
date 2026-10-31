@@ -1,4 +1,3 @@
-import { useMemo } from 'react';
 import { Link } from 'wouter';
 import type { Harness, RunInfo, SessionSummary, ThalirisTaskSummary } from '../lib/api.ts';
 import { useOverview, useUsage } from '../lib/api.ts';
@@ -6,7 +5,7 @@ import { ago, baseName, compact, normRole, ROLE_LABEL, sessionName, trunc } from
 import { useNow } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
 import { Card, CostVal, Empty, ErrorBox, HarnessTag, Loading, Prov, Sens, Stat, StatusDot, Tok } from '../components/ui.tsx';
-import { Occupancy, QuotaMeter, STALE_MS, SessionLink, sessionHref, taskActivityFrom, taskLastSeen } from '../components/domain.tsx';
+import { Occupancy, QuotaMeter, STALE_MS, SessionLink, sessionHref, isRunning, taskLastSeen } from '../components/domain.tsx';
 import { LiveCount } from './Thaliris.tsx';
 import { roleColor } from '../lib/colors.ts';
 
@@ -80,7 +79,7 @@ export function OverviewView() {
                 </div>
               </Card>
               <Card title="Thaliris 任务" sub="按正在运行 → 最近活动" actions={<Link href="/thaliris" className="small">调度 →</Link>} flush>
-                <ActiveTasks tasks={d.thaliris.filter((t) => t.status === 'ACTIVE')} sessions={d.live.concat(d.recent)} now={now} />
+                <ActiveTasks tasks={d.thaliris.filter((t) => t.status === 'ACTIVE')} now={now} />
               </Card>
             </div>
           </div>
@@ -213,19 +212,18 @@ function LiveBoard({ live, now }: { live: SessionSummary[]; now: number }) {
   );
 }
 
-/** Uses the overview's live + 24h sessions only (not all sessions): enough for "running now" and the 24h staleness cut. */
-function ActiveTasks({ tasks, sessions, now }: { tasks: ThalirisTaskSummary[]; sessions: SessionSummary[]; now: number }) {
-  const act = useMemo(() => taskActivityFrom(sessions), [sessions]);
+/** "Running now" and last activity come from the server (ThalirisTaskSummary.activity, from all linked sessions). */
+function ActiveTasks({ tasks, now }: { tasks: ThalirisTaskSummary[]; now: number }) {
   if (!tasks.length) return <Empty title="没有进行中的 Thaliris 任务" />;
-  const seen = (t: ThalirisTaskSummary) => taskLastSeen(t, act?.get(t.id));
-  const sorted = [...tasks].sort((a, b) => ((act?.get(b.id)?.live ?? 0) > 0 ? 1 : 0) - ((act?.get(a.id)?.live ?? 0) > 0 ? 1 : 0) || (seen(b) ?? '').localeCompare(seen(a) ?? ''));
-  const fresh = sorted.filter((t) => (act?.get(t.id)?.live ?? 0) > 0 || now - Date.parse(seen(t) ?? '1970') <= STALE_MS);
+  const seen = (t: ThalirisTaskSummary) => taskLastSeen(t);
+  const sorted = [...tasks].sort((a, b) => (isRunning(b) ? 1 : 0) - (isRunning(a) ? 1 : 0) || (seen(b) ?? '').localeCompare(seen(a) ?? ''));
+  const fresh = sorted.filter((t) => isRunning(t) || now - Date.parse(seen(t) ?? '1970') <= STALE_MS);
   const stale = sorted.length - fresh.length;
   return (
     <div style={{ maxHeight: 340, overflow: 'auto' }}>
       {fresh.length === 0 && <Empty title="24 小时内没有活动的任务">账本中有 {tasks.length} 个 ACTIVE 任务，但都没有近期活动。</Empty>}
       {fresh.slice(0, 8).map((t) => {
-        const a = act?.get(t.id);
+        const a = t.activity;
         return (
           <Link key={t.id} href={`/thaliris/${t.id}`} className="task-line">
             <div className="row" style={{ minWidth: 0 }}>

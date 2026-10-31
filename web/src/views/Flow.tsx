@@ -2,8 +2,8 @@ import { useMemo, useState } from 'react';
 import { Link, useLocation } from 'wouter';
 import { sankey, sankeyJustify, sankeyLinkHorizontal } from 'd3-sankey';
 import type { SankeyLink, SankeyNode } from 'd3-sankey';
-import type { FlowGraph, Harness, SessionSummary } from '../lib/api.ts';
-import { useFlow, useSessions } from '../lib/api.ts';
+import type { FlowGraph, Harness, SessionRef } from '../lib/api.ts';
+import { useFlow } from '../lib/api.ts';
 import { compact, int, normRole, ROLE_LABEL, sessionName } from '../lib/format.ts';
 import { HARNESS_COLOR, roleColor } from '../lib/colors.ts';
 import { Shell } from '../components/Shell.tsx';
@@ -30,9 +30,10 @@ interface L {
 
 const MAX_ROOTS = 14;
 
-function build(g: FlowGraph, sessions: SessionSummary[] | undefined, mode: Mode) {
-  const sesByNode = new Map<string, SessionSummary>();
-  for (const s of sessions ?? []) sesByNode.set(`session:${s.harness}:${s.id}`, s);
+function build(g: FlowGraph, mode: Mode) {
+  // session nodes carry their own SessionRef (title/role/parent): no session list needed
+  const sesByNode = new Map<string, SessionRef>();
+  for (const n of g.nodes) if (n.session) sesByNode.set(n.id, { ...n.session, title: n.label });
   const flowNode = new Map(g.nodes.map((n) => [n.id, n]));
   const parent = new Map<string, string>();
   for (const e of g.edges) if (e.kind === 'spawn') parent.set(e.to, e.from);
@@ -141,8 +142,7 @@ export function FlowView() {
   const [range, setRange] = useState('24h');
   const [mode, setMode] = useState<Mode>('tokens');
   const flow = useFlow(range);
-  const sessions = useSessions();
-  const model = useMemo(() => (flow.data ? build(flow.data, sessions.data, mode) : undefined), [flow.data, sessions.data, mode]);
+  const model = useMemo(() => (flow.data ? build(flow.data, mode) : undefined), [flow.data, mode]);
 
   return (
     <Shell

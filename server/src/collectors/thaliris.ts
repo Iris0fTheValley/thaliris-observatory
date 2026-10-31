@@ -2,7 +2,7 @@
 // authority state (~/.thaliris/**/task-authority*, project identity, host-maintenance).
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Harness, ThalirisHandoff, ThalirisTaskDetail, ThalirisTaskSummary } from '../../../shared/api.ts';
+import type { Harness, ThalirisFactsDetail, ThalirisHandoff, ThalirisTaskDetail, ThalirisTaskSummary } from '../../../shared/api.ts';
 import { sha256, toIso } from '../util/misc.ts';
 
 const CTX = '.context';
@@ -359,6 +359,15 @@ export function taskDetail(t: TaskRec, idx: ThalirisIndex, look: SessionLookup):
   for (const j of latest.values()) outcomes[j.outcome] = (outcomes[j.outcome] ?? 0) + 1;
   const judged = latest.size;
 
+  const factsDetail = buildFactsDetail({
+    status: s.status,
+    nativeStatuses: [...t.claudeDispatches.map((d) => d.native_status), ...t.codexChildren.map((c) => c.native_terminal_status ?? (c.started ? 'started' : undefined))],
+    isTerminal: terminal,
+    verificationResults: vr,
+    requirementIds: e.requirements.map((r: any) => String(r.id)),
+    latestOutcomes: latest,
+  });
+
   return {
     ...sum,
     requirements: e.requirements.map((r: any) => ({ id: String(r.id), label: String(r.label ?? r.workchain_ref ?? r.id), latestOutcome: latest.get(r.id)?.outcome })),
@@ -390,5 +399,106 @@ export function taskDetail(t: TaskRec, idx: ThalirisIndex, look: SessionLookup):
             .join(', ')}; ${Math.max(0, e.requirements.length - judged)} requirement(s) unjudged`
         : undefined,
     },
+    factsDetail,
   };
+}
+
+// ---------------------------------------------------------------- structured facts (added)
+
+const PASS_RE = /^(pass|passed|ok|success|succeeded|green|satisfied)$/i;
+const FAIL_RE = /^(fail|failed|failure|error|errored|red|broken)$/i;
+
+function verificationStatus(v: any): string | undefined {
+  if (v == null) return undefined;
+  if (typeof v === 'string') return v;
+  const x = v.status ?? v.outcome ?? v.result ?? v.verdict;
+  return x == null ? undefined : String(x);
+}
+
+/** Four separate facts with numbers; counts that the ledger does not report are null, never 0. */
+export function buildFactsDetail(x: {
+  status: unknown;
+  nativeStatuses: (string | undefined)[];
+  isTerminal: (s?: string) => boolean;
+  verificationResults: any[];
+  requirementIds: string[];
+  latestOutcomes: Map<string, any>;
+}): ThalirisFactsDetail {
+  const status = typeof x.status === 'string' && x.status ? x.status : null;
+
+  const byStatus: Record<string, number> = {};
+  let terminal = 0;
+  let statusUnknown = 0;
+  for (const ns of x.nativeStatuses) {
+    if (!ns) {
+      statusUnknown++;
+      continue;
+    }
+    byStatus[ns] = (byStatus[ns] ?? 0) + 1;
+    if (x.isTerminal(ns)) terminal++;
+  }
+  const total = x.nativeStatuses.length;
+  const nativeCompleted: ThalirisFactsDetail['nativeCompleted'] = total
+    ? { state: terminal === total ? 'all_terminal' : 'some_open', total, terminal, open: total - terminal - statusUnknown, statusUnknown, byStatus, provenance: 'native lifecycle records' }
+    : { state: 'unreported', total: null, terminal: null, open: null, statusUnknown: null, byStatus: {}, provenance: 'native lifecycle records' };
+
+  const vr = x.verificationResults;
+  let passed = 0;
+  let failed = 0;
+  let unknown = 0;
+  for (const v of vr) {
+    const st = verificationStatus(v);
+    if (st && PASS_RE.test(st)) passed++;
+    else if (st && FAIL_RE.test(st)) failed++;
+    else unknown++;
+  }
+  const lastStatus = vr.length ? verificationStatus(vr[vr.length - 1]) : undefined;
+  const tests: ThalirisFactsDetail['tests'] = vr.length
+    ? {
+        state: lastStatus && PASS_RE.test(lastStatus) ? 'passed' : lastStatus && FAIL_RE.test(lastStatus) ? 'failed' : 'unknown',
+        results: vr.length,
+        passed,
+        failed,
+        unknown,
+        ...(lastStatus ? { lastStatus } : {}),
+        provenance: 'ledger verification_results',
+      }
+    : { state: 'unreported', results: null, passed: null, failed: null, unknown: null, provenance: 'ledger verification_results' };
+
+  let satisfied = 0;
+  let noCurrentImpact = 0;
+  let repair = 0;
+  let unknownOutcome = 0;
+  let judged = 0;
+  const other: Record<string, number> = {};
+  const reqs = new Set(x.requirementIds);
+  // judgments on requirement ids missing from the requirement list still count as judged outcomes
+  const ids = new Set([...reqs, ...x.latestOutcomes.keys()]);
+  for (const id of ids) {
+    const j = x.latestOutcomes.get(id);
+    if (!j) continue;
+    judged++;
+    const o = String(j.outcome ?? '');
+    if (o === 'satisfied') satisfied++;
+    else if (o === 'no-current-impact') noCurrentImpact++;
+    else if (o === 'repair') repair++;
+    else if (o === 'unknown' || !o) unknownOutcome++;
+    else other[o] = (other[o] ?? 0) + 1;
+  }
+  const requirements = ids.size;
+  const unjudged = Math.max(0, requirements - judged);
+  const resolved = satisfied + noCurrentImpact;
+  const productAcceptance: ThalirisFactsDetail['productAcceptance'] = {
+    state: !requirements ? 'unreported' : !judged ? 'unjudged' : resolved === requirements ? 'accepted' : resolved > 0 ? 'partial' : 'not_accepted',
+    requirements,
+    judged,
+    unjudged,
+    satisfied,
+    noCurrentImpact,
+    repair,
+    unknownOutcome,
+    other,
+    provenance: 'controller judgments (latest per requirement)',
+  };
+  return { coreStatus: { state: status ? 'reported' : 'unknown', status, provenance: 'ledger state.json' }, nativeCompleted, tests, productAcceptance };
 }

@@ -67,18 +67,47 @@ interface Live {
 export const live = createStore<Live>({ connected: false, events: 0 });
 export const useLive = () => useSyncExternalStore(live.subscribe, live.get);
 
-/** Invalidation is batched: busy sessions emit many events, a refetch at most every ~2.5 s is plenty. */
-const pending = new Set<string>();
-let flushTimer: number | undefined;
-function invalidate(key: unknown[]) {
-  pending.add(JSON.stringify(key));
-  if (flushTimer) return;
-  flushTimer = window.setTimeout(() => {
-    flushTimer = undefined;
-    const keys = [...pending].map((k) => JSON.parse(k) as unknown[]);
-    pending.clear();
+/** Invalidation is batched: busy sessions emit many events. Detail/overview keys refetch at most every ~2.5 s, list
+ *  keys (session tree, task list, linked-session slices) at most every ~5 s. TanStack only refetches *active* (mounted)
+ *  queries on invalidation, so only the visible list query is ever refetched — never a full session list. */
+type Batch = { delay: number; keys: Map<string, unknown[]>; preds: Map<string, (k: readonly unknown[]) => boolean>; timer?: number };
+const fast: Batch = { delay: 2500, keys: new Map(), preds: new Map() };
+const slow: Batch = { delay: 5000, keys: new Map(), preds: new Map() };
+/** Queries where only a status change matters right away (nav badges, task "running now"); token growth can wait. */
+const lazy: Batch = { delay: 30_000, keys: new Map(), preds: new Map() };
+const lastStatus = new Map<string, string | undefined>();
+function schedule(b: Batch) {
+  if (b.timer) return;
+  b.timer = window.setTimeout(() => {
+    b.timer = undefined;
+    const keys = [...b.keys.values()];
+    const preds = [...b.preds.values()];
+    b.keys.clear();
+    b.preds.clear();
     for (const k of keys) queryClient.invalidateQueries({ queryKey: k });
-  }, 2500);
+    if (preds.length) queryClient.invalidateQueries({ predicate: (q) => preds.some((p) => p(q.queryKey)) });
+  }, b.delay);
+}
+function invalidate(key: unknown[], b: Batch = fast) {
+  b.keys.set(JSON.stringify(key), key);
+  schedule(b);
+}
+/** `id` dedupes predicates within one batch window. */
+function invalidateWhere(id: string, pred: (k: readonly unknown[]) => boolean, b: Batch = slow) {
+  b.preds.set(id, pred);
+  schedule(b);
+}
+
+/** ['sessions','where',{...}] slices: refetch only if the event's session can be in the slice. */
+function whereConcerns(k: readonly unknown[], ev: { id: string; harness: string; parentId?: string; thalirisTaskId?: string }) {
+  if (k[0] !== 'sessions' || k[1] !== 'where') return false;
+  const w = (k[2] ?? {}) as Record<string, string | undefined>;
+  if (w.harness && w.harness !== ev.harness) return false;
+  if (w.thalirisTaskId) return w.thalirisTaskId === ev.thalirisTaskId;
+  if (w.id) return w.id === ev.id;
+  if (w.parentId) return w.parentId === ev.parentId;
+  if (w.q) return ev.id.includes(w.q);
+  return true;
 }
 
 export function connectEvents(): () => void {
@@ -100,13 +129,26 @@ export function connectEvents(): () => void {
       } catch {
         return;
       }
+      const prevPhase = live.get().progress?.phase;
       live.set((s) => ({ ...s, connected: true, lastEventAt: Date.now(), events: s.events + 1, progress: ev.type === 'index_progress' ? ev.progress : s.progress }));
       switch (ev.type) {
-        case 'session_updated':
-          invalidate(['overview']);
-          invalidate(['sessions']);
+        case 'session_updated': {
+          const sk = `${ev.harness}:${ev.id}`;
+          const statusChanged = lastStatus.get(sk) !== ev.status;
+          lastStatus.set(sk, ev.status);
+          invalidate(['overview']); // only refetched while the overview page is mounted
           invalidate(['session', ev.harness, ev.id]);
+          // list views: the visible tree page / palette search (bounded) and only the slices this session belongs to
+          invalidate(['sessions', 'tree'], slow);
+          invalidate(['sessions', 'search'], slow);
+          invalidateWhere(`w:${sk}`, (k) => whereConcerns(k, ev));
+          invalidate(['counts'], statusChanged ? slow : lazy);
+          if (ev.thalirisTaskId) {
+            invalidate(['thaliris', 'list'], statusChanged ? slow : lazy);
+            invalidate(['thaliris', 'task', ev.thalirisTaskId], slow);
+          }
           break;
+        }
         case 'quota':
           invalidate(['quota']);
           invalidate(['overview']);
@@ -115,17 +157,24 @@ export function connectEvents(): () => void {
           queryClient.setQueryData(['runs', ev.run.id], ev.run);
           invalidate(['runs']);
           invalidate(['overview']);
+          invalidate(['counts']);
           break;
         case 'thaliris_task':
           invalidate(['thaliris']);
           invalidate(['overview']);
+          invalidate(['counts']);
           break;
         case 'index_progress':
           // while indexing, totals grow: refresh the overview (batched) so first load visibly fills in
           if (ev.progress.phase !== 'ready') invalidate(['overview']);
-          if (ev.progress.phase === 'ready') {
+          // only on the transition to ready: every (re)connect starts with an index_progress snapshot, and a page
+          // that loaded after indexing finished already has fresh data
+          if (ev.progress.phase === 'ready' && prevPhase !== undefined && prevPhase !== 'ready') {
             invalidate(['overview']);
+            invalidate(['counts']);
             invalidate(['sessions']);
+            invalidate(['facets']);
+            invalidate(['thaliris']);
             invalidate(['health']);
           }
           break;

@@ -28,7 +28,7 @@ launch headless runs when the user explicitly asks for one.
 | Never reads Thaliris authority state (`~/.thaliris/**/task-authority*`, project identity, host-maintenance) nor `auth.json` / `.credentials.json`, nor the `<pid>.*.key` files beside the Claude session registry | `collectors/thaliris.ts`, `collectors/claude.ts` |
 | App state only in `OBSERVATORY_HOME` (default `~/.thaliris-observatory`): `config.json`, `cache/index-v*.json`, `runs/<id>/`, `quota/claude-statusline.jsonl` (written by the opt-in script) | `config.ts`, `index/indexer.ts`, `runs/launcher.ts` |
 | Every number carries provenance; unknown is `null` + `unknown`, never `0` | `model/pricing.ts` (`CostAcc`), `collectors/quota.ts` |
-| Core status / native completion / tests / product acceptance are separate fields | `ThalirisTaskDetail.facts` |
+| Core status / native completion / tests / product acceptance are separate fields | `ThalirisTaskDetail.facts`, `.factsDetail` |
 | Runs only start on `POST /api/runs`; safe defaults (Claude permission mode `default`, Codex sandbox `read-only`); `bypassPermissions` and `danger-full-access` are refused unless `allowDangerousRunModes: true` in config | `runs/launcher.ts` |
 | No Docker, no build step for the server (Node 24 type stripping, erasable TS only), npm only | `server/package.json` |
 
@@ -136,8 +136,9 @@ Semantics that needed a decision:
    workspace-write`.
 5. Timeline tool outputs are capped at 64 KiB per event (`tool.outputTruncated`). Full text otherwise.
 
-Additional query parameters: `/api/sessions` also accepts `status`, `parentId`, `topLevel=1`,
-`thalirisTaskId`; `/api/usage` accepts `harness`; `/api/quota` accepts `range` (history window);
+Additional query parameters: `/api/sessions` also accepts `status` (incl. `active` = live or idle), `parentId`, `topLevel=1`,
+`thalirisTaskId`, `id` (exact), `fields=lean` (returns `SessionRow[]`: no `usage` split, `sourcePath`, `nativeCost`…;
+`tokens` = `usage.total`; title capped at 160 chars); `/api/usage` accepts `harness`; `/api/quota` accepts `range` (history window);
 `/api/runs/:id/events` honours `Last-Event-ID` / `?after=<seq>`; `GET /api/runs/:id` returns one `RunInfo`.
 
 `GET /api/sessions/:h/:id` (session detail) also accepts, both added for the web UI timeline:
@@ -151,6 +152,47 @@ Additional query parameters: `/api/sessions` also accepts `status`, `parentId`, 
   timeline after the first page; on the largest local session these extras were ~1.2 MB of every 600-event page.
 
 Both are covered by `server/test/http.test.ts` and `server/test/timeline-filter.test.ts`.
+
+### Bounded list endpoints (added)
+
+No web view fetches the whole session list any more (it was `/api/sessions?limit=5000`, ~1.07 MB / ~825 sessions on the
+development machine, refetched on live updates by the sessions, flow, tools, usage, runs and task-list pages).
+
+* `GET /api/sessions/tree` → `SessionTreePage`. Same filters as the sessions view (`harness`, `status` incl. `active`,
+  `project` = exact cwd, `thalirisTaskId`/`task`, `q`, `since` = `24h|7d|30d|<n>h|ISO`), `sort=recent|tokens|cost`
+  (tokens/cost by subtree). Paging is over **root rows** (`offset`, `limit` default 100, max 500). A match's ancestors are
+  included with `matched: false` (the UI dims them). Children are included only for open rows: `expand=<key,key…>` or
+  `expand=*` (every row of the page), and `auto=1` opens every ancestor of a match while filtering. Each row is a lean
+  `SessionRow` plus `key`, `treeDepth`, `children` (all), `visibleChildren` (under the filters), `open` and
+  `subtree {sessions, tokens, cost}`. The page also returns `roots` (paging total), `total` (all sessions) and
+  `matched {sessions, tokens, cost}`. Subtree/matched cost sums per-session estimates: unpriced parts are excluded and the
+  note says `partial`; nothing priced at all stays `usd: null, provenance: unknown` (`sumCosts`).
+* `GET /api/sessions/facets` → `SessionFacets` (`projects` of top-level sessions, `models` per harness, newest first).
+* `GET /api/counts` → `NavCounts` (`liveSessions`, `activeTasks`, `runningRuns`, `indexing`): the navigation badges
+  on every page, instead of the whole overview (~38 KB).
+* `ThalirisTaskSummary.activity` (`ThalirisTaskActivity`): `linkedSessions`, `liveSessions`, `idleSessions`,
+  `lastActivityAt`, `provenance: 'linked sessions'`, computed from all indexed sessions whose `thalirisTaskId` is the task
+  (Controller + handoff children). Also on the task detail and on `Overview.thaliris`.
+* Session names without the list: `FlowGraph.nodes[].session` (`SessionRef`; title omitted because it is the label),
+  `UsagePoint.session` (`groupBy=session`), `ToolsResponse.sessions` (one `SessionRef` per session named in `recent`).
+  Titles in lean rows / refs (and session flow-node labels) are capped at 160 characters: Codex titles are often the whole
+  first prompt (one row carried 23 KB); `q` search still matches the full title.
+* SSE `session_updated` also carries `parentId` and `thalirisTaskId` so the UI refetches only queries the event can affect.
+
+Covered by `server/test/lists.test.ts`.
+
+### Structured Thaliris facts (added)
+
+`ThalirisTaskDetail.factsDetail` (`ThalirisFactsDetail`, built by `buildFactsDetail` in `collectors/thaliris.ts`) keeps the
+four facts separate and numeric so the UI can word them; the English `facts` strings are unchanged for compatibility.
+A count the ledger does not report is `null`, never `0`.
+
+| Fact | `state` | Numbers | Source |
+|---|---|---|---|
+| `coreStatus` | `reported` / `unknown` | raw `status` | ledger `status` |
+| `nativeCompleted` | `unreported` (no lifecycle record) / `all_terminal` / `some_open` | `total`, `terminal`, `open`, `statusUnknown`, `byStatus` | Claude dispatches + Codex children (terminal = same regex as the English string; e.g. `interrupted` is not terminal) |
+| `tests` | `unreported` / `passed` / `failed` / `unknown` (by the **last** result) | `results`, `passed`, `failed`, `unknown`, `lastStatus` | ledger `verification_results` (status/outcome/result/verdict) |
+| `productAcceptance` | `unreported` (no requirements) / `unjudged` / `accepted` / `partial` / `not_accepted` | `requirements`, `judged`, `unjudged`, `satisfied`, `noCurrentImpact`, `repair`, `unknownOutcome`, `other` | latest Controller judgment per requirement; `satisfied` and `no-current-impact` count as resolved |
 
 `GET /api/runs/options` (added with the web UI) returns `RunOptions`: per harness the modes that
 `POST /api/runs` accepts right now, the default (safe) mode and the dangerous modes, plus
@@ -188,8 +230,20 @@ streams), wouter (routing), d3-sankey (flow). Charts are hand-rolled SVG (`web/s
 to keep the bundle small (~135 KB gzip) and the visual language consistent. Types are imported from
 `shared/api.ts`; nothing is forked.
 
-* **Live updates:** one `EventSource('/api/events')`; events invalidate the affected TanStack queries,
-  batched to at most one refetch per key every ~2.5 s (busy sessions emit many events).
+* **Live updates:** one `EventSource('/api/events')`; events invalidate the affected TanStack queries in batches. TanStack
+  refetches only *mounted* queries, so a page refetches only its own (bounded) query. Detail/overview keys: at most every
+  ~2.5 s. List keys (the visible session-tree page, palette search, `['sessions','where',…]` slices): at most every ~5 s,
+  and a slice only when the event's session can be in it (same task / id / parent, from the event's `thalirisTaskId` /
+  `parentId`). Task list and nav counts: ~5 s when the session's status changed, otherwise at most every 30 s; the task list
+  only for sessions linked to a task. Usage, tools and flow are not refetched by session events (as before). The
+  `index_progress` snapshot that every (re)connect sends no longer triggers a refetch; only the transition to `ready` does.
+* **No full session list:** sessions page = `/api/sessions/tree` (50 roots per page, 再加载 for more; expanding/collapsing
+  changes `expand=`), launch form and project filter = `/api/sessions/facets`, palette = `/api/sessions?q=…&fields=lean&limit=40`
+  (empty query: `status=active`), task detail = `/api/sessions?thalirisTaskId=…&fields=lean`, parent / run session =
+  `?id=…`, nav badges = `/api/counts`. Measured on the development machine (per page load): every list page dropped the
+  1.07 MB session list and the 38 KB overview (nav now 251 B); /sessions loads a 42 KB tree page + 6 KB facets + 23 KB tasks.
+* **Thaliris facts** are rendered in Chinese from `factsDetail` (核心状态 / 原生完成 / 测试 / 产品验收); an unreported fact
+  shows 未知 with the reason, never 0 or 完成.
 * **Large sessions:** the session timeline is fetched in pages of 600 events (`offset`/`limit`, `timelineOnly=1`
   after the first page) on demand as you scroll (oldest- or newest-first). Type filters run on the server
   (`filter=`), so a filtered view downloads only matching events; "加载全部" is an explicit choice. Tool results
@@ -201,8 +255,8 @@ to keep the bundle small (~135 KB gzip) and the visual language consistent. Type
   for state and always paired with an icon or label.
 * **Demo mode** (演示模式) adds `.privacy` to `<html>` and masks every `.sensitive` element (titles,
   prompts, paths, transcript text) — use it before taking screenshots.
-* **Thaliris "now" vs ledger status:** ledger `ACTIVE` only means the task is open. What runs *now* is derived
-  client-side from the task's linked sessions (`thalirisTaskId`, status `live`/`idle`); task lists sort by
+* **Thaliris "now" vs ledger status:** ledger `ACTIVE` only means the task is open. What runs *now* comes from the
+  server (`ThalirisTaskSummary.activity`, from the task's linked sessions: `thalirisTaskId`, status `live`/`idle`); task lists sort by
   running → most recent activity (newer of `state.json` mtime and linked-session activity), and ACTIVE tasks with
   no activity for 24 h are shown as 闲置 (dimmed), not hidden.
 * **Dispatch Gantt ends:** Codex handoff records carry no end time. A bar ends at the ledger end if present;

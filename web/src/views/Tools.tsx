@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { Link } from 'wouter';
 import type { Harness } from '../lib/api.ts';
-import { useSessions, useTools } from '../lib/api.ts';
+import { useTools } from '../lib/api.ts';
 import { ago, compact, fullTime, int, ms, sessionName } from '../lib/format.ts';
 import { HARNESS_COLOR } from '../lib/colors.ts';
 import { useNow } from '../lib/store.ts';
@@ -15,9 +15,7 @@ export function ToolsView() {
   const [text, setText] = useState('');
   const [errOnly, setErrOnly] = useState(false);
   const q = useTools(range, h === 'all' ? undefined : h);
-  const sessions = useSessions();
   const now = useNow(15_000);
-  const sesMap = useMemo(() => new Map((sessions.data ?? []).map((s) => [`${s.harness}:${s.id}`, s])), [sessions.data]);
   const stats = (q.data?.stats ?? []).filter((s) => !text || s.name.toLowerCase().includes(text.toLowerCase()));
   const top = stats.slice(0, 16);
   const max = Math.max(1, ...top.map((s) => s.calls));
@@ -134,7 +132,7 @@ export function ToolsView() {
                 </thead>
                 <tbody>
                   {recent.map((r, i) => {
-                    const s = sesMap.get(`${r.harness}:${r.sessionId}`);
+                    const s = q.data?.sessions?.[`${r.harness}:${r.sessionId}`]; // named by the server: no session list needed
                     return (
                       <tr key={i} style={r.isError ? { background: 'var(--crit-wash)' } : undefined}>
                         <td className="small muted nowrap" title={fullTime(r.ts)}>

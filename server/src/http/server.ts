@@ -132,7 +132,13 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
         for (const e of evs) {
           if (e.type === 'session_updated') {
             const s = indexer.findEntry(e.harness, e.id);
-            if (s) e.status = indexer.statusOf(s).status;
+            if (s) {
+              // (added) parent + task let the UI refetch only the list queries this session can affect
+              const sum = indexer.summarize(s, indexer.thaliris);
+              e.status = sum.status;
+              if (sum.parentId) e.parentId = sum.parentId;
+              if (sum.thalirisTaskId) e.thalirisTaskId = sum.thalirisTaskId;
+            }
           }
           broadcast(e);
         }
@@ -231,6 +237,9 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     }
     if (m === 'GET' && p === '/api/overview') return json(res, 200, Q.overview(indexer, q.get('range') ?? '24h', runs.list().slice(0, 20)));
     if (m === 'GET' && p === '/api/sessions') return json(res, 200, Q.listSessions(indexer, q));
+    if (m === 'GET' && p === '/api/counts') return json(res, 200, Q.navCounts(indexer, runs.list()));
+    if (m === 'GET' && p === '/api/sessions/tree') return json(res, 200, Q.sessionTree(indexer, q));
+    if (m === 'GET' && p === '/api/sessions/facets') return json(res, 200, Q.sessionFacets(indexer));
     if (m === 'GET' && (mm = /^\/api\/sessions\/(claude|codex)\/([^/]+)\/context$/.exec(p))) {
       const r = await Q.sessionContext(indexer, mm[1] as Harness, decodeURIComponent(mm[2]));
       return r ? json(res, 200, r) : json(res, 404, { error: 'session not found' });

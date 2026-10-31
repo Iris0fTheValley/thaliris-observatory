@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'wouter';
 import type { Cost, Harness, UsagePoint } from '../lib/api.ts';
-import { useSessions, useUsage } from '../lib/api.ts';
+import { useUsage } from '../lib/api.ts';
 import { baseName, compact, int, sessionName, usd } from '../lib/format.ts';
 import { HARNESS_COLOR, TOKEN_TYPES } from '../lib/colors.ts';
 import { useLocal } from '../lib/store.ts';
@@ -153,8 +153,6 @@ function sumCosts(cs: Cost[]): Cost {
 function Breakdown({ range }: { range: string }) {
   const [by, setBy] = useState<'model' | 'project' | 'session'>('model');
   const q = useUsage(range, by);
-  const sessions = useSessions();
-  const sesMap = useMemo(() => new Map((sessions.data ?? []).map((s) => [`${s.harness}:${s.id}`, s])), [sessions.data]);
   const rows = (q.data ?? []).slice(0, 60);
   const max = Math.max(1, ...rows.map((r) => r.usage.total));
   const sum = (q.data ?? []).reduce((a, r) => a + r.usage.total, 0);
@@ -185,7 +183,7 @@ function Breakdown({ range }: { range: string }) {
             </thead>
             <tbody>
               {rows.map((r) => {
-                const s = by === 'session' ? sesMap.get(r.key) : undefined;
+                const s = by === 'session' ? r.session : undefined; // named by the server
                 return (
                   <tr key={r.key}>
                     <td className="ellipsis" style={{ maxWidth: 360 }}>

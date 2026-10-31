@@ -1,13 +1,13 @@
 import { useMemo, useState } from 'react';
 import { Link, useLocation } from 'wouter';
-import type { SessionSummary, ThalirisHandoff, ThalirisTaskDetail, ThalirisTaskSummary } from '../lib/api.ts';
+import type { SessionRow, ThalirisHandoff, ThalirisTaskDetail, ThalirisTaskSummary } from '../lib/api.ts';
 import { useSessionsWhere, useTask, useTasks } from '../lib/api.ts';
 import { ago, baseName, compact, dateTime, duration, fullTime, normRole, ROLE_LABEL } from '../lib/format.ts';
 import { roleColor, SLOTS, OTHER } from '../lib/colors.ts';
 import { useLocal, useNow } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
-import { Card, CopyText, Empty, ErrorBox, HarnessTag, Legend, Loading, Prov, Sens, Seg, Stat, TipRows, tip } from '../components/ui.tsx';
-import { STALE_MS, sessionHref, taskActivityFrom, taskLastSeen, useTaskActivity } from '../components/domain.tsx';
+import { Card, CopyText, Empty, ErrorBox, HarnessTag, Legend, Loading, Sens, Seg, Stat, TipRows, tip } from '../components/ui.tsx';
+import { STALE_MS, isRunning, sessionHref, taskLastSeen } from '../components/domain.tsx';
 import type { TaskActivity } from '../components/domain.tsx';
 import { IconAlert, IconCheck, IconInfo, IconSearch, IconX } from '../components/icons.tsx';
 
@@ -19,15 +19,15 @@ export function TasksView() {
   const [st, setSt] = useState('all');
   const [text, setText] = useState('');
   const now = useNow(60_000);
-  const act = useTaskActivity();
-  const seen = (t: ThalirisTaskSummary) => taskLastSeen(t, act?.get(t.id));
+  // running / last activity come from the server (ThalirisTaskSummary.activity): no session list is fetched here
+  const seen = (t: ThalirisTaskSummary) => taskLastSeen(t);
   const list = (q.data ?? [])
-    .filter((t) => (st === 'all' || (st === 'running' ? (act?.get(t.id)?.live ?? 0) > 0 : t.status === st)) && (!text || [t.id, t.goal, t.milestone, t.workspace].some((v) => v?.toLowerCase().includes(text.toLowerCase()))))
-    .sort((a, b) => (act?.get(b.id)?.live ?? 0 ? 1 : 0) - (act?.get(a.id)?.live ?? 0 ? 1 : 0) || (seen(b) ?? '').localeCompare(seen(a) ?? ''));
+    .filter((t) => (st === 'all' || (st === 'running' ? isRunning(t) : t.status === st)) && (!text || [t.id, t.goal, t.milestone, t.workspace].some((v) => v?.toLowerCase().includes(text.toLowerCase()))))
+    .sort((a, b) => (isRunning(b) ? 1 : 0) - (isRunning(a) ? 1 : 0) || (seen(b) ?? '').localeCompare(seen(a) ?? ''));
   const statuses = [...new Set((q.data ?? []).map((t) => t.status))];
   const tot = q.data ?? [];
-  const runningTasks = tot.filter((t) => (act?.get(t.id)?.live ?? 0) > 0).length;
-  const staleActive = tot.filter((t) => t.status === 'ACTIVE' && !(act?.get(t.id)?.live) && now - Date.parse(seen(t) ?? '1970') > STALE_MS).length;
+  const runningTasks = tot.filter(isRunning).length;
+  const staleActive = tot.filter((t) => t.status === 'ACTIVE' && !isRunning(t) && now - Date.parse(seen(t) ?? '1970') > STALE_MS).length;
   return (
     <Shell title="Thaliris 调度">
       {q.error && <ErrorBox error={q.error} />}
@@ -39,7 +39,7 @@ export function TasksView() {
               <Stat label="任务" value={tot.length} foot={statuses.map((s) => `${s} ${tot.filter((t) => t.status === s).length}`).join(' · ')} />
               <Stat
                 label="正在运行"
-                value={act ? runningTasks : '…'}
+                value={runningTasks}
                 foot={`有运行中子会话的任务 · 账本 ACTIVE ${tot.filter((t) => t.status === 'ACTIVE').length}${staleActive ? `（其中 ${staleActive} 个超过 24h 无活动）` : ''}`}
               />
               <Stat label="交接 (handoff)" value={compact(tot.reduce((a, t) => a + t.counts.handoffs, 0))} foot="所有任务合计" />
@@ -73,9 +73,9 @@ export function TasksView() {
                 </thead>
                 <tbody>
                   {list.map((t) => {
-                    const a = act?.get(t.id);
+                    const a = t.activity;
                     const last = seen(t);
-                    const stale = !a?.live && now - Date.parse(last ?? '1970') > STALE_MS;
+                    const stale = !isRunning(t) && now - Date.parse(last ?? '1970') > STALE_MS;
                     return (
                     <tr key={t.id} className={`clickable ${stale && t.status === 'ACTIVE' ? 'dim' : ''}`} onClick={() => nav(`/thaliris/${t.id}`)}>
                       <td>
@@ -139,17 +139,17 @@ function TaskStatus({ s, stale }: { s: string; stale?: boolean }) {
 }
 
 export function LiveCount({ a }: { a?: TaskActivity }) {
-  if (!a || (!a.live && !a.idle)) return <span className="faint small">—</span>;
+  if (!a || (!a.liveSessions && !a.idleSessions)) return <span className="faint small">—</span>;
   return (
-    <span className="row small" style={{ gap: 6 }} title={`关联会话：${a.live} 运行中 · ${a.idle} 空闲 · 共 ${a.sessions}`}>
-      {a.live > 0 && (
+    <span className="row small" style={{ gap: 6 }} title={`关联会话：${a.liveSessions} 运行中 · ${a.idleSessions} 空闲 · 共 ${a.linkedSessions}`}>
+      {a.liveSessions > 0 && (
         <span className="row" style={{ gap: 4, color: 'var(--good-ink)' }}>
-          <span className="sdot live pulse" /> {a.live}
+          <span className="sdot live pulse" /> {a.liveSessions}
         </span>
       )}
-      {a.idle > 0 && (
+      {a.idleSessions > 0 && (
         <span className="row muted" style={{ gap: 4 }}>
-          <span className="sdot idle" /> {a.idle}
+          <span className="sdot idle" /> {a.idleSessions}
         </span>
       )}
     </span>
@@ -180,8 +180,9 @@ export function TaskDetailView({ id }: { id: string }) {
 }
 
 function TaskBody({ t }: { t: ThalirisTaskDetail }) {
-  const linked = useSessionsWhere({ thalirisTaskId: t.id });
-  const a = useMemo(() => (linked.data ? taskActivityFrom(linked.data).get(t.id) : undefined), [linked.data, t.id]);
+  // lean rows of the task's own sessions (bounded by the task), for the dispatch Gantt
+  const linked = useSessionsWhere<SessionRow>({ thalirisTaskId: t.id, fields: 'lean' });
+  const a = t.activity;
   return (
     <div className="stack">
       <div className="row wrap small muted" style={{ gap: 12 }}>
@@ -205,9 +206,9 @@ function TaskBody({ t }: { t: ThalirisTaskDetail }) {
           </Link>
         )}
         <Link href={`/sessions?task=${encodeURIComponent(t.id)}`} className="chip">
-          关联会话{a ? ` ${a.sessions}` : ''}
+          关联会话{a ? ` ${a.linkedSessions}` : ''}
         </Link>
-        {a && (a.live > 0 || a.idle > 0) && <LiveCount a={a} />}
+        {a && (a.liveSessions > 0 || a.idleSessions > 0) && <LiveCount a={a} />}
       </div>
       <Facts t={t} />
       <Dispatch t={t} sessions={linked.data} />
@@ -224,24 +225,187 @@ function TaskBody({ t }: { t: ThalirisTaskDetail }) {
   );
 }
 
+const CORE_STATUS_ZH: Record<string, string> = {
+  ACTIVE: '进行中（未关闭）',
+  DONE: '已完成',
+  CLOSED: '已关闭',
+  BLOCKED: '受阻',
+  PAUSED: '已暂停',
+  SUSPENDED: '已暂停',
+  CANCELLED: '已取消',
+  CANCELED: '已取消',
+  ABANDONED: '已放弃',
+  FAILED: '失败',
+};
+
+/** Unknown is always 未知, never 0 or "done"; the reason follows unless `short`. */
+function UnknownFact({ why, short }: { why: string; short?: boolean }) {
+  return (
+    <span title={why}>
+      <span className="val-unknown">未知</span>
+      {!short && <span className="small muted" style={{ fontWeight: 400 }}>（{why}）</span>}
+    </span>
+  );
+}
+
+/** "a 2 · b 0 · c 1" → only the non-zero parts. */
+const parts = (xs: [string, number | null | undefined][]) =>
+  xs
+    .filter(([, n]) => (n ?? 0) > 0)
+    .map(([l, n]) => `${l} ${n}`)
+    .join(' · ');
+
+interface FactView {
+  k: string;
+  head: React.ReactNode;
+  detail?: React.ReactNode;
+  src: string;
+  icon: React.ReactNode;
+}
+
+/** The four facts in Chinese, worded from the structured `factsDetail` (the English `facts` strings are only a fallback
+ *  for an older server). They stay four separate facts: native completion ≠ tests ≠ product acceptance. */
+function factViews(t: ThalirisTaskDetail): FactView[] {
+  const d = t.factsDetail;
+  const icon = <IconCheck width={12} height={12} />;
+  if (!d) {
+    const f = t.facts;
+    const v = (x?: string) => (x ? x : <UnknownFact why="账本里没有这一项的记录" />);
+    return [
+      { k: '核心状态', head: v(f.coreStatus), src: 'Controller 账本中的任务状态', icon: <IconInfo width={12} height={12} /> },
+      { k: '原生完成', head: v(f.nativeCompleted), src: 'harness 报告的派发结束情况（≠ 工作被接受）', icon },
+      { k: '测试', head: v(f.tests), src: '账本中记录的测试结果', icon },
+      { k: '产品验收', head: v(f.productAcceptance), src: 'Controller 对需求的判断（只有 Controller 能做出）', icon },
+    ];
+  }
+  const cs = d.coreStatus;
+  const core: FactView = {
+    k: '核心状态',
+    head:
+      cs.state === 'reported' && cs.status ? (
+        <span className="row wrap" style={{ gap: 6 }}>
+          {CORE_STATUS_ZH[cs.status.toUpperCase()] ?? '账本状态'}
+          <span className="chip mono" style={{ height: 18 }}>{cs.status}</span>
+        </span>
+      ) : (
+        <UnknownFact why="state.json 里没有任务状态" />
+      ),
+    detail: cs.status === 'ACTIVE' ? '只表示任务未关闭，不代表此刻有工作在运行' : undefined,
+    src: 'Controller 账本 state.json 中的任务状态',
+    icon: <IconInfo width={12} height={12} />,
+  };
+
+  const n = d.nativeCompleted;
+  const native: FactView = {
+    k: '原生完成',
+    head:
+      n.state === 'unreported' ? (
+        <UnknownFact why="账本里没有原生派发（lifecycle）记录" />
+      ) : n.state === 'all_terminal' ? (
+        <span className="chip good">
+          <IconCheck width={11} height={11} /> 全部 {n.total} 个派发已原生结束
+        </span>
+      ) : (
+        <span>
+          {n.total} 个派发中 <b className="num">{n.terminal}</b> 个已原生结束
+        </span>
+      ),
+    detail:
+      n.state === 'unreported'
+        ? undefined
+        : [parts([['未结束', n.open], ['状态未知', n.statusUnknown]]), Object.entries(n.byStatus).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${v}`).join(' · ')].filter(Boolean).join('；'),
+    src: 'harness 报告的派发结束情况（≠ 工作被接受）',
+    icon,
+  };
+
+  const te = d.tests;
+  const LAST: Record<string, React.ReactNode> = {
+    passed: (
+      <span className="chip good">
+        <IconCheck width={11} height={11} /> 最近一次：通过
+      </span>
+    ),
+    failed: (
+      <span className="chip crit">
+        <IconX width={11} height={11} /> 最近一次：失败
+      </span>
+    ),
+    unknown: (
+      <span>
+        最近一次：<span className="val-unknown">结果未知</span>
+        {te.lastStatus && (
+          <>
+            {' '}
+            <span className="chip mono sensitive" style={{ height: 18 }} title="账本中记录的原始结果">
+              {te.lastStatus}
+            </span>
+          </>
+        )}
+      </span>
+    ),
+  };
+  const tests: FactView = {
+    k: '测试',
+    head: te.state === 'unreported' ? <UnknownFact why="账本里没有测试 / 验证结果记录" /> : LAST[te.state],
+    detail: te.state === 'unreported' ? undefined : `共 ${te.results} 条验证结果${parts([['通过', te.passed], ['失败', te.failed], ['结果未知', te.unknown]]) ? `：${parts([['通过', te.passed], ['失败', te.failed], ['结果未知', te.unknown]])}` : ''}`,
+    src: '账本中记录的验证结果（verification_results）',
+    icon,
+  };
+
+  const pa = d.productAcceptance;
+  const resolved = pa.satisfied + pa.noCurrentImpact;
+  const acceptance: FactView = {
+    k: '产品验收',
+    head:
+      pa.state === 'unreported' ? (
+        <UnknownFact why="账本里没有需求记录" />
+      ) : pa.state === 'unjudged' ? (
+        <span>
+          {pa.requirements} 项需求均未判断：<UnknownFact short why="Controller 还没有对任何需求做出判断" />
+        </span>
+      ) : pa.state === 'accepted' ? (
+        <span className="chip good">
+          <IconCheck width={11} height={11} /> 全部 {pa.requirements} 项需求已满足
+        </span>
+      ) : pa.state === 'partial' ? (
+        <span className="chip warn">
+          {resolved}/{pa.requirements} 项需求已满足
+        </span>
+      ) : (
+        // none resolved: red only when a judgment asks for repair; "unknown" outcomes stay neutral
+        <span className={`chip ${pa.repair > 0 ? 'crit' : ''}`}>
+          {pa.repair > 0 && <IconX width={11} height={11} />} 0/{pa.requirements} 项需求已满足
+        </span>
+      ),
+    detail:
+      pa.state === 'unreported'
+        ? undefined
+        : parts([
+            ['满足', pa.satisfied],
+            ['无当前影响', pa.noCurrentImpact],
+            ['需修复', pa.repair],
+            ['判断为未知', pa.unknownOutcome],
+            ...Object.entries(pa.other),
+            ['未判断', pa.unjudged],
+          ]),
+    src: 'Controller 对每项需求的最新判断（只有 Controller 能做出）',
+    icon,
+  };
+  return [core, native, tests, acceptance];
+}
+
 function Facts({ t }: { t: ThalirisTaskDetail }) {
-  const f = t.facts;
-  const items: { k: string; v?: string; src: string; icon: React.ReactNode }[] = [
-    { k: 'Core status', v: f.coreStatus, src: 'Controller 账本中的任务状态', icon: <IconInfo width={12} height={12} /> },
-    { k: '原生完成 (native completed)', v: f.nativeCompleted, src: 'harness 报告的派发结束情况（≠ 工作被接受）', icon: <IconCheck width={12} height={12} /> },
-    { k: '测试 (tests)', v: f.tests, src: '账本中记录的测试结果', icon: <IconCheck width={12} height={12} /> },
-    { k: '产品验收 (product acceptance)', v: f.productAcceptance, src: 'Controller 对需求的判断（只有 Controller 能做出）', icon: <IconCheck width={12} height={12} /> },
-  ];
   return (
     <Card title="四项独立事实" sub="不合并为单一的「完成」：原生完成 ≠ 测试通过 ≠ 产品验收">
       <div className="facts" style={{ margin: '-12px -14px' }}>
-        {items.map((it) => (
+        {factViews(t).map((it) => (
           <div className="fact" key={it.k}>
             <div className="k">
               {it.icon}
               {it.k}
             </div>
-            <div className="v">{it.v ? it.v : <span className="val-unknown">未报告 <Prov p="unknown" note="账本里没有这一项的记录" /></span>}</div>
+            <div className="v">{it.head}</div>
+            {it.detail && <div className="small muted" style={{ marginTop: 3 }}>{it.detail}</div>}
             <div className="src">{it.src}</div>
           </div>
         ))}
@@ -314,7 +478,7 @@ interface HSpan {
   s1?: number;
   end: EndKind;
 }
-function spanOf(h: ThalirisHandoff, ses: SessionSummary | undefined, now: number): HSpan {
+function spanOf(h: ThalirisHandoff, ses: SessionRow | undefined, now: number): HSpan {
   const s0 = h.startedAt ? Date.parse(h.startedAt) : undefined;
   if (s0 === undefined) return { end: 'none' };
   if (h.endedAt) return { s0, s1: Date.parse(h.endedAt), end: 'native' };
@@ -330,7 +494,7 @@ const END_NOTE: Record<EndKind, string> = {
 };
 
 /** `sessions`: the task's linked sessions (server filter thalirisTaskId), not all sessions. */
-function Dispatch({ t, sessions }: { t: ThalirisTaskDetail; sessions?: SessionSummary[] }) {
+function Dispatch({ t, sessions }: { t: ThalirisTaskDetail; sessions?: SessionRow[] }) {
   const now = useNow(5000);
   const [roleF, setRoleF] = useState<string>('all');
   const [newestFirst, setNewestFirst] = useLocal('dispatch.newest', true);
@@ -466,7 +630,7 @@ function Dispatch({ t, sessions }: { t: ThalirisTaskDetail; sessions?: SessionSu
                       { k: '依据', v: END_NOTE[sp.end] },
                       { k: '需求', v: h.requirementRefs.join(', ') || '—' },
                       ...(h.candidate && !oneCand ? [{ k: '候选', v: <Sens>{h.candidate}</Sens> }] : []),
-                      ...(ses ? [{ k: 'token', v: compact(ses.usage.total) }] : []),
+                      ...(ses ? [{ k: 'token', v: compact(ses.tokens) }] : []),
                     ]}
                   />
                 );
@@ -512,8 +676,8 @@ function Dispatch({ t, sessions }: { t: ThalirisTaskDetail; sessions?: SessionSu
                     </span>
                     <span className="right small">
                       {h.sessionId && h.harness ? (
-                        <Link href={sessionHref({ harness: h.harness, id: h.sessionId })} title={ses ? `${compact(ses.usage.total)} token` : '会话（可能尚未索引）'}>
-                          {ses ? compact(ses.usage.total) : '打开'}
+                        <Link href={sessionHref({ harness: h.harness, id: h.sessionId })} title={ses ? `${compact(ses.tokens)} token` : '会话（可能尚未索引）'}>
+                          {ses ? compact(ses.tokens) : '打开'}
                         </Link>
                       ) : (
                         <span className="faint" title="没有找到对应的 Claude/Codex 子会话">—</span>

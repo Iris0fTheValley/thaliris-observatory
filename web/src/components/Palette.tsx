@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useLocation } from 'wouter';
-import { useRuns, useSessions, useTasks } from '../lib/api.ts';
+import { useRuns, useSessionSearch, useTasks } from '../lib/api.ts';
 import { ago, baseName, sessionName, trunc } from '../lib/format.ts';
 import { prefs } from '../lib/store.ts';
 import type { Theme } from '../lib/store.ts';
@@ -47,7 +47,14 @@ export function Palette({ nav: views, onClose }: { nav: NavItem[]; onClose: () =
   const [, navigate] = useLocation();
   const [q, setQ] = useState('');
   const [sel, setSel] = useState(0);
-  const ss = useSessions();
+  // sessions are searched on the server (lean rows, ≤ 40); with an empty query the running/idle ones are shown
+  const [dq, setDq] = useState('');
+  useEffect(() => {
+    // the server matches one substring: send the longest term, the client then requires every term
+    const t = window.setTimeout(() => setDq(q.trim().split(/\s+/).sort((a, b) => b.length - a.length)[0] ?? ''), 200);
+    return () => clearTimeout(t);
+  }, [q]);
+  const ss = useSessionSearch(dq);
   const tasks = useTasks();
   const runs = useRuns();
   const listRef = useRef<HTMLDivElement>(null);

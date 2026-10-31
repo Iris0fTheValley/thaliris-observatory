@@ -67,6 +67,62 @@ export interface SessionSummary {
   sourcePath?: string; // (added) transcript/rollout path on this machine
 }
 
+/** (added) Identity + display fields of a session, enough to name and link it (title is user text: mask it). */
+export interface SessionRef {
+  harness: Harness;
+  id: string;
+  title?: string;
+  agentNickname?: string;
+  agentRole?: string;
+  thalirisRole?: string;
+  parentId?: string;
+}
+
+/** (added) Lean projection of SessionSummary for list views: `GET /api/sessions?fields=lean` and the tree rows.
+ *  `tokens` = usage.total (the full Usage split, nativeCost, sourcePath, liveDetail... are left out). */
+export type SessionRow = Pick<
+  SessionSummary,
+  | 'id' | 'harness' | 'project' | 'title' | 'model' | 'models' | 'startedAt' | 'lastActivityAt' | 'status' | 'parentId'
+  | 'agentRole' | 'agentNickname' | 'depth' | 'thalirisTaskId' | 'thalirisRole' | 'cost' | 'requests' | 'toolCalls' | 'errors'
+  | 'childCount' | 'contextWindow' | 'contextWindowProvenance' | 'lastContextTokens'
+> & { tokens: number };
+
+/** (added) One row of GET /api/sessions/tree: a session placed in the parent/child tree. */
+export interface SessionTreeRow extends SessionRow {
+  key: string; // `${harness}:${id}`
+  treeDepth: number; // depth in the displayed tree (0 = root row)
+  /** Matches the filters. false = shown only because a descendant matches (render dimmed). Always true without filters. */
+  matched: boolean;
+  /** Direct children that are visible under the current filters (all children without filters). */
+  visibleChildren: number;
+  /** All direct children in the index, regardless of filters. */
+  children: number;
+  /** Children of this row are included in this response (directly after it). */
+  open: boolean;
+  /** Self + all descendants (regardless of filters). cost: estimate; usd null when nothing in the subtree is priced. */
+  subtree: { sessions: number; tokens: number; cost: Cost };
+}
+
+/** (added) GET /api/sessions/tree: one page of root rows (with requested/auto expansions flattened in display order). */
+export interface SessionTreePage {
+  rows: SessionTreeRow[];
+  /** Root rows that are visible under the filters (the paging total). */
+  roots: number;
+  offset: number;
+  limit: number;
+  /** All sessions in the index (incl. subagents), unfiltered. */
+  total: number;
+  /** Sessions matching the filters (incl. subagents) and their own (not subtree) tokens and cost. */
+  matched: { sessions: number; tokens: number; cost: Cost };
+  filtering: boolean;
+}
+
+/** (added) GET /api/sessions/facets: choices for filters and the launch form, newest first. */
+export interface SessionFacets {
+  projects: string[]; // cwd of top-level sessions
+  models: Record<Harness, string[]>;
+}
+
 export interface TimelineEvent {
   id: string;
   ts: string;
@@ -189,6 +245,66 @@ export interface ThalirisTaskSummary {
   controllerSessionId?: string;
   updatedAt?: string; // (added) state.json mtime (file-system time, not a ledger timestamp)
   updatedAtProvenance?: 'file mtime'; // (added)
+  /** (added) What runs now, from the sessions linked to the task (controller + handoff children), not from the ledger. */
+  activity?: ThalirisTaskActivity;
+}
+
+/** (added) Counts are of sessions in the index whose thalirisTaskId is this task. */
+export interface ThalirisTaskActivity {
+  linkedSessions: number;
+  liveSessions: number; // status live: running now
+  idleSessions: number; // status idle
+  lastActivityAt?: string; // newest lastActivityAt among linked sessions; absent = no linked session
+  provenance: 'linked sessions'; // derived from transcripts / registry / file activity, never from the ledger
+}
+
+/** (added) Structured form of ThalirisTaskDetail.facts, so the UI can word them (the English strings stay for compatibility).
+ *  Four separate facts; a count that was not reported is null, never 0. */
+export interface ThalirisFactsDetail {
+  coreStatus: {
+    state: 'reported' | 'unknown';
+    /** Raw ledger status (ACTIVE, DONE, ...); null when state.json has none. */
+    status: string | null;
+    provenance: 'ledger state.json';
+  };
+  nativeCompleted: {
+    /** unreported: no native dispatch record; all_terminal: every record has a terminal native status; some_open: not all. */
+    state: 'unreported' | 'all_terminal' | 'some_open';
+    total: number | null;
+    terminal: number | null;
+    /** Records with a non-terminal native status (running/started/...). */
+    open: number | null;
+    /** Records without any native status. */
+    statusUnknown: number | null;
+    byStatus: Record<string, number>;
+    provenance: 'native lifecycle records';
+  };
+  tests: {
+    /** unreported: no verification result in the ledger; passed/failed: the last result; unknown: last result has an unrecognized/missing status. */
+    state: 'unreported' | 'passed' | 'failed' | 'unknown';
+    results: number | null;
+    passed: number | null;
+    failed: number | null;
+    unknown: number | null;
+    lastStatus?: string; // raw last status string
+    provenance: 'ledger verification_results';
+  };
+  productAcceptance: {
+    /** unreported: no requirements; unjudged: requirements but no judgment; accepted: every requirement judged satisfied or
+     *  no-current-impact; partial: some resolved, some not; not_accepted: none resolved. */
+    state: 'unreported' | 'unjudged' | 'accepted' | 'partial' | 'not_accepted';
+    requirements: number;
+    judged: number;
+    unjudged: number;
+    satisfied: number;
+    noCurrentImpact: number;
+    repair: number;
+    /** Latest judgment outcome is literally "unknown". */
+    unknownOutcome: number;
+    /** Other outcomes, by name. */
+    other: Record<string, number>;
+    provenance: 'controller judgments (latest per requirement)';
+  };
 }
 
 export interface ThalirisHandoff {
@@ -217,6 +333,7 @@ export interface ThalirisTaskDetail extends ThalirisTaskSummary {
   activeWork: string[];
   pending: string[];
   facts: { coreStatus: string; nativeCompleted?: string; tests?: string; productAcceptance?: string };
+  factsDetail?: ThalirisFactsDetail; // (added)
 }
 
 export interface FlowGraph {
@@ -225,6 +342,7 @@ export interface FlowGraph {
     kind: 'user' | 'session' | 'subagent' | 'model' | 'tool' | 'thaliris_task';
     label: string;
     harness?: Harness;
+    session?: SessionRef; // (added) for session/subagent nodes; title omitted (it is the label)
   }[];
   edges: {
     from: string;
@@ -303,8 +421,17 @@ export interface Overview {
   indexing: IndexProgress; // (added)
 }
 
+/** (added) GET /api/counts: the few numbers the navigation shows on every page (instead of the whole Overview). */
+export interface NavCounts {
+  liveSessions: number; // status live
+  activeTasks: number; // ledger status ACTIVE
+  runningRuns: number; // runs starting/running
+  indexing: IndexProgress;
+}
+
 export interface UsagePoint {
   key: string;
+  session?: SessionRef; // (added) groupBy=session: the top-level session the key names
   usage: Usage;
   cost: Cost;
   requests: number;
@@ -321,6 +448,8 @@ export interface ToolsResponse {
     isError?: boolean;
     durationMs?: number;
   }[];
+  /** (added) The sessions named in `recent`, keyed `${harness}:${sessionId}` (one entry per session, not per row). */
+  sessions?: Record<string, SessionRef>;
 }
 
 export interface IndexProgress {
@@ -358,7 +487,7 @@ export interface Health {
 
 /** Server-sent events on GET /api/events. */
 export type ServerEvent =
-  | { type: 'session_updated'; harness: Harness; id: string; status?: SessionStatus }
+  | { type: 'session_updated'; harness: Harness; id: string; status?: SessionStatus; parentId?: string; thalirisTaskId?: string /* (added) */ }
   | { type: 'quota' }
   | { type: 'run'; run: RunInfo }
   | { type: 'thaliris_task'; id: string }

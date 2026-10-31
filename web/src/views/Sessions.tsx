@@ -1,8 +1,8 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useLocation, useSearch } from 'wouter';
-import type { SessionStatus, SessionSummary } from '../lib/api.ts';
-import { useSessions, useTasks } from '../lib/api.ts';
+import type { SessionStatus } from '../lib/api.ts';
+import { useSessionFacets, useSessionTree, useTasks } from '../lib/api.ts';
 import { ago, baseName, compact, normRole, ROLE_LABEL, sessionName, usd } from '../lib/format.ts';
 import { roleColor } from '../lib/colors.ts';
 import { useNow } from '../lib/store.ts';
@@ -13,9 +13,10 @@ import { IconChevron, IconSearch } from '../components/icons.tsx';
 
 type F = { h: string; st: string; proj: string; task: string; q: string; since: string; sort: string };
 const DEF: F = { h: 'all', st: 'all', proj: '', task: '', q: '', since: 'all', sort: 'recent' };
-const key = (s: SessionSummary) => `${s.harness}:${s.id}`;
-const SINCE_MS: Record<string, number> = { '24h': 864e5, '7d': 7 * 864e5, '30d': 30 * 864e5 };
+const PAGE = 50;
 
+/** Filtering, tree building, subtree sums and paging run on the server (GET /api/sessions/tree): the page holds at
+ *  most PAGE·n root rows plus the children of expanded rows, never the whole session list. */
 export function SessionsView() {
   const search = useSearch();
   const [, nav] = useLocation();
@@ -29,121 +30,76 @@ export function SessionsView() {
     for (const k of Object.keys(DEF) as (keyof F)[]) if (n[k] !== DEF[k]) p.set(k, n[k]);
     nav(`/sessions${p.toString() ? `?${p}` : ''}`, { replace: true });
   };
-  const ss = useSessions();
-  const tasks = useTasks();
-  const now = useNow(15_000);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [manual, setManual] = useState(false);
+  const [qText, setQText] = useState(f.q);
+  useEffect(() => setQText(f.q), [f.q]);
+  useEffect(() => {
+    if (qText === f.q) return;
+    const t = window.setTimeout(() => set({ q: qText }), 250);
+    return () => clearTimeout(t);
+  }, [qText]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const model = useMemo(() => {
-    const all = ss.data ?? [];
-    const byKey = new Map(all.map((s) => [key(s), s]));
-    const kids = new Map<string, SessionSummary[]>();
-    for (const s of all) if (s.parentId && byKey.has(`${s.harness}:${s.parentId}`)) kids.set(`${s.harness}:${s.parentId}`, [...(kids.get(`${s.harness}:${s.parentId}`) ?? []), s]);
-    const roots = all.filter((s) => !s.parentId || !byKey.has(`${s.harness}:${s.parentId}`));
-    const projects = [...new Set(all.filter((s) => !s.parentId).map((s) => s.project))].sort();
-    const subtree = new Map<string, { tokens: number; cost: number | null; n: number }>();
-    const sum = (s: SessionSummary): { tokens: number; cost: number | null; n: number } => {
-      const k = key(s);
-      const c = subtree.get(k);
-      if (c) return c;
-      let tokens = s.usage.total;
-      let cost = s.cost.usd;
-      let n = 1;
-      for (const ch of kids.get(k) ?? []) {
-        const r = sum(ch);
-        tokens += r.tokens;
-        cost = cost === null || r.cost === null ? (cost ?? r.cost) : cost + r.cost;
-        n += r.n;
-      }
-      const out = { tokens, cost, n };
-      subtree.set(k, out);
-      return out;
-    };
-    for (const s of all) sum(s);
-    return { all, byKey, kids, roots, projects, subtree };
-  }, [ss.data]);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [expandAll, setExpandAll] = useState(false);
+  const [manual, setManual] = useState(false);
+  const [pages, setPages] = useState(1);
+  const filterKey = `${f.h}|${f.st}|${f.proj}|${f.task}|${f.q}|${f.since}|${f.sort}`;
+  useEffect(() => {
+    setExpanded(new Set());
+    setExpandAll(false);
+    setManual(false);
+    setPages(1);
+  }, [filterKey]);
 
   const filtering = f.h !== 'all' || f.st !== 'all' || !!f.proj || !!f.task || !!f.q || f.since !== 'all';
-  const { rows, matchCount, matchTokens, matchCost, autoExpanded } = useMemo(() => {
-    const q = f.q.toLowerCase();
-    const sinceT = SINCE_MS[f.since] ? Date.now() - SINCE_MS[f.since] : 0;
-    const match = (s: SessionSummary) =>
-      (f.h === 'all' || s.harness === f.h) &&
-      (f.st === 'all' || s.status === f.st || (f.st === 'active' && (s.status === 'live' || s.status === 'idle'))) &&
-      (!f.proj || s.project === f.proj) &&
-      (!f.task || s.thalirisTaskId === f.task) &&
-      (!sinceT || Date.parse(s.lastActivityAt) >= sinceT) &&
-      (!q || [s.id, s.title, s.project, s.model, s.agentRole, s.agentNickname, s.thalirisTaskId].some((v) => v?.toLowerCase().includes(q)));
-    const matched = new Set<string>();
-    const shown = new Set<string>();
-    const auto = new Set<string>();
-    let tokens = 0;
-    let cost = 0;
-    for (const s of model.all) {
-      if (!match(s)) continue;
-      matched.add(key(s));
-      tokens += s.usage.total;
-      cost += s.cost.usd ?? 0;
-      let cur: SessionSummary | undefined = s;
-      while (cur) {
-        shown.add(key(cur));
-        const p: SessionSummary | undefined = cur.parentId ? model.byKey.get(`${cur.harness}:${cur.parentId}`) : undefined;
-        if (p && filtering && cur !== s) auto.add(key(cur));
-        if (p && filtering) auto.add(key(p));
-        cur = p;
-      }
-    }
-    // when filtering, only expand parents whose matching descendants are not themselves the parent
-    const sortFn = (a: SessionSummary, b: SessionSummary) =>
-      f.sort === 'tokens'
-        ? model.subtree.get(key(b))!.tokens - model.subtree.get(key(a))!.tokens
-        : f.sort === 'cost'
-          ? (model.subtree.get(key(b))!.cost ?? -1) - (model.subtree.get(key(a))!.cost ?? -1)
-          : b.lastActivityAt.localeCompare(a.lastActivityAt);
-    const exp = manual || !filtering ? expanded : new Set([...auto, ...expanded]);
-    const out: { s: SessionSummary; depth: number; dim: boolean; hasKids: boolean; open: boolean }[] = [];
-    const walk = (list: SessionSummary[], depth: number) => {
-      for (const s of [...list].sort(sortFn)) {
-        const k = key(s);
-        if (!shown.has(k)) continue;
-        const ch = model.kids.get(k) ?? [];
-        const visibleKids = ch.filter((c) => shown.has(key(c)));
-        const open = exp.has(k);
-        out.push({ s, depth, dim: filtering && !matched.has(k), hasKids: visibleKids.length > 0, open });
-        if (open) walk(visibleKids, depth + 1);
-      }
-    };
-    walk(model.roots, 0);
-    return { rows: out, matchCount: matched.size, matchTokens: tokens, matchCost: cost, autoExpanded: exp };
-  }, [model, f, expanded, manual, filtering]);
+  const ss = useSessionTree({
+    harness: f.h,
+    status: f.st,
+    project: f.proj || undefined,
+    task: f.task || undefined,
+    q: f.q || undefined,
+    since: f.since,
+    sort: f.sort,
+    limit: PAGE * pages,
+    expand: expandAll ? '*' : [...expanded].sort().join(',') || undefined,
+    auto: filtering && !manual,
+  });
+  const facets = useSessionFacets();
+  const tasks = useTasks();
+  const now = useNow(15_000);
+  const d = ss.data;
+  const rows = d?.rows ?? [];
+  const shownRoots = rows.filter((r) => r.treeDepth === 0).length;
 
   const toggle = (k: string) => {
-    const n = new Set(autoExpanded);
+    const n = new Set(rows.filter((r) => r.open).map((r) => r.key));
     if (n.has(k)) n.delete(k);
     else n.add(k);
     setManual(true);
+    setExpandAll(false);
     setExpanded(n);
   };
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const v = useVirtualizer({ count: rows.length, getScrollElement: () => scrollRef.current, estimateSize: () => 36, overscan: 12 });
   const taskOpts = (tasks.data ?? []).map((t) => ({ id: t.id, label: `${t.status === 'ACTIVE' ? '● ' : ''}${(t.goal ?? t.id).slice(0, 60)}` }));
+  const projects = useMemo(() => [...(facets.data?.projects ?? [])].sort(), [facets.data]);
+  const mc = d?.matched.cost;
 
   return (
-    <Shell title="会话" actions={<span className="small muted hide-sm">{ss.data ? `${ss.data.length} 个会话（含子代理）` : ''}</span>} flush>
+    <Shell title="会话" actions={<span className="small muted hide-sm">{d ? `${d.total} 个会话（含子代理）` : ''}</span>} flush>
       <div style={{ padding: '12px 16px 0' }}>
         <div className="toolbar">
           <div className="search">
             <IconSearch />
-            <input className="input" placeholder="搜索标题 / 项目 / 模型 / 角色 / id" value={f.q} onChange={(e) => set({ q: e.target.value })} aria-label="搜索会话" />
+            <input className="input" placeholder="搜索标题 / 项目 / 模型 / 角色 / id" value={qText} onChange={(e) => setQText(e.target.value)} aria-label="搜索会话" />
           </div>
           <Seg value={f.h} onChange={(h) => set({ h })} label="harness" options={[{ v: 'all', l: '全部' }, { v: 'claude', l: 'Claude' }, { v: 'codex', l: 'Codex' }]} />
           <Seg value={f.st} onChange={(st) => set({ st })} label="状态" options={[{ v: 'all', l: '任意状态' }, { v: 'active', l: '活跃' }, { v: 'live', l: '运行中' }, { v: 'ended', l: '已结束' }]} />
           <Seg value={f.since} onChange={(since) => set({ since })} label="时间" options={[{ v: 'all', l: '全部时间' }, { v: '24h', l: '24h' }, { v: '7d', l: '7 天' }, { v: '30d', l: '30 天' }]} />
           <select className="input sensitive" value={f.proj} onChange={(e) => set({ proj: e.target.value })} aria-label="项目" style={{ maxWidth: 220 }}>
             <option value="">所有项目</option>
-            {model.projects.map((p) => (
+            {f.proj && !projects.includes(f.proj) && <option value={f.proj}>{baseName(f.proj)}</option>}
+            {projects.map((p) => (
               <option key={p} value={p}>
                 {baseName(p)} — {p}
               </option>
@@ -160,34 +116,41 @@ export function SessionsView() {
           <span className="grow" />
           <Seg value={f.sort} onChange={(sort) => set({ sort })} label="排序" options={[{ v: 'recent', l: '最近活动' }, { v: 'tokens', l: 'token' }, { v: 'cost', l: '费用' }]} />
           {filtering && (
-            <button className="btn ghost sm" onClick={() => { nav('/sessions', { replace: true }); setManual(false); setExpanded(new Set()); }}>
+            <button className="btn ghost sm" onClick={() => { setQText(''); nav('/sessions', { replace: true }); }}>
               清除筛选
             </button>
           )}
         </div>
-        <div className="row small muted" style={{ marginBottom: 8, gap: 14 }}>
+        <div className="row small muted wrap" style={{ marginBottom: 8, gap: 14 }}>
           <span>
-            匹配 <b className="num" style={{ color: 'var(--ink)' }}>{matchCount}</b> 个
+            匹配 <b className="num" style={{ color: 'var(--ink)' }}>{d ? d.matched.sessions : '…'}</b> 个
           </span>
           <span>
-            token <span className="num">{compact(matchTokens)}</span> <Prov p="native" />
+            token <span className="num">{d ? compact(d.matched.tokens) : '…'}</span> <Prov p="native" />
           </span>
           <span>
-            费用 <span className="num">{usd(matchCost)}</span> <Prov p="estimate" note="按价格表估算；未定价模型不计入" />
+            费用{' '}
+            {mc && mc.usd === null ? (
+              <span className="val-unknown">未知</span>
+            ) : (
+              <span className="num">{mc ? usd(mc.usd!) : '…'}</span>
+            )}{' '}
+            <Prov p={mc?.usd === null ? 'unknown' : 'estimate'} note={`按价格表估算；未定价模型不计入${mc?.note ? `（${mc.note}）` : ''}`} />
           </span>
+          {ss.isFetching && d && <span className="faint">更新中…</span>}
           <span className="grow" />
-          <button className="linkbtn" onClick={() => { setManual(true); setExpanded(new Set(model.all.filter((s) => model.kids.has(key(s))).map(key))); }}>
+          <button className="linkbtn" onClick={() => { setManual(true); setExpandAll(true); setExpanded(new Set()); }}>
             展开全部
           </button>
-          <button className="linkbtn" onClick={() => { setManual(true); setExpanded(new Set()); }}>
+          <button className="linkbtn" onClick={() => { setManual(true); setExpandAll(false); setExpanded(new Set()); }}>
             折叠全部
           </button>
         </div>
       </div>
       <div className="card" style={{ margin: '0 16px 16px', flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
         {ss.error && <ErrorBox error={ss.error} />}
-        {!ss.data && !ss.error && <Loading rows={10} />}
-        {ss.data && (
+        {!d && !ss.error && <Loading rows={10} />}
+        {d && (
           <div ref={scrollRef} style={{ overflow: 'auto', flex: 1, minHeight: 0 }}>
             <div className="vt-head sess-grid">
               <span>会话</span>
@@ -208,22 +171,22 @@ export function SessionsView() {
             <div style={{ height: v.getTotalSize(), position: 'relative' }}>
               {v.getVirtualItems().map((vi) => {
                 const r = rows[vi.index];
-                const s = r.s;
-                const st = model.subtree.get(key(s))!;
+                const st = r.subtree;
+                const dim = d.filtering && !r.matched;
                 return (
                   <div
-                    key={key(s)}
-                    className={`vt-row sess-grid ${r.dim ? 'dim' : ''}`}
+                    key={r.key}
+                    className={`vt-row sess-grid ${dim ? 'dim' : ''}`}
                     style={{ position: 'absolute', top: 0, left: 0, right: 0, transform: `translateY(${vi.start}px)` }}
-                    onClick={() => nav(sessionHref(s))}
+                    onClick={() => nav(sessionHref(r))}
                   >
-                    <span className="row" style={{ minWidth: 0, paddingLeft: r.depth * 18, gap: 6 }}>
-                      {r.hasKids ? (
+                    <span className="row" style={{ minWidth: 0, paddingLeft: r.treeDepth * 18, gap: 6 }}>
+                      {r.visibleChildren > 0 ? (
                         <button
                           className={`tree-toggle ${r.open ? 'open' : ''}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            toggle(key(s));
+                            toggle(r.key);
                           }}
                           aria-label={r.open ? '折叠' : '展开'}
                           aria-expanded={r.open}
@@ -233,42 +196,56 @@ export function SessionsView() {
                       ) : (
                         <span style={{ width: 16, flex: 'none' }} />
                       )}
-                      <StatusDot s={s.status as SessionStatus} pulse />
-                      {s.parentId && <i title={s.agentRole ?? '子代理'} style={{ width: 8, height: 8, borderRadius: 2, background: roleColor(s.agentRole), flex: 'none' }} />}
-                      <span className="ellipsis" title={s.title ?? s.id}>
-                        <Sens>{sessionName(s)}</Sens>
+                      <StatusDot s={r.status as SessionStatus} pulse />
+                      {r.parentId && <i title={r.agentRole ?? '子代理'} style={{ width: 8, height: 8, borderRadius: 2, background: roleColor(r.agentRole), flex: 'none' }} />}
+                      <span className="ellipsis" title={r.title ?? r.id}>
+                        <Sens>{sessionName(r)}</Sens>
                       </span>
-                      {s.agentRole && <span className="chip hide-sm" style={{ height: 18 }}>{ROLE_LABEL[normRole(s.agentRole)] ?? normRole(s.agentRole)}</span>}
-                      {s.thalirisTaskId && !s.parentId && <span className="chip accent hide-sm" style={{ height: 18 }}>Thaliris</span>}
-                      {r.hasKids && <span className="tiny muted nowrap">{(model.kids.get(key(s)) ?? []).length} 子</span>}
+                      {r.agentRole && <span className="chip hide-sm" style={{ height: 18 }}>{ROLE_LABEL[normRole(r.agentRole)] ?? normRole(r.agentRole)}</span>}
+                      {r.thalirisTaskId && !r.parentId && <span className="chip accent hide-sm" style={{ height: 18 }}>Thaliris</span>}
+                      {r.children > 0 && (
+                        <span className="tiny muted nowrap" title={d.filtering && r.visibleChildren !== r.children ? `${r.visibleChildren} 个符合筛选` : undefined}>
+                          {r.children} 子
+                        </span>
+                      )}
                     </span>
                     <span className="c-h">
-                      <HarnessTag h={s.harness} short />
+                      <HarnessTag h={r.harness} short />
                     </span>
-                    <span className="ellipsis muted c-proj" title={s.project}>
-                      <Sens>{baseName(s.project)}</Sens>
+                    <span className="ellipsis muted c-proj" title={r.project}>
+                      <Sens>{baseName(r.project)}</Sens>
                     </span>
-                    <span className="ellipsis mono muted c-model" title={(s.models ?? []).join(', ')}>
-                      {s.model ?? '—'}
+                    <span className="ellipsis mono muted c-model" title={(r.models ?? []).join(', ')}>
+                      {r.model ?? '—'}
                     </span>
-                    <span className="num right c-n">{compact(s.requests)}</span>
-                    <span className="num right c-n">{compact(s.toolCalls)}</span>
-                    <span className="num right c-n" style={{ color: s.errors ? 'var(--crit-ink)' : 'var(--ink-4)' }}>
-                      {s.errors || '·'}
+                    <span className="num right c-n">{compact(r.requests)}</span>
+                    <span className="num right c-n">{compact(r.toolCalls)}</span>
+                    <span className="num right c-n" style={{ color: r.errors ? 'var(--crit-ink)' : 'var(--ink-4)' }}>
+                      {r.errors || '·'}
                     </span>
-                    <span className="num right" title={st.n > 1 ? `含 ${st.n - 1} 个子代理合计：${compact(st.tokens)}` : undefined}>
-                      {compact(s.usage.total)}
-                      {st.n > 1 && <span className="tiny muted hide-sm"> / Σ{compact(st.tokens)}</span>}
+                    <span className="num right" title={st.sessions > 1 ? `含 ${st.sessions - 1} 个子代理合计：${compact(st.tokens)}` : undefined}>
+                      {compact(r.tokens)}
+                      {st.sessions > 1 && <span className="tiny muted hide-sm"> / Σ{compact(st.tokens)}</span>}
                     </span>
-                    <span className="num right c-cost">{s.cost.usd === null ? <span className="val-unknown">未知</span> : usd(s.cost.usd)}</span>
+                    <span className="num right c-cost">{r.cost.usd === null ? <span className="val-unknown">未知</span> : usd(r.cost.usd)}</span>
                     <span className="c-ctx">
-                      <Occupancy s={s} width={50} />
+                      <Occupancy s={r} width={50} />
                     </span>
-                    <span className="num right muted small nowrap">{ago(s.lastActivityAt, now)}</span>
+                    <span className="num right muted small nowrap">{ago(r.lastActivityAt, now)}</span>
                   </div>
                 );
               })}
             </div>
+            {d.roots > shownRoots && (
+              <div className="row small muted" style={{ justifyContent: 'center', gap: 10, padding: '10px 0 14px' }}>
+                <span>
+                  已显示 {shownRoots} / {d.roots} 个顶层会话
+                </span>
+                <button className="btn sm" onClick={() => setPages((n) => n + 1)} disabled={ss.isFetching}>
+                  再加载 {Math.min(PAGE, d.roots - shownRoots)} 个
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

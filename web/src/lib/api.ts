@@ -5,13 +5,17 @@ import type {
   FlowGraph,
   Harness,
   Health,
+  NavCounts,
   Overview,
   QuotaResponse,
   RunInfo,
   RunOptions,
   RunRequest,
   SessionDetail,
+  SessionFacets,
+  SessionRow,
   SessionSummary,
+  SessionTreePage,
   ThalirisTaskDetail,
   ThalirisTaskSummary,
   ToolsResponse,
@@ -84,18 +88,56 @@ const qs = (o: Record<string, string | number | undefined | null | false>) => {
 export const useOverview = (range = '24h') =>
   useQuery({ queryKey: ['overview', range], queryFn: ({ signal }) => get<Overview>(`/api/overview${qs({ range })}`, signal), refetchInterval: 30_000 });
 
+export const useNavCounts = () =>
+  useQuery({ queryKey: ['counts'], queryFn: ({ signal }) => get<NavCounts>('/api/counts', signal), refetchInterval: 30_000 });
+
 export const useHealth = () => useQuery({ queryKey: ['health'], queryFn: ({ signal }) => get<Health>('/api/health', signal), refetchInterval: 30_000 });
 
-/** All sessions (≈ 1k on a busy machine): filtered and tree-built client-side. */
-export const useSessions = () =>
-  useQuery({ queryKey: ['sessions'], queryFn: ({ signal }) => get<SessionSummary[]>('/api/sessions?limit=5000', signal), staleTime: 20_000 });
+/** No view fetches the whole session list (~1 MB on a busy machine). Lists use bounded server-side queries:
+ *  the session tree (a page of roots, children only when expanded), lean search rows, facets, filtered slices. */
 
-/** A filtered slice of /api/sessions (server-side filters), so detail views do not refetch all ~1 MB of sessions
- *  on every live update. Shares the ['sessions'] key prefix, so SSE invalidation still refreshes it. */
-export const useSessionsWhere = (where: Record<string, string | undefined>, enabled = true) =>
+export interface TreeParams {
+  harness?: string;
+  status?: string;
+  project?: string;
+  task?: string;
+  q?: string;
+  since?: string;
+  sort?: string;
+  limit: number;
+  /** comma-separated keys or '*' */
+  expand?: string;
+  auto?: boolean;
+}
+
+/** GET /api/sessions/tree: one page of root rows, aggregates computed on the server. */
+export const useSessionTree = (p: TreeParams) =>
+  useQuery({
+    queryKey: ['sessions', 'tree', p],
+    queryFn: ({ signal }) => get<SessionTreePage>(`/api/sessions/tree${qs({ ...p, auto: p.auto ? 1 : undefined })}`, signal),
+    staleTime: 20_000,
+    placeholderData: (prev) => prev,
+  });
+
+/** Filter / launch-form choices. Not refreshed by live session events (they change rarely). */
+export const useSessionFacets = () =>
+  useQuery({ queryKey: ['facets'], queryFn: ({ signal }) => get<SessionFacets>('/api/sessions/facets', signal), staleTime: 300_000 });
+
+/** Lean rows for the command palette: running/idle sessions when the query is empty, else a server-side search. */
+export const useSessionSearch = (q: string) =>
+  useQuery({
+    queryKey: ['sessions', 'search', q],
+    queryFn: ({ signal }) => get<SessionRow[]>(`/api/sessions${qs(q ? { q, limit: 40, fields: 'lean' } : { status: 'active', limit: 60, fields: 'lean' })}`, signal),
+    staleTime: 20_000,
+    placeholderData: (prev) => prev,
+  });
+
+/** A filtered slice of /api/sessions (server-side filters, bounded). Shares the ['sessions'] key prefix; live events
+ *  refetch it only when the event concerns it (see store.ts). */
+export const useSessionsWhere = <T = SessionSummary>(where: Record<string, string | undefined>, enabled = true, limit = 1000) =>
   useQuery({
     queryKey: ['sessions', 'where', where],
-    queryFn: ({ signal }) => get<SessionSummary[]>(`/api/sessions${qs({ limit: 5000, ...where })}`, signal),
+    queryFn: ({ signal }) => get<T[]>(`/api/sessions${qs({ limit, ...where })}`, signal),
     staleTime: 20_000,
     enabled,
   });
