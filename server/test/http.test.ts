@@ -127,6 +127,20 @@ test('api: GET endpoints answer with contract shapes', async () => {
   assert.equal((await req('GET', '/api/sessions/claude/nope')).status, 404);
 });
 
+test('api: run options mirror validation (safe defaults; dangerous modes listed but not allowed by default)', async () => {
+  const o = JSON.parse((await req('GET', '/api/runs/options')).body);
+  assert.equal(o.allowDangerousRunModes, false);
+  assert.equal(o.harnesses.claude.defaultMode, 'default');
+  assert.equal(o.harnesses.codex.defaultMode, 'read-only');
+  assert.ok(o.harnesses.claude.dangerousModes.includes('bypassPermissions'));
+  assert.ok(!o.harnesses.claude.modes.includes('bypassPermissions'));
+  assert.ok(!o.harnesses.codex.modes.includes('danger-full-access'));
+  for (const h of ['claude', 'codex'] as const) assert.ok(o.harnesses[h].modes.includes(o.harnesses[h].defaultMode));
+  // a dangerous mode the options do not offer is refused by validation (no process is spawned)
+  const bad = await jsonPost('/api/runs', { harness: 'codex', cwd: w.root, prompt: 'x', mode: 'danger-full-access' });
+  assert.equal(bad.status, 400);
+});
+
 // ------------------------------------------------------------ headless runs with a fake CLI
 
 async function waitRun(id: string, pred: (r: RunInfo) => boolean, ms = 15000): Promise<RunInfo> {

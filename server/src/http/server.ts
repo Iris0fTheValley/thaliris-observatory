@@ -249,6 +249,7 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
       return r ? json(res, 200, r) : json(res, 404, { error: 'task not found' });
     }
     if (m === 'GET' && p === '/api/runs') return json(res, 200, runs.list());
+    if (m === 'GET' && p === '/api/runs/options') return json(res, 200, runs.options());
     if (m === 'POST' && p === '/api/runs') {
       const ct = String(req.headers['content-type'] ?? '');
       if (!ct.startsWith('application/json')) return json(res, 415, { error: 'Content-Type must be application/json' });

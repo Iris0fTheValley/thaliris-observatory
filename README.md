@@ -30,10 +30,43 @@ npm start            # builds web/ if web/dist is missing, then serves http://12
 Other commands:
 
 ```sh
-npm test             # server typecheck + node:test suite (synthetic fixtures only)
-npm run dev          # server (watch) + web dev server, if web/ defines "dev"
+npm test             # server typecheck + node:test suite (synthetic fixtures only) + web typecheck
+npm run build -w web # rebuild the UI into web/dist (npm start only builds it when dist is missing)
+npm run dev          # API server (watch) + Vite dev server on http://localhost:5173 (proxies /api)
 npm run update-prices   # refresh the trimmed LiteLLM price snapshot used for cost estimates
 ```
+
+After pulling UI changes, run `npm run build -w web` (or delete `web/dist`) so `npm start` serves the new build.
+
+## Views
+
+The UI is Chinese by default (technical terms such as token, handoff, Controller, cache stay as-is),
+dark by default with a light theme (sidebar toggle: 跟随系统 → 深色 → 浅色), and works down to phone width.
+
+| View | Route | What it answers | Data |
+|---|---|---|---|
+| 总览 | `/` | What is running right now per harness, what each live session/subagent is doing (current tool), quota gauges with reset countdown and pace marker, 24h / 7d usage and cost, active Thaliris tasks, runs | `/api/overview`, `/api/usage?groupBy=harness`, SSE |
+| 会话 | `/sessions` | All sessions as a parent → subagent tree (virtualized); filter by harness, status, time, project, Thaliris task, text; sort by activity/token/cost. Filters live in the URL (`?task=…`) | `/api/sessions?limit=5000` |
+| 会话详情 | `/sessions/:harness/:id` | Timeline (user / assistant / reasoning / tool calls with input + output, errors highlighted, jump to child subagent session; paged and virtualized for ~10k-event sessions), per-request token and cost charts, **上下文组成** (stacked segments per request vs. the context window, with a per-request breakdown), tool stats, children | `/api/sessions/:h/:id` (paged), `/context` |
+| Thaliris 调度 | `/thaliris`, `/thaliris/:id` | Task list; per task the four separate facts (Core status · native completed · tests · product acceptance — never merged into one "done"), dispatch tree + timeline (Controller → handoffs, role, model requested/actual, effort, native status, linked session), requirements × judgments matrix, observations, active work, pending, records | `/api/thaliris/tasks[/:id]`, `/api/sessions` |
+| 数据流向 | `/flow` | Sankey: user → top-level session → subagents (grouped by role) → models, by token volume; or → tools by call count. Thaliris task → session links | `/api/flow` |
+| 消耗 | `/usage` | Tokens / cost / requests over time by harness or token type; breakdown by model, project, session | `/api/usage` |
+| 额度 | `/quota` | Codex 5h/7d windows (native) and Claude (statusline capture if installed, otherwise the 5h-block estimate with **unknown** percent and how to enable capture); history chart | `/api/quota` |
+| 工具调用 | `/tools` | Cross-session tool stats, error rates, average durations, recent calls | `/api/tools` |
+| 控制 / Runs | `/runs`, `/runs/:id` | Launch a headless `claude -p` / `codex exec` run (safe mode preselected; dangerous modes only listed as disabled unless the server allows them; explicit confirm step), live event stream, stop | `/api/runs/options`, `POST /api/runs`, `/api/runs/:id/events`, `POST /api/runs/:id/stop` |
+| 数据源 / 健康 | `/health` | Collector status, undecodable `.zst` files, index progress, SSE connection | `/api/health`, SSE |
+
+Every number carries its provenance: **原生** (reported by the harness), **估算** (computed by the
+Observatory: price-table cost, bytes/4 context segments, 5h-block estimate) or **未知** (shown as 未知,
+never as 0). The sidebar's **演示模式** hides titles, prompts, paths and transcript text, for screenshots
+or screen sharing.
+
+Screenshots (taken in 演示模式 on real local data, so user content is masked):
+[overview](docs/screenshots/overview-dark.jpg) ·
+[context composition](docs/screenshots/context-composition-dark.jpg) ·
+[data flow](docs/screenshots/flow-dark.jpg) ·
+[usage (light)](docs/screenshots/usage-light.jpg) ·
+[quota (light)](docs/screenshots/quota-light.jpg)
 
 Configuration lives in `~/.thaliris-observatory/config.json` (created on first start; override the
 directory with `OBSERVATORY_HOME`, the port with `OBSERVATORY_PORT`). See
@@ -52,7 +85,7 @@ directory with `OBSERVATORY_HOME`, the port with `OBSERVATORY_PORT`). See
 ```
 server/   Node 24 TypeScript (no build step): collectors, index, HTTP/SSE, headless runs, tests
 shared/   API types shared by server and web
-web/      frontend (Vite + React), built to web/dist and served by the server
+web/      frontend (Vite + React + TS), built to web/dist and served by the server
 scripts/  start/dev helpers, price refresh, opt-in statusline capture
 docs/
 ```

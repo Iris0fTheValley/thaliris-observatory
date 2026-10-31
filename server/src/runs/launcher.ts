@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { RunInfo, RunRequest, RunStreamEvent } from '../../../shared/api.ts';
+import type { RunInfo, RunOptions, RunRequest, RunStreamEvent } from '../../../shared/api.ts';
 import type { Runtime } from '../config.ts';
 import { normalizeClaude, normalizeCodex } from './parse.ts';
 import type { StreamFacts } from './parse.ts';
@@ -92,6 +92,18 @@ export class RunManager extends EventEmitter {
     } catch {
       return [];
     }
+  }
+
+  /** Launch-form choices; mirrors validate(). Dangerous modes are listed so the UI can warn, but are only usable when allowed. */
+  options(): RunOptions {
+    const allow = !!this.rt.config.allowDangerousRunModes;
+    return {
+      harnesses: {
+        claude: { modes: [...CLAUDE_MODES, ...(allow ? CLAUDE_DANGEROUS : [])], defaultMode: 'default', dangerousModes: [...CLAUDE_DANGEROUS] },
+        codex: { modes: [...CODEX_MODES, ...(allow ? CODEX_DANGEROUS : [])], defaultMode: 'read-only', dangerousModes: [...CODEX_DANGEROUS] },
+      },
+      allowDangerousRunModes: allow,
+    };
   }
 
   validate(req: any): RunRequest & { mode: string } {

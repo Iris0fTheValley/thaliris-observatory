@@ -257,6 +257,13 @@ export interface RunRequest {
   mode?: string;
 }
 
+/** (added) GET /api/runs/options: launch-form choices exactly as the server validates them. */
+export interface RunOptions {
+  harnesses: Record<Harness, { modes: string[]; defaultMode: string; dangerousModes: string[] }>;
+  /** config.allowDangerousRunModes; when false, dangerousModes are refused by POST /api/runs. */
+  allowDangerousRunModes: boolean;
+}
+
 /** Normalized event emitted on GET /api/runs/:id/events (added detail). */
 export interface RunStreamEvent {
   seq: number;

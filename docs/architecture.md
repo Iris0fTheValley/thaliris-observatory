@@ -127,6 +127,12 @@ Additional query parameters: `/api/sessions` also accepts `status`, `parentId`, 
 `thalirisTaskId`; `/api/usage` accepts `harness`; `/api/quota` accepts `range` (history window);
 `/api/runs/:id/events` honours `Last-Event-ID` / `?after=<seq>`; `GET /api/runs/:id` returns one `RunInfo`.
 
+`GET /api/runs/options` (added with the web UI) returns `RunOptions`: per harness the modes that
+`POST /api/runs` accepts right now, the default (safe) mode and the dangerous modes, plus
+`allowDangerousRunModes`. It mirrors `RunManager.validate()` so the launch form never offers a mode the
+server would refuse; dangerous modes are listed only so the UI can show them as disabled/warned. Covered
+by `server/test/http.test.ts` ("run options mirror validation").
+
 SSE payloads:
 
 * `/api/events`: `data: ServerEvent` (`session_updated` with current `status`, `quota`, `run`,
@@ -149,3 +155,24 @@ default `claude` / `codex`), `allowDangerousRunModes` (default `false`). Environ
   Proxy `/api` to `http://127.0.0.1:7842` **with the Host header rewritten** (`changeOrigin: true`),
   otherwise the Host check refuses the request.
 * Session ids are unique per harness; Claude subagents use their `agentId`, Codex sessions their thread id.
+
+## Web UI (`web/`)
+
+React 19 + Vite, TanStack Query (server state), TanStack Virtual (session tree, timelines, run
+streams), wouter (routing), d3-sankey (flow). Charts are hand-rolled SVG (`web/src/components/charts.tsx`)
+to keep the bundle small (~135 KB gzip) and the visual language consistent. Types are imported from
+`shared/api.ts`; nothing is forked.
+
+* **Live updates:** one `EventSource('/api/events')`; events invalidate the affected TanStack queries,
+  batched to at most one refetch per key every ~2.5 s (busy sessions emit many events).
+* **Large sessions:** the session timeline is fetched in pages of 600 events (`offset`/`limit`) on demand
+  as you scroll (oldest- or newest-first); a type filter or "加载全部" loads the remaining pages. Tool results
+  are folded into their call row when both are loaded. Per-request charts bin to ≤ 220 columns.
+* **Provenance:** `Val`/`CostVal`/`Prov` in `web/src/components/ui.tsx` render 原生 / 估算 / 未知; an
+  unknown value renders as 未知, never 0.
+* **Theme:** CSS custom properties on `:root` (dark default) and `:root[data-theme='light']`; the categorical
+  series order follows a CVD-validated reference palette; status colours (good/warn/critical) are reserved
+  for state and always paired with an icon or label.
+* **Demo mode** (演示模式) adds `.privacy` to `<html>` and masks every `.sensitive` element (titles,
+  prompts, paths, transcript text) — use it before taking screenshots.
+* No inline scripts (CSP `script-src 'self'`); the token is read from the injected meta tag at request time.

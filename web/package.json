@@ -1,8 +1,29 @@
 {
   "name": "@thaliris-observatory/web",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Placeholder: the Vite + React frontend is built in a later step. It must build to web/dist.",
-  "scripts": {}
+  "description": "Thaliris Observatory web UI (Vite + React). Builds to web/dist, served by the server.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.105.0",
+    "@tanstack/react-virtual": "^3.14.24",
+    "d3-sankey": "^0.12.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "wouter": "^3.13.0"
+  },
+  "devDependencies": {
+    "@types/d3-sankey": "^0.12.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "typescript": "^5.8.0",
+    "vite": "^8.3.5"
+  }
 }
