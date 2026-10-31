@@ -1,0 +1,18 @@
+{
+  "name": "thaliris-observatory",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local multi-harness visual controller and observability for Claude Code, Codex and Thaliris ledgers",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "workspaces": ["server", "web"],
+  "scripts": {
+    "start": "node scripts/start.mjs",
+    "dev": "node scripts/dev.mjs",
+    "server": "npm run start -w server",
+    "test": "npm test -w server && npm run typecheck -w web --if-present",
+    "typecheck": "npm run typecheck -w server",
+    "update-prices": "node scripts/update-prices.mjs"
+  },
+  "license": "UNLICENSED"
+}

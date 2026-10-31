@@ -1,0 +1,8 @@
+{
+  "name": "@thaliris-observatory/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Placeholder: the Vite + React frontend is built in a later step. It must build to web/dist.",
+  "scripts": {}
+}

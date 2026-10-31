@@ -1,0 +1,11 @@
+node_modules/
+web/dist/
+*.log
+.env
+.env.*
+coverage/
+*.tsbuildinfo
+# local app data must never be committed (the app keeps it in ~/.thaliris-observatory)
+.observatory-data/
+# never commit real transcripts or secrets
+auth.json
