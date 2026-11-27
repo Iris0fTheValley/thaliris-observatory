@@ -626,11 +626,15 @@ function ContextTab({ harness, id, s }: { harness: Harness; id: string; s: Sessi
   const compactions = ctx.filter((x, i) => i > 0 && x.totalInputTokens < ctx[i - 1].totalInputTokens * 0.6).length;
   return (
     <div className="stack" style={{ padding: 16 }}>
-      <div className="callout small">
-        <b>上下文的组成</b>：每次请求发给模型的输入 = 未缓存输入 + 缓存读取 + 缓存写入，总量为 harness <b>原生</b>上报；其中各类内容的拆分是
-        <b> 估算</b>（{c.method ?? '按转录字节数估算'}）。黑线为上下文窗口上限{s.contextWindowProvenance === 'estimate' ? '（Claude 的窗口大小来自价格表，属估算）' : ''}。点击图表选择某次请求。
-      </div>
-      <Card
+      <details className="context-fold">
+        <summary className="callout small" style={{ cursor: 'pointer' }}>
+          <b>上下文结构</b> · {int(n)} 次请求 · 缓存读取 {compact(s.usage.cacheRead)} token（默认折叠）
+        </summary>
+        <div className="callout small" style={{ marginTop: 8 }}>
+          每次请求发给模型的输入 = 未缓存输入 + 缓存读取 + 缓存写入，总量为 harness <b>原生</b>上报；其中各类内容的拆分是
+          <b> 估算</b>（{c.method ?? '按转录字节数估算'}）。黑线为上下文窗口上限{s.contextWindowProvenance === 'estimate' ? '（Claude 的窗口大小来自价格表，属估算）' : ''}。点击图表选择某次请求。
+        </div>
+        <Card
         title="上下文占用随请求变化"
         sub={`${int(n)} 次请求 · 峰值 ${compact(ctx[peak].totalInputTokens)}（#${peak + 1}）${compactions ? ` · 检测到 ${compactions} 次明显回落（压缩/清理）` : ''}`}
       >
@@ -657,8 +661,9 @@ function ContextTab({ harness, id, s }: { harness: Harness; id: string; s: Sessi
             )}
           />
         </div>
-      </Card>
-      <ContextBreakdown c={c} i={idx} n={n} onStep={(dlt) => setSel(Math.max(0, Math.min(n - 1, idx + dlt)))} />
+        </Card>
+        <ContextBreakdown c={c} i={idx} n={n} onStep={(dlt) => setSel(Math.max(0, Math.min(n - 1, idx + dlt)))} />
+      </details>
     </div>
   );
 }

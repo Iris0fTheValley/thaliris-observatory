@@ -1,3 +1,5 @@
+@import './workbench.css';
+
 /* Thaliris Observatory — visual language
    Mission-control: quiet chrome, loud data. One cool neutral ramp for surfaces, a fixed
    categorical order for series (validated reference palette), status colors reserved for state
@@ -48,6 +50,7 @@
 
   --harness-claude: var(--s2);
   --harness-codex: var(--s1);
+  --harness-antigravity: var(--s3);
 
   --radius: 8px;
   --radius-sm: 5px;
@@ -253,6 +256,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 600; }
 .htag i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
 .htag.claude i { background: var(--harness-claude); }
 .htag.codex i { background: var(--harness-codex); }
+.htag.antigravity i { background: var(--harness-antigravity); }
 
 /* controls */
 .btn {
@@ -421,6 +425,10 @@ select.input { padding-right: 24px; }
 .tree-toggle:hover { background: var(--hover); color: var(--ink); }
 .tree-toggle svg { width: 12px; height: 12px; transition: transform 0.12s; }
 .tree-toggle.open svg { transform: rotate(90deg); }
+.role-tree { display: flex; flex-direction: column; gap: 4px; }
+.role-tree-row { display: flex; align-items: center; gap: 7px; min-height: 22px; font-size: 12px; }
+.role-tree-row .role-tree-branch { color: var(--ink-4); width: 12px; }
+.role-tree-row .dot { width: 8px; height: 8px; border-radius: 2px; flex: none; }
 
 /* Thaliris */
 .facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; }

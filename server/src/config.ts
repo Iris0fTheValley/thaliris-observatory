@@ -2,11 +2,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './util/misc.ts';
+import type { CheckpointKind } from './wish/loop.ts';
+import type { WakeConfig } from './wish/wake.ts';
+
+export type WishReasoningEffort = 'disabled' | 'low' | 'medium' | 'high';
+export interface WishRelayConfig {
+  timeout_ms?: number;
+  claude_executable?: string;
+  antigravity_url?: string;
+  dsh_url?: string;
+}
 
 export interface Config {
   port: number;
   claudeHome: string;
   codexHome: string;
+  antigravityHome: string;
   thalirisHome: string;
   thalirisWorkspaces: string[];
   /** Also treat any ancestor of an indexed session cwd that holds a Thaliris task ledger as a workspace. */
@@ -20,6 +31,26 @@ export interface Config {
   codexCommand: string[];
   /** Dangerous modes (bypassPermissions / danger-full-access) are refused unless this is true. */
   allowDangerousRunModes: boolean;
+  loop_enabled?: boolean;
+  desktop_notifications_enabled?: boolean;
+  wish_relay?: WishRelayConfig;
+  wish_loop?: {
+    checkpoint_kinds?: CheckpointKind[];
+    batch_ms?: number;
+    cadence_steps?: number;
+    skip_cold_audit_on_internal_review?: boolean;
+    cross_module_files?: number;
+    stalled_tools?: number;
+    max_rework?: number;
+    max_wakes?: number;
+    max_packet_bytes?: number;
+    ds_timeout_ms?: number;
+    ds_model?: string;
+    ds_base_url?: string;
+    ds_reasoning_effort?: WishReasoningEffort;
+    ds_max_tokens?: number;
+    wake?: WakeConfig;
+  };
 }
 
 export interface Runtime {
@@ -33,6 +64,7 @@ export function defaultConfig(): Config {
     port: 7842,
     claudeHome: '~/.claude',
     codexHome: '~/.codex',
+    antigravityHome: '~/.gemini/antigravity',
     thalirisHome: '~/.thaliris',
     thalirisWorkspaces: ['I:/AI PROJECT/Thaliris'],
     thalirisAutoDiscover: true,
@@ -41,6 +73,8 @@ export function defaultConfig(): Config {
     claudeCommand: ['claude'],
     codexCommand: ['codex'],
     allowDangerousRunModes: false,
+    loop_enabled: false,
+    wish_loop: { wake: { mode: 'last_dispatcher' } },
   };
 }
 
@@ -59,7 +93,7 @@ export function loadRuntime(overrides: Partial<Config> = {}, homeOverride?: stri
   let file: Partial<Config> = {};
   if (fs.existsSync(configPath)) {
     try {
-      file = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      file = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
     } catch {
       file = {};
     }
@@ -73,6 +107,7 @@ export function loadRuntime(overrides: Partial<Config> = {}, homeOverride?: stri
   if (process.env.OBSERVATORY_PORT) merged.port = Number(process.env.OBSERVATORY_PORT);
   merged.claudeHome = path.resolve(expandHome(merged.claudeHome));
   merged.codexHome = path.resolve(expandHome(merged.codexHome));
+  merged.antigravityHome = path.resolve(expandHome(merged.antigravityHome));
   merged.thalirisHome = path.resolve(expandHome(merged.thalirisHome));
   merged.thalirisWorkspaces = (merged.thalirisWorkspaces ?? []).map((w) => path.resolve(expandHome(w)));
   return { home, configPath, config: merged };

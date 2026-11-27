@@ -16,7 +16,9 @@ import { IconAlert, IconCheck, IconInfo, IconSearch, IconX } from '../components
 export function TasksView() {
   const q = useTasks();
   const [, nav] = useLocation();
-  const [st, setSt] = useState('all');
+  // Keep the dispatch view focused on work happening now. Historical ledger
+  // entries remain available through the explicit status switch.
+  const [st, setSt] = useState('running');
   const [text, setText] = useState('');
   const now = useNow(60_000);
   // running / last activity come from the server (ThalirisTaskSummary.activity): no session list is fetched here
@@ -583,6 +585,7 @@ function Dispatch({ t, sessions }: { t: ThalirisTaskDetail; sessions?: SessionRo
               </div>
             </div>
           </div>
+          <RoleTree handoffs={t.handoffs} sessions={sessions} />
           <div className="tbl-wrap" style={{ maxHeight: 560 }}>
             <div style={{ minWidth: 880 }}>
               <div className="vt-head" style={{ gridTemplateColumns: grid }}>
@@ -691,6 +694,25 @@ function Dispatch({ t, sessions }: { t: ThalirisTaskDetail; sessions?: SessionRo
         </>
       )}
     </Card>
+  );
+}
+
+/** Compact visual hierarchy for the roles currently dispatched. The tree is
+ * intentionally separate from the timeline so the running shape is scannable. */
+function RoleTree({ handoffs, sessions }: { handoffs: ThalirisHandoff[]; sessions?: SessionRow[] }) {
+  const live = new Set((sessions ?? []).filter((s) => s.status === 'live').map((s) => s.id));
+  const rows = orderHandoffs(handoffs).filter(({ h }) => !h.sessionId || live.has(h.sessionId) || ['running', 'started', 'launched', 'pending_init'].includes(h.nativeStatus ?? ''));
+  if (!rows.length) return null;
+  return (
+    <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line)' }}>
+      <div className="small muted" style={{ marginBottom: 6 }}>运行中角色树</div>
+      <div className="role-tree">
+        {rows.map(({ h, depth }) => {
+          const role = normRole(h.role) || '子代理';
+          return <div key={h.id} className="role-tree-row" style={{ paddingLeft: depth * 20 }}><span className="role-tree-branch">{depth ? '└' : '●'}</span><i className="dot" style={{ background: roleColor(role) }} /><b>{ROLE_LABEL[role] ?? role}</b><span className="tiny muted">{h.model ?? h.requestedModel ?? '模型未知'}</span><NativeStatus ns={h.nativeStatus} plain /></div>;
+        })}
+      </div>
+    </div>
   );
 }
 

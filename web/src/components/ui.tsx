@@ -1,7 +1,8 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ReactNode } from 'react';
 import type { Cost, Harness, Num, Provenance, SessionStatus } from '../lib/api.ts';
-import { HARNESS_LABEL, compact, usd } from '../lib/format.ts';
+import { compact, usd } from '../lib/format.ts';
+import { usePrefs } from '../lib/store.ts';
 import { IconAlert } from './icons.tsx';
 
 export function Card({ title, sub, actions, children, flush, className, style }: { title?: ReactNode; sub?: ReactNode; actions?: ReactNode; children?: ReactNode; flush?: boolean; className?: string; style?: React.CSSProperties }) {
@@ -84,11 +85,11 @@ export function StatusChip({ s, source }: { s: SessionStatus; source?: string })
   );
 }
 
-export function HarnessTag({ h, short }: { h: Harness; short?: boolean }) {
+export function HarnessTag({ h }: { h: Harness; short?: boolean }) {
   return (
     <span className={`htag ${h}`}>
       <i />
-      {short ? (h === 'claude' ? 'Claude' : 'Codex') : HARNESS_LABEL[h]}
+      {{ codex: 'Codex', claude: 'Claude', antigravity: 'Antigravity' }[h]}
     </span>
   );
 }
@@ -127,17 +128,16 @@ export function Loading({ rows = 4, h = 18 }: { rows?: number; h?: number }) {
 export function ErrorBox({ error }: { error: unknown }) {
   return (
     <div className="errbox row">
-      <IconAlert width={16} height={16} /> 加载失败：{error instanceof Error ? error.message : String(error)}
+      <IconAlert width={16} height={16} /> 加载失败：<Sens>{error instanceof Error ? error.message : String(error)}</Sens>
     </div>
   );
 }
 
 /** Wrap content that comes from the user's transcripts/projects; hidden in 演示模式. */
-export const Sens = ({ children, className, title }: { children: ReactNode; className?: string; title?: string }) => (
-  <span className={`sensitive ${className ?? ''}`} title={title}>
-    {children}
-  </span>
-);
+export function Sens({ children, className, title }: { children: ReactNode; className?: string; title?: string }) {
+  const { privacy } = usePrefs();
+  return <span className={`sensitive ${className ?? ''}`} title={privacy ? undefined : title}>{privacy ? '内容已隐藏' : children}</span>;
+}
 
 export function CellBar({ frac, color }: { frac: number; color?: string }) {
   return (

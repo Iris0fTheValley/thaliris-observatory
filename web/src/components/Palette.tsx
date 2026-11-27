@@ -1,4 +1,4 @@
-// Command palette (Ctrl/⌘+K or "/"): jump to any view, session, Thaliris task or run; toggle theme / demo mode.
+// Command palette (Ctrl/⌘+K or "/"): jump to any view, session, Thaliris task or run, or cycle the theme.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useLocation } from 'wouter';
@@ -69,7 +69,6 @@ export function Palette({ nav: views, onClose }: { nav: NavItem[]; onClose: () =
     const next: Record<Theme, Theme> = { system: 'dark', dark: 'light', light: 'system' };
     out.push(
       { key: 'a:theme', group: '操作', label: '切换主题（跟随系统 → 深色 → 浅色）', hay: 'theme 主题 深色 浅色 dark light', rank: 500, run: () => prefs.set({ theme: next[prefs.get().theme] }) },
-      { key: 'a:privacy', group: '操作', label: '切换演示模式（隐藏用户内容）', hay: 'privacy demo 演示模式 隐藏', rank: 499, run: () => { prefs.set({ privacy: !prefs.get().privacy }); onClose(); } },
     );
     for (const t of tasks.data ?? [])
       out.push({

@@ -93,7 +93,7 @@ export function fullTime(iso: string | undefined): string {
   return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${clock(iso)}`;
 }
 
-export const HARNESS_LABEL: Record<Harness, string> = { claude: 'Claude Code', codex: 'Codex' };
+export const HARNESS_LABEL: Record<Harness, string> = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 
 /** Last path segment, for compact project display ("I:\AI PROJECT\Thaliris" → "Thaliris"). */
 export function baseName(p: string | undefined): string {

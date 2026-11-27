@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { Harness, QuotaWindow } from '../lib/api.ts';
 import { useQuota } from '../lib/api.ts';
-import { compact, dateTime, fullTime, usd } from '../lib/format.ts';
+import { compact, dateTime, fullTime, HARNESS_LABEL, usd } from '../lib/format.ts';
 import { SLOTS } from '../lib/colors.ts';
 import { useNow } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
@@ -33,7 +33,7 @@ export function QuotaView() {
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([k, g], i) => ({
         key: k,
-        label: `${g.harness === 'claude' ? 'Claude' : 'Codex'} ${g.label}${g.limitId && g.limitId !== 'codex' ? ` · ${g.limitId}` : ''}${g.prov.has('estimate') ? '（估算）' : ''}`,
+        label: `${HARNESS_LABEL[g.harness]} ${g.label}${g.limitId && g.limitId !== 'codex' ? ` · ${g.limitId}` : ''}${g.prov.has('estimate') ? '（估算）' : ''}`,
         color: SLOTS[i % 8],
         points: g.pts.sort((a, b) => a.t - b.t),
         dashed: g.prov.has('estimate'),
@@ -48,9 +48,16 @@ export function QuotaView() {
       {!d && !q.error && <Loading rows={8} />}
       {d && (
         <div className="stack">
+          <Card title="Claude 周额度" sub="当前 7 天窗口（若未接入 statusline，百分比会保持未知）">
+            {(() => {
+              const w = d.windows.find((x) => x.harness === 'claude' && x.label === '7d');
+              if (!w) return <Empty title="没有 Claude 7 天额度读数" />;
+              return <QuotaMeter w={w} now={now} />;
+            })()}
+          </Card>
           <div className="grid cols-2">
-            {(['codex', 'claude'] as Harness[]).map((h) => (
-              <Card key={h} title={<HarnessTag h={h} />} sub={h === 'codex' ? '来自 rollout 中的 rate_limits 快照' : claudeNative ? '来自 opt-in statusline 捕获' : '仅 5h 块估算'}>
+            {(['codex', 'claude', 'antigravity'] as const).map((h) => (
+              <Card key={h} title={<HarnessTag h={h} />} sub={h === 'codex' ? '来自 rollout 中的 rate_limits 快照' : h === 'claude' && claudeNative ? '来自 opt-in statusline 捕获' : '仅 5h 块估算'}>
                 <div className="stack" style={{ gap: 18 }}>
                   {byHarness(h).length === 0 && <Empty title="没有观测到额度窗口" />}
                   {byHarness(h).map((w) => (

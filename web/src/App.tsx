@@ -2,8 +2,11 @@ import { useEffect } from 'react';
 import { Route, Switch } from 'wouter';
 import { connectEvents } from './lib/store.ts';
 import { Shell } from './components/Shell.tsx';
+import { RestartProvider } from './components/RestartControl.tsx';
 import { Empty } from './components/ui.tsx';
 import { OverviewView } from './views/Overview.tsx';
+import { WorkbenchView } from './views/Workbench.tsx';
+import ConfigCenter from './views/ConfigCenter.tsx';
 import { SessionsView } from './views/Sessions.tsx';
 import { SessionDetailView } from './views/SessionDetail.tsx';
 import { TasksView, TaskDetailView } from './views/Thaliris.tsx';
@@ -18,8 +21,10 @@ import type { Harness } from './lib/api.ts';
 export function App() {
   useEffect(() => connectEvents(), []);
   return (
-    <Switch>
+    <RestartProvider><Switch>
       <Route path="/" component={OverviewView} />
+      <Route path="/workbench" component={WorkbenchView} />
+      <Route path="/config" component={ConfigCenter} />
       <Route path="/sessions" component={SessionsView} />
       <Route path="/sessions/:harness/:id">{(p) => <SessionDetailView key={`${p.harness}:${p.id}`} harness={p.harness as Harness} id={decodeURIComponent(p.id)} />}</Route>
       <Route path="/thaliris" component={TasksView} />
@@ -36,6 +41,6 @@ export function App() {
           <Empty title="没有这个页面" />
         </Shell>
       </Route>
-    </Switch>
+    </Switch></RestartProvider>
   );
 }

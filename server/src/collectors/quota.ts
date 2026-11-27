@@ -93,6 +93,9 @@ export function claudeStatuslineQuota(home: string, sinceMs: number, now = Date.
       if (t >= sinceMs) history.push({ ts: new Date(t).toISOString(), harness: 'claude', label: windowLabel(wm), usedPercent: w.used_percentage, provenance: 'native' });
     }
   }
+  // The capture file is rotated at 5 MB, but keep the response bounded even if
+  // an older file was supplied by a previous version.
+  if (history.length > 20_000) history.splice(0, history.length - 20_000);
   const windows: QuotaWindow[] = [];
   for (const [key, v] of latest) {
     const wm = CLAUDE_WINDOWS[key];
@@ -114,6 +117,31 @@ export function claudeStatuslineQuota(home: string, sinceMs: number, now = Date.
 // ---------------------------------------------------------------- Claude 5h block estimate (ccusage-style)
 
 const FIVE_H = 5 * 3600e3;
+
+export function antigravityQuota(states: Iterable<SessionState>, now = Date.now()): QuotaWindow {
+  const since = now - FIVE_H;
+  let limitAt = 0;
+  const requests: ReqRec[] = [];
+  for (const st of states) {
+    if (st.harness !== 'antigravity') continue;
+    const t = st.antigravityRateLimitAt ?? 0;
+    if (t > since && t <= now) limitAt = Math.max(limitAt, t);
+    for (const req of st.requests) {
+      if (req.t <= now) requests.push(req);
+    }
+  }
+  const block = fiveHourBlocks(requests).at(-1);
+  const active = block && block.end > now ? block : undefined;
+  const observedAt = limitAt ? new Date(limitAt).toISOString() : undefined;
+  const note = 'Usage in a locally estimated 5-hour block. Plan percentage and reset time are unavailable.'
+    + (observedAt ? ` A native rate-limit error was recorded at ${observedAt}.` : '');
+  return {
+    harness: 'antigravity', label: '5h', windowMinutes: 300,
+    usedPercent: { value: null, provenance: 'unknown', note },
+    observedAt, source: limitAt ? 'Antigravity transcript rate limit and 5h block estimate' : 'Antigravity transcript 5h block estimate',
+    tokens: active?.tokens ?? 0, costUsd: active?.costUsd ?? null,
+  };
+}
 
 export interface Block {
   start: number;

@@ -9,9 +9,11 @@ import { IconAlert, IconCheck } from '../components/icons.tsx';
 const SOURCE_LABEL: Record<CollectorStatus['source'], { name: string; desc: string }> = {
   claude: { name: 'Claude Code', desc: '~/.claude/projects 转录 + 会话注册表（只读）' },
   codex: { name: 'Codex', desc: '~/.codex/sessions rollout（含 .jsonl.zst）+ state SQLite（只读）' },
+  antigravity: { name: 'Antigravity', desc: '转录、会话摘要和 presence（只读）' },
   thaliris: { name: 'Thaliris 账本', desc: '工作区 .context/ 与 ~/.thaliris 生命周期记录（只读）' },
   processes: { name: '进程快照', desc: '判断会话是否仍在运行' },
   quota: { name: '额度 / 价格表', desc: 'opt-in statusline 捕获文件与内置价格表' },
+  sidecar: { name: 'Sidecar', desc: '本地 Antigravity sidecar 健康探测' },
 };
 
 export function HealthView() {

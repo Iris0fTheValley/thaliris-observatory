@@ -2,7 +2,7 @@
 // Every numeric value that the harness did not report itself carries a Provenance.
 // Additions relative to the original design are marked "(added)"; see docs/architecture.md.
 
-export type Harness = 'claude' | 'codex';
+export type Harness = 'claude' | 'codex' | 'antigravity';
 export type Provenance = 'native' | 'estimate' | 'unknown';
 
 export interface Num {
@@ -353,7 +353,7 @@ export interface FlowGraph {
   }[];
 }
 
-export type RunStatus = 'starting' | 'running' | 'exited' | 'stopped' | 'failed';
+export type RunStatus = 'starting' | 'running' | 'waiting_input' | 'waiting_approval' | 'unknown' | 'exited' | 'stopped' | 'failed';
 
 export interface RunInfo {
   id: string;
@@ -419,6 +419,36 @@ export interface Overview {
   thaliris: ThalirisTaskSummary[];
   runs: RunInfo[];
   indexing: IndexProgress; // (added)
+  system?: OverviewSystemStatus;
+}
+
+export interface OverviewSidecarStatus {
+  configured: boolean;
+  url?: string;
+  ok: boolean;
+  statusCode?: number;
+  latencyMs?: number;
+  checkedAt: string;
+  error?: string;
+}
+
+export interface OverviewSystemStatus {
+  backend: { ok: boolean; startedAt: string; uptimeSec: number; pid: number; managedByElectron: boolean; canRestart: boolean };
+  sidecar: OverviewSidecarStatus;
+  harnesses: Record<Harness, { installed: boolean; running: boolean | null; liveSessions: number; ok: boolean;
+    quotaStatus: 'ok' | 'rate_limited' | 'unknown'; note?: string }>;
+  loop: {
+    enabled: boolean;
+    activeBindings: number;
+    runningTurns: number;
+    circuitOpenCount: number;
+    sentinel: { status: 'idle' | 'healthy' | 'sentinel_error' | 'keyless'; last_code?: string;
+      last_reason?: string; last_at?: string; consecutive_errors: number; last_action?: string };
+    bindings: { workspace: string; session: string; status: string; taskStage: string | null;
+      loopEnabled: boolean; circuitOpen: boolean; reworkCount: number; wakeCount: number;
+      sentinelStatus: OverviewSystemStatus['loop']['sentinel']['status']; lastAuditVerdict: 'PASS' | 'FAIL' | null;
+      relayFailed?: boolean; relayError?: string }[];
+  };
 }
 
 /** (added) GET /api/counts: the few numbers the navigation shows on every page (instead of the whole Overview). */
@@ -464,7 +494,7 @@ export interface IndexProgress {
 }
 
 export interface CollectorStatus {
-  source: 'claude' | 'codex' | 'thaliris' | 'processes' | 'quota';
+  source: Harness | 'thaliris' | 'processes' | 'quota' | 'sidecar';
   ok: boolean;
   filesIndexed: number;
   errors: number;
@@ -480,6 +510,7 @@ export interface Health {
   version: string;
   node: string;
   startedAt: string;
+  pid?: number;
   indexing: IndexProgress;
   collectors: CollectorStatus[];
   home: string;

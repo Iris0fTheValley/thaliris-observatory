@@ -1,5 +1,5 @@
 // Thin API client. Types come from the shared contract; never fork them here.
-import { QueryClient, useQuery } from '@tanstack/react-query';
+import { QueryClient, skipToken, useQuery } from '@tanstack/react-query';
 import type {
   ContextComposition,
   FlowGraph,
@@ -18,11 +18,19 @@ import type {
   SessionTreePage,
   ThalirisTaskDetail,
   ThalirisTaskSummary,
+  TimelineEvent,
   ToolsResponse,
   UsagePoint,
 } from '../../../shared/api.ts';
+import { fallbackHosts } from './control-types.ts';
+import type {
+  ColdSummary, ConfigCenterData, ConfigPatches, ConfigReceipt, ProbeResult, PromptKey,
+  RelayDesktopResult, RelayHistory, RelaySendInput, RelaySendResult, RulesReceipt, WishReleaseResult, WishTarget, Workbench,
+} from './control-types.ts';
 
 export type * from '../../../shared/api.ts';
+export type * from './control-types.ts';
+export { fallbackHosts };
 
 export class ApiError extends Error {
   status: number;
@@ -43,7 +51,7 @@ async function handle<T>(r: Response): Promise<T> {
     let msg = `${r.status} ${r.statusText}`;
     try {
       const b = await r.json();
-      if (b?.error) msg = String(b.error);
+      if (b?.error || b?.reason) msg = String(b.error ?? b.reason);
     } catch {
       /* not json */
     }
@@ -53,18 +61,28 @@ async function handle<T>(r: Response): Promise<T> {
 }
 
 export async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  if (/^\/api\/(?:config|wish)(?:[/?]|$)/.test(path)) return authGet<T>(path, signal);
   return handle<T>(await fetch(path, { signal, headers: { Accept: 'application/json' } }));
 }
 
-export async function post<T>(path: string, body?: unknown): Promise<T> {
+export async function authGet<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return handle<T>(await fetch(path, { signal, headers: { Accept: 'application/json', 'X-Observatory-Token': token() } }));
+}
+
+async function write<T>(method: 'POST' | 'PUT', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   return handle<T>(
     await fetch(path, {
-      method: 'POST',
+      method, signal,
       headers: { 'Content-Type': 'application/json', 'X-Observatory-Token': token(), Accept: 'application/json' },
       body: JSON.stringify(body ?? {}),
     }),
   );
 }
+
+export const post = <T>(path: string, body?: unknown, signal?: AbortSignal) => write<T>('POST', path, body, signal);
+export const put = <T>(path: string, body: unknown) => write<T>('PUT', path, body);
+export const restartSystem = (signal: AbortSignal) =>
+  post<{ restarting: true }>('/api/system/restart', { confirm: true }, signal);
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -199,3 +217,124 @@ export const useRunOptions = () =>
 
 export const startRun = (req: RunRequest) => post<RunInfo>('/api/runs', req);
 export const stopRun = (id: string) => post<RunInfo>(`/api/runs/${encodeURIComponent(id)}/stop`);
+
+const workbenchKey = ['workbench'] as const;
+export const configKey = ['configCenter'] as const;
+const historyKey = (target: WishTarget | null) => ['relayHistory', target?.workspace, target?.session] as const;
+
+export const useWorkbench = () => useQuery({
+  queryKey: workbenchKey, queryFn: ({ signal }) => authGet<Workbench>('/api/wish/workbench', signal), refetchInterval: 15_000,
+});
+export const useConfigCenter = () => useQuery({
+  queryKey: configKey, queryFn: ({ signal }) => authGet<ConfigCenterData>('/api/config', signal),
+});
+export const useRelayHistory = (target: WishTarget | null) => useQuery({
+  queryKey: historyKey(target), enabled: !!target,
+  queryFn: target ? ({ signal }) => authGet<RelayHistory>(`/api/wish/relay/history${qs({ ...target })}`, signal) : skipToken,
+  refetchInterval: 10_000,
+});
+export const summarizeWish = (target: WishTarget, signal?: AbortSignal) => post<ColdSummary>('/api/wish/summary', target, signal);
+export const useColdSummary = (target: WishTarget | null, statusKey: string) => useQuery({
+  queryKey: ['coldSummary', target?.workspace, target?.session, statusKey], enabled: !!target,
+  queryFn: target ? ({ signal }) => summarizeWish(target, signal) : skipToken,
+  // Re-selecting an earlier target/status must consult the server's content-aware cache.
+  staleTime: 0, retry: false, refetchOnReconnect: false,
+});
+export const useWishLoop = () => useQuery({
+  queryKey: ['wishLoop'], queryFn: ({ signal }) => authGet<{ loop_enabled: boolean }>('/api/wish/loop', signal),
+});
+
+// Filters and offsets apply server-side. The first row supplies timelineMatched, even on very long sessions.
+async function latestTimeline(harness: Harness, id: string, filter: 'chat' | 'tools', signal: AbortSignal) {
+  const page = (offset: number, limit: number) => get<SessionDetail>(
+    `/api/sessions/${harness}/${encodeURIComponent(id)}${qs({ filter, offset, limit, timelineOnly: 1 })}`, signal);
+  const head = await page(0, 1);
+  let end = head.timelineMatched ?? 0;
+  const events: TimelineEvent[] = [];
+  const count = filter === 'chat' ? 3 : 12;
+  let pageSize = filter === 'chat' ? 16 : count;
+  while (end > 0 && events.length < count) {
+    const start = Math.max(0, end - pageSize);
+    const batch = end === 1 ? head : await page(start, end - start);
+    const matches = filter === 'chat'
+      ? batch.timeline.filter(event => event.kind === 'assistant' && event.text?.trim())
+      : batch.timeline;
+    events.unshift(...matches);
+    end = start;
+    pageSize = Math.min(pageSize * 2, 128);
+  }
+  return events.slice(-count);
+}
+
+export const useWorkbenchTimeline = (harness: Harness, id: string, enabled = true) => useQuery({
+  queryKey: [...sessionKey(harness, id), 'workbenchTimeline'], enabled: enabled && !!id,
+  queryFn: async ({ signal }) => {
+    const [messages, tools] = await Promise.all([
+      latestTimeline(harness, id, 'chat', signal), latestTimeline(harness, id, 'tools', signal),
+    ]);
+    return { messages, tools };
+  },
+  refetchInterval: q => isNotFound(q.state.error) ? 4_000 : false,
+});
+
+async function refresh(...keys: (readonly unknown[])[]) {
+  await Promise.all(keys.map(queryKey => queryClient.invalidateQueries({ queryKey })));
+}
+
+export async function saveConfigSection<K extends keyof ConfigPatches>(section: K, patch: ConfigPatches[K]) {
+  if (section === 'wakeRelay' && 'fallback_order' in patch && patch.fallback_order?.some(host => !fallbackHosts.includes(host))) {
+    throw new Error('备用接力顺序包含不支持的宿主');
+  }
+  const result = await put<ConfigReceipt & { section: K }>(`/api/config/section/${section}`, patch);
+  await refresh(configKey, workbenchKey, ['wishLoop']);
+  return result;
+}
+
+export const probeProvider = (patch: ConfigPatches['provider'] = {}) =>
+  post<ProbeResult & { model: string }>('/api/config/probe-provider', patch);
+export const probeSidecar = () => authGet<ProbeResult & { url: string }>('/api/config/probe-sidecar');
+export async function resetPrompt(key: PromptKey | 'all') {
+  const result = await post<ConfigReceipt>('/api/config/prompts/reset', { key });
+  await refresh(configKey);
+  return result;
+}
+export async function syncWishRules() {
+  const result = await post<RulesReceipt>('/api/config/prompts/sync-rules');
+  await refresh(configKey);
+  return result;
+}
+export async function sendRelay(input: RelaySendInput) {
+  try {
+    return await post<RelaySendResult>('/api/wish/relay/send', input);
+  } finally {
+    // A failed/unknown delivery also writes a terminal transcript entry.
+    await refresh(historyKey(input), workbenchKey);
+  }
+}
+export async function unlockRetryRelay(target: WishTarget & { eventId: string }) {
+  try {
+    return await post<{ status: 'accepted' | 'completed' | 'unlocked'; cleared?: boolean }>('/api/wish/relay/unlock-retry', target);
+  } finally {
+    await refresh(workbenchKey, historyKey(target));
+  }
+}
+export async function openRelayDesktop(target: WishTarget) {
+  const result = await post<RelayDesktopResult>('/api/wish/relay/open-desktop', target);
+  await refresh(workbenchKey, historyKey(target));
+  return result;
+}
+export async function releaseWish(target: WishTarget) {
+  const result = await post<WishReleaseResult>('/api/wish/release', target);
+  await refresh(workbenchKey);
+  return result;
+}
+export async function setWishLoop(loop_enabled: boolean) {
+  const result = await post<{ loop_enabled: boolean }>('/api/wish/loop', { loop_enabled });
+  await refresh(workbenchKey, configKey, ['wishLoop']);
+  return result;
+}
+export async function resetWishCircuit(target: WishTarget) {
+  const result = await post<{ circuit_open: false }>('/api/wish/loop/reset', { ...target, confirm: true });
+  await refresh(workbenchKey);
+  return result;
+}

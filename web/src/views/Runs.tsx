@@ -22,7 +22,7 @@ const MODE_HELP: Record<string, string> = {
   'danger-full-access': '无沙箱，完全访问 —— 危险',
 };
 
-const RUN_STATUS: Record<RunInfo['status'], string> = { starting: '启动中', running: '运行中', exited: '已退出', stopped: '已停止', failed: '失败' };
+const RUN_STATUS: Record<RunInfo['status'], string> = { starting: '启动中', running: '运行中', waiting_input: '等待输入', waiting_approval: '等待批准', unknown: '状态未知', exited: '已退出', stopped: '已停止', failed: '失败' };
 const runDot = (s: RunInfo['status']) => (s === 'running' || s === 'starting' ? 'live' : s === 'failed' ? 'unknown' : 'ended');
 
 const rawType = (raw: unknown) => (raw && typeof raw === 'object' && 'type' in raw ? `[${String((raw as { type: unknown }).type)}]` : '');
@@ -276,7 +276,7 @@ export function RunDetailView({ id }: { id: string }) {
     if (follow && events.length) v.scrollToIndex(events.length - 1, { align: 'end' });
   }, [events.length, follow, v]);
 
-  const active = info && (info.status === 'running' || info.status === 'starting');
+  const active = info && ['running', 'starting', 'waiting_input', 'waiting_approval', 'unknown'].includes(info.status);
   const doStop = async () => {
     setStopErr(null);
     try {

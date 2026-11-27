@@ -4,14 +4,24 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Harness, Health, RunStreamEvent, ServerEvent } from '../../../shared/api.ts';
+import { ConfigCenter } from '../config-center.ts';
+import { InvalidConfig } from '../config-storage.ts';
+import { wishWorkbench } from '../wish/workbench.ts';
+import { WishSummary } from '../wish/summary.ts';
 import type { Runtime } from '../config.ts';
 import { Indexer } from '../index/indexer.ts';
 import type { IndexerOptions } from '../index/indexer.ts';
 import * as Q from '../index/queries.ts';
 import { RunManager, RunValidationError } from '../runs/launcher.ts';
 import { priceTableInfo } from '../model/pricing.ts';
-import { checkRequest, newToken } from './security.ts';
+import { checkRequest, newToken, tokenOk } from './security.ts';
 import type { SecurityOptions } from './security.ts';
+import { WishBridge } from '../wish/bridge.ts';
+import type { NativeClient } from '../wish/native.ts';
+import { requiresDesktopAck } from '../wish/wake.ts';
+import type { WakePacket } from '../wish/wake.ts';
+import type { RelayBinding, RelayDriver, RelayEntry, RelayKind } from '../wish/relay.ts';
+import { sidecarProbe, systemStatus } from './system.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const VERSION = '0.1.0';
@@ -20,12 +30,19 @@ export interface AppOptions extends IndexerOptions {
   token?: string;
   webDist?: string;
   extraOrigins?: string[];
+  relayDriver?: (kind: RelayKind) => RelayDriver | undefined;
+  wishClients?: { controller: NativeClient; auditor: NativeClient };
+  restartMode?: RestartMode;
+  onRestart?: () => void | Promise<void>;
 }
+
+export type RestartMode = 'electron-managed' | 'self-respawn';
 
 export interface App {
   server: http.Server;
   indexer: Indexer;
   runs: RunManager;
+  wish: WishBridge;
   token: string;
   port: () => number;
   listen: (port?: number) => Promise<number>;
@@ -105,9 +122,19 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
   const token = opts.token ?? process.env.OBSERVATORY_TOKEN ?? newToken();
   const indexer = new Indexer(rt, opts);
   const runs = new RunManager(rt);
+  const wish = new WishBridge(rt, runs, opts.wishClients, { relayDriver: opts.relayDriver,
+    dispatcherSession: (workspace, kind, excluded) => Q.latestDispatcherSession(indexer, workspace, kind, excluded) });
   const webDist = opts.webDist ?? path.resolve(here, '..', '..', '..', 'web', 'dist');
   const startedAt = new Date().toISOString();
+  const managedByElectron = opts.restartMode === 'electron-managed';
+  const restartAvailable = () => !!opts.onRestart && (!managedByElectron || process.connected === true);
+  const probeSidecar = sidecarProbe(rt.config);
+  let restartQueued = false;
+  let closePromise: Promise<void> | undefined;
   let boundPort = rt.config.port;
+  const configCenter = new ConfigCenter(rt, () => ({ port: boundPort, indexing: indexer.progress, collectors: indexer.collectorStatus() }),
+    toggle => { wish.loop.refreshConfig(); if (toggle !== undefined) wish.setLoopEnabled(toggle); });
+  const summaries = new WishSummary(wish);
   const sec: SecurityOptions = {
     token,
     port: () => boundPort,
@@ -116,6 +143,9 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
 
   // ---------- global SSE fan-out
   const clients = new Set<ServerResponse>();
+  const wishNoticeClients = new Set<ServerResponse>();
+  const wishRelayClients = new Map<ServerResponse, RelayBinding>();
+  const runStreams = new Set<ServerResponse>();
   const broadcast = (ev: ServerEvent) => {
     for (const c of clients) sseSend(c, ev);
   };
@@ -149,20 +179,46 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
   indexer.on('thaliris_task', (e: { id: string }) => queue({ type: 'thaliris_task', id: e.id }));
   indexer.on('progress', (p) => broadcast({ type: 'index_progress', progress: p }));
   runs.on('run', (r) => broadcast({ type: 'run', run: r }));
+  const onWishNotice = (notice: Pick<WakePacket, 'event_id' | 'type'>) => {
+    if (rt.config.desktop_notifications_enabled === false) return;
+    const record = notice.type === 'WAKE_WISH' ? wish.wakeRecord(notice.event_id) : undefined;
+    const event = record && requiresDesktopAck(record) ? { ...notice, desktop_ack_required: true } : notice;
+    for (const client of wishNoticeClients) sseSend(client, event);
+  };
+  runs.on('wishNotice', onWishNotice);
+  const onWishRelay = (binding: RelayBinding, entry: RelayEntry) => {
+    for (const [client, subscribed] of wishRelayClients) {
+      if (subscribed === binding) sseSend(client, { type: 'wish_relay', entry });
+    }
+  };
+  runs.on('wishRelay', onWishRelay);
   // Claude statusline capture file changes → quota event
   let capMtime = 0;
   const capTimer = setInterval(() => {
     try {
       const m = fs.statSync(path.join(rt.home, 'quota', 'claude-statusline.jsonl')).mtimeMs;
       if (m !== capMtime) {
-        if (capMtime) queue({ type: 'quota' });
         capMtime = m;
+        queue({ type: 'quota' });
       }
     } catch {
       /* not installed */
     }
-  }, 5000);
+  }, 10_000);
   capTimer.unref();
+  // fs.watch gives near-immediate quota refreshes; the bounded timer above remains
+  // as a cross-platform fallback for editors/filesystems that drop notifications.
+  let capWatch: fs.FSWatcher | undefined;
+  try {
+    const dir = path.join(rt.home, 'quota');
+    fs.mkdirSync(dir, { recursive: true });
+    capWatch = fs.watch(dir, (_event, name) => {
+      if (!name || String(name).startsWith('claude-statusline')) queue({ type: 'quota' });
+    });
+    capWatch.on('error', () => undefined);
+  } catch {
+    /* timer fallback */
+  }
 
   // ---------- static
   function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string) {
@@ -214,15 +270,61 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     const m = req.method;
     let mm: RegExpExecArray | null;
 
+    if (m === 'POST' && p === '/api/system/restart') {
+      try {
+        const body = await readBody(req, 4096) as { confirm?: unknown } | undefined;
+        if (body?.confirm !== true) return json(res, 400, { error: 'Restart requires confirm: true' });
+      } catch (error) {
+        if (error instanceof RunValidationError) return json(res, 400, { error: error.message });
+        throw error;
+      }
+      if (restartQueued || closePromise) return json(res, 409, { error: 'Backend is already shutting down' });
+      if (!restartAvailable()) return json(res, 503, { error: 'Backend restart is unavailable' });
+      restartQueued = true;
+      res.once('finish', () => setImmediate(() => {
+        if (closePromise) return;
+        void Promise.resolve().then(opts.onRestart).catch(() => {
+          restartQueued = false;
+          console.error('Observatory backend restart dispatch failed');
+        });
+      }));
+      return json(res, 202, { restarting: true, mode: opts.restartMode ?? 'self-respawn' });
+    }
+
+    if (p === '/api/config' || p.startsWith('/api/config/') || p === '/api/wish/workbench' || p === '/api/wish/summary') {
+      if (!tokenOk(req, sec)) return json(res, 401, { error: 'missing or invalid X-Observatory-Token' });
+      try {
+        if (m === 'GET' && p === '/api/config') return json(res, 200, await configCenter.get());
+        if (m === 'PUT' && (mm = /^\/api\/config\/section\/([^/]+)$/.exec(p))) return json(res, 200, configCenter.save(mm[1], await readBody(req)));
+        if (m === 'POST' && p === '/api/config/probe-provider') return json(res, 200, await configCenter.probeProvider(await readBody(req)));
+        if (m === 'GET' && p === '/api/config/probe-sidecar') return json(res, 200, await configCenter.probeSidecar());
+        if (m === 'POST' && p === '/api/config/prompts/reset') return json(res, 200, configCenter.reset(await readBody(req)));
+        if (m === 'POST' && p === '/api/config/prompts/sync-rules') return json(res, 200, await configCenter.syncRules());
+        if (m === 'GET' && p === '/api/wish/workbench') return json(res, 200, wishWorkbench(wish));
+        if (m === 'POST' && p === '/api/wish/summary') return json(res, 200, await summaries.summarize(await readBody(req)));
+        return json(res, 404, { error: 'not found' });
+      } catch (error) {
+        if (error instanceof InvalidConfig || error instanceof RunValidationError) return json(res, 400, { error: error.message });
+        return json(res, 409, { error: 'Configuration or workspace could not be verified' });
+      }
+    }
     if (m === 'GET' && p === '/api/health') {
       const body: Health = {
         name: 'thaliris-observatory',
         version: VERSION,
         node: process.version,
         startedAt,
+        pid: process.pid,
         indexing: indexer.progress,
         collectors: [
           ...indexer.collectorStatus(),
+          (() => {
+            const sidecar = probeSidecar();
+            const checked = sidecar.ok || !!sidecar.error;
+            return { source: 'sidecar' as const, ok: sidecar.ok, filesIndexed: 0, errors: sidecar.error ? 1 : 0,
+              lastScan: checked ? sidecar.checkedAt : undefined, lastError: sidecar.error,
+              notes: [!sidecar.configured ? 'Sidecar is unconfigured' : !checked ? 'Sidecar probe pending' : 'Local sidecar health probe'] };
+          })(),
           {
             source: 'quota',
             ok: true,
@@ -235,16 +337,22 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
       };
       return json(res, 200, body);
     }
-    if (m === 'GET' && p === '/api/overview') return json(res, 200, Q.overview(indexer, q.get('range') ?? '24h', runs.list().slice(0, 20)));
+    if (m === 'GET' && p === '/api/overview') {
+      const overview = Q.overview(indexer, q.get('range') ?? '24h', runs.list().slice(0, 20));
+      return json(res, 200, { ...overview, system: systemStatus(indexer, wish, overview, probeSidecar(), {
+        ok: !closePromise, startedAt, uptimeSec: Math.floor(process.uptime()), pid: process.pid,
+        managedByElectron, canRestart: !restartQueued && !closePromise && restartAvailable(),
+      }) });
+    }
     if (m === 'GET' && p === '/api/sessions') return json(res, 200, Q.listSessions(indexer, q));
     if (m === 'GET' && p === '/api/counts') return json(res, 200, Q.navCounts(indexer, runs.list()));
     if (m === 'GET' && p === '/api/sessions/tree') return json(res, 200, Q.sessionTree(indexer, q));
     if (m === 'GET' && p === '/api/sessions/facets') return json(res, 200, Q.sessionFacets(indexer));
-    if (m === 'GET' && (mm = /^\/api\/sessions\/(claude|codex)\/([^/]+)\/context$/.exec(p))) {
+    if (m === 'GET' && (mm = /^\/api\/sessions\/(claude|codex|antigravity)\/([^/]+)\/context$/.exec(p))) {
       const r = await Q.sessionContext(indexer, mm[1] as Harness, decodeURIComponent(mm[2]));
       return r ? json(res, 200, r) : json(res, 404, { error: 'session not found' });
     }
-    if (m === 'GET' && (mm = /^\/api\/sessions\/(claude|codex)\/([^/]+)$/.exec(p))) {
+    if (m === 'GET' && (mm = /^\/api\/sessions\/(claude|codex|antigravity)\/([^/]+)$/.exec(p))) {
       const r = await Q.sessionDetail(indexer, mm[1] as Harness, decodeURIComponent(mm[2]), q);
       return r ? json(res, 200, r) : json(res, 404, { error: 'session not found' });
     }
@@ -256,6 +364,81 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     if (m === 'GET' && (mm = /^\/api\/thaliris\/tasks\/([^/]+)$/.exec(p))) {
       const r = Q.thalirisTask(indexer, decodeURIComponent(mm[1]));
       return r ? json(res, 200, r) : json(res, 404, { error: 'task not found' });
+    }
+    if (m === 'POST' && p === '/api/wish/call') {
+      try {
+        const body = await readBody(req) as any;
+        return json(res, 200, await wish.call(body?.name, body?.arguments, body?.call_metadata));
+      } catch (e) { return json(res, 409, { error: e instanceof Error ? e.message : 'Wish request failed', recovery: 'Inspect original binding/status; do not blindly redispatch.' }); }
+    }
+    if (p.startsWith('/api/wish/relay/')) {
+      if (!tokenOk(req, sec)) return json(res, 401, { error: 'missing or invalid X-Observatory-Token' });
+      try {
+        if (m === 'GET' && p === '/api/wish/relay/history') {
+          const binding = wish.relayBinding({ workspace: q.get('workspace'), session: q.get('session') ?? undefined });
+          return json(res, 200, { workspace: binding.workspace, session: binding.session, active_wish_peer: wish.relay.activePeer(binding) ?? null,
+            history: wish.relay.history(binding) });
+        }
+        if (m === 'POST' && p === '/api/wish/relay/send') {
+          const result = await wish.relaySend(await readBody(req));
+          return json(res, result.status === 'accepted' ? 202 : result.status === 'completed' ? 200 : result.status === 'blocked' ? 409 : result.status === 'unknown' ? 503 : 502, result);
+        }
+        if (m === 'POST' && p === '/api/wish/relay/unlock-retry') {
+          const result = await wish.unlockRetry(await readBody(req));
+          return json(res, result.status === 'failed' ? 502 : result.status === 'unknown' ? 503 : result.status === 'blocked' ? 409 :
+            result.status === 'accepted' ? 202 : 200, result);
+        }
+        if (m === 'POST' && p === '/api/wish/relay/open-desktop') {
+          const result = await wish.relay.open(wish.relayBinding(await readBody(req)));
+          return json(res, result.status === 'blocked' ? 409 : result.status === 'unknown' ? 503 : 200, result);
+        }
+      } catch (error) { return json(res, 409, { error: error instanceof Error ? error.message : 'Wish relay request failed' }); }
+      return json(res, 404, { error: 'not found' });
+    }
+    if (p === '/api/wish/loop' || p === '/api/wish/loop/reset' || p === '/api/wish/release' ||
+        p === '/api/wish/notifications' || p === '/api/wish/notifications/ack' || p.startsWith('/api/wish/wakes/')) {
+      if (!tokenOk(req, sec)) return json(res, 401, { error: 'missing or invalid X-Observatory-Token' });
+      if (m === 'GET' && p === '/api/wish/loop') return json(res, 200, wish.loopStatus());
+      if (m === 'GET' && p === '/api/wish/notifications') {
+        if (q.get('relay') === 'true') {
+          try {
+            const binding = wish.relayBinding({ workspace: q.get('workspace'), session: q.get('session') ?? undefined });
+            wishRelayClients.set(res, binding);
+            res.on('close', () => wishRelayClients.delete(res));
+          } catch (error) { return json(res, 409, { error: error instanceof Error ? error.message : 'Wish binding unavailable' }); }
+        }
+        sseOpen(res);
+        wishNoticeClients.add(res);
+        res.on('close', () => wishNoticeClients.delete(res));
+        if (rt.config.desktop_notifications_enabled !== false) for (const notice of wish.pendingDesktopNotices()) sseSend(res, notice);
+        return;
+      }
+      if (m === 'GET' && (mm = /^\/api\/wish\/wakes\/([a-f0-9-]+)$/.exec(p))) {
+        const record = wish.wakeRecord(mm[1]);
+        return record ? json(res, 200, record) : json(res, 404, { error: 'wake event not found' });
+      }
+      if (m === 'POST') {
+        try {
+          const body = await readBody(req) as any;
+          if (p === '/api/wish/loop') {
+            if (typeof body?.loop_enabled !== 'boolean') return json(res, 400, { error: 'loop_enabled must be a boolean' });
+            return json(res, 200, wish.setLoopEnabled(body.loop_enabled));
+          }
+          if (p === '/api/wish/loop/reset') {
+            if (body?.confirm !== true) return json(res, 400, { error: 'Require explicit human confirmation to reset the circuit' });
+            return json(res, 200, wish.resetLoop(body));
+          }
+          if (p === '/api/wish/release') return json(res, 200, await wish.call('wish_release', body));
+          if (p === '/api/wish/notifications/ack') {
+            if (typeof body?.event_id !== 'string' || !/^[a-f0-9-]{36}$/.test(body.event_id)) return json(res, 400, { error: 'expected wake event ID' });
+            const desktop_ack_at = wish.acknowledgeDesktopNotice(body.event_id);
+            return desktop_ack_at ? json(res, 200, { desktop_ack_at }) : json(res, 404, { error: 'desktop wake event not found' });
+          }
+        } catch (e) {
+          return json(res, 409, { error: e instanceof Error ? e.message : 'Wish request failed' });
+        }
+      }
+      return json(res, 405, { error: 'method not allowed' });
     }
     if (m === 'GET' && p === '/api/runs') return json(res, 200, runs.list());
     if (m === 'GET' && p === '/api/runs/options') return json(res, 200, runs.options());
@@ -279,12 +462,13 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
       const info = runs.get(id);
       if (!info) return json(res, 404, { error: 'run not found' });
       sseOpen(res);
+      runStreams.add(res);
       const after = Number(req.headers['last-event-id'] ?? q.get('after') ?? 0) || 0;
       sseSend(res, { seq: 0, ts: new Date().toISOString(), kind: 'status', run: info } satisfies RunStreamEvent);
       for (const ev of runs.backlog(id)) if (ev.seq > after) sseSend(res, ev, ev.seq);
       const on = (ev: RunStreamEvent) => sseSend(res, ev, ev.kind === 'status' ? undefined : ev.seq);
       runs.on(`event:${id}`, on);
-      res.on('close', () => runs.off(`event:${id}`, on));
+      res.on('close', () => { runStreams.delete(res); runs.off(`event:${id}`, on); });
       return;
     }
     if (m === 'GET' && (mm = /^\/api\/runs\/([^/]+)$/.exec(p))) {
@@ -327,24 +511,41 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     server,
     indexer,
     runs,
+    wish,
     token,
     port: () => boundPort,
     listen: (port = rt.config.port) =>
       new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(port, '127.0.0.1', () => {
+          server.off('error', reject);
           const a = server.address();
           boundPort = typeof a === 'object' && a ? a.port : port;
-          resolve(boundPort);
+          try {
+            fs.writeFileSync(path.join(rt.home, 'wish-connection.json'), JSON.stringify({ url: `http://127.0.0.1:${boundPort}`, token }), { mode: 0o600 });
+            resolve(boundPort);
+          } catch (error) {
+            server.close(() => reject(error));
+          }
         });
       }),
-    close: async () => {
+    close: () => closePromise ??= (async () => {
+      const closed = new Promise<void>(resolve => server.close(() => resolve()));
+      const force = setTimeout(() => server.closeAllConnections(), 3000);
+      force.unref();
+      runs.off('wishNotice', onWishNotice);
+      runs.off('wishRelay', onWishRelay);
+      for (const client of [...clients, ...wishNoticeClients, ...wishRelayClients.keys(), ...runStreams]) {
+        const socket = client.socket;
+        client.once('finish', () => socket?.end());
+        client.end();
+      }
       clearInterval(capTimer);
-      indexer.stop();
-      for (const c of clients) c.end();
-      await indexer.saveCache();
-      await new Promise<void>((r) => server.close(() => r()));
-      server.closeAllConnections?.();
-    },
+      clearTimeout(flushTimer);
+      capWatch?.close();
+      runs.stopAll();
+      try { await Promise.all([wish.close(), indexer.flush(), closed]); }
+      finally { clearTimeout(force); }
+    })(),
   };
 }

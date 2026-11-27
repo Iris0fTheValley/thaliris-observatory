@@ -39,8 +39,13 @@ export type Theme = 'dark' | 'light' | 'system';
 interface Prefs {
   theme: Theme;
   privacy: boolean;
+  sidebarCollapsed: boolean;
 }
-export const prefs = createStore<Prefs>(load('obs.prefs', { theme: 'system', privacy: false }));
+const defaultPrefs: Prefs = { theme: 'system', privacy: false, sidebarCollapsed: false };
+const storedPrefs = load<Partial<Prefs> | null>('obs.prefs', {});
+const initialPrefs = { ...defaultPrefs, ...storedPrefs, privacy: false };
+if (storedPrefs?.privacy) save('obs.prefs', initialPrefs);
+export const prefs = createStore<Prefs>(initialPrefs);
 prefs.subscribe(() => {
   save('obs.prefs', prefs.get());
   applyTheme();
@@ -133,6 +138,8 @@ export function connectEvents(): () => void {
       live.set((s) => ({ ...s, connected: true, lastEventAt: Date.now(), events: s.events + 1, progress: ev.type === 'index_progress' ? ev.progress : s.progress }));
       switch (ev.type) {
         case 'session_updated': {
+          invalidate(['workbench']);
+          invalidate(['relayHistory']);
           const sk = `${ev.harness}:${ev.id}`;
           const statusChanged = lastStatus.get(sk) !== ev.status;
           lastStatus.set(sk, ev.status);
@@ -154,6 +161,8 @@ export function connectEvents(): () => void {
           invalidate(['overview']);
           break;
         case 'run':
+          invalidate(['workbench']);
+          invalidate(['relayHistory']);
           queryClient.setQueryData(['runs', ev.run.id], ev.run);
           invalidate(['runs']);
           invalidate(['overview']);

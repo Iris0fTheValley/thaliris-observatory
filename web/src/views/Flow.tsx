@@ -4,7 +4,7 @@ import { sankey, sankeyJustify, sankeyLinkHorizontal } from 'd3-sankey';
 import type { SankeyLink, SankeyNode } from 'd3-sankey';
 import type { FlowGraph, Harness, SessionRef } from '../lib/api.ts';
 import { useFlow } from '../lib/api.ts';
-import { compact, int, normRole, ROLE_LABEL, sessionName } from '../lib/format.ts';
+import { compact, HARNESS_LABEL, int, normRole, ROLE_LABEL, sessionName } from '../lib/format.ts';
 import { HARNESS_COLOR, roleColor } from '../lib/colors.ts';
 import { Shell } from '../components/Shell.tsx';
 import { Card, Empty, ErrorBox, Legend, Loading, Prov, Seg, TipRows, tip } from '../components/ui.tsx';
@@ -99,7 +99,7 @@ function build(g: FlowGraph, mode: Mode) {
               kind: 'session',
               sens: true,
               href: rs ? sessionHref(rs) : undefined,
-              sub: fn?.kind === 'subagent' ? '子代理（父会话不在范围内）' : h === 'claude' ? 'Claude Code' : h === 'codex' ? 'Codex' : undefined,
+          sub: fn?.kind === 'subagent' ? '子代理（父会话不在范围内）' : h ? HARNESS_LABEL[h] : undefined,
             },
       );
     }

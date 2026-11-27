@@ -1,0 +1,11 @@
+{
+  "appId": "com.thaliris.observatory",
+  "productName": "Thaliris Observatory",
+  "asar": true,
+  "files": ["electron/**/*", "scripts/**/*", "server/**/*", "shared/**/*", "web/dist/**/*", "package.json", "package-lock.json"],
+  "extraMetadata": { "main": "electron/main.cjs" },
+  "win": { "target": [{ "target": "nsis", "arch": ["x64"] }], "icon": "assets/observatory.ico" },
+  "nsis": { "oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true },
+  "directories": { "output": "release" }
+}
+

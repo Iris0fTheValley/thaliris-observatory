@@ -93,7 +93,7 @@ export function SessionsView() {
             <IconSearch />
             <input className="input" placeholder="搜索标题 / 项目 / 模型 / 角色 / id" value={qText} onChange={(e) => setQText(e.target.value)} aria-label="搜索会话" />
           </div>
-          <Seg value={f.h} onChange={(h) => set({ h })} label="harness" options={[{ v: 'all', l: '全部' }, { v: 'claude', l: 'Claude' }, { v: 'codex', l: 'Codex' }]} />
+          <Seg value={f.h} onChange={(h) => set({ h })} label="harness" options={[{ v: 'all', l: '全部' }, { v: 'claude', l: 'Claude' }, { v: 'codex', l: 'Codex' }, { v: 'antigravity', l: 'Antigravity' }]} />
           <Seg value={f.st} onChange={(st) => set({ st })} label="状态" options={[{ v: 'all', l: '任意状态' }, { v: 'active', l: '活跃' }, { v: 'live', l: '运行中' }, { v: 'ended', l: '已结束' }]} />
           <Seg value={f.since} onChange={(since) => set({ since })} label="时间" options={[{ v: 'all', l: '全部时间' }, { v: '24h', l: '24h' }, { v: '7d', l: '7 天' }, { v: '30d', l: '30 天' }]} />
           <select className="input sensitive" value={f.proj} onChange={(e) => set({ proj: e.target.value })} aria-label="项目" style={{ maxWidth: 220 }}>

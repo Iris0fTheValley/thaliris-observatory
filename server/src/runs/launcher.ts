@@ -12,6 +12,7 @@ import type { RunInfo, RunOptions, RunRequest, RunStreamEvent } from '../../../s
 import type { Runtime } from '../config.ts';
 import { normalizeClaude, normalizeCodex } from './parse.ts';
 import type { StreamFacts } from './parse.ts';
+import type { WakePacket } from '../wish/wake.ts';
 
 export const CLAUDE_MODES = ['default', 'acceptEdits', 'plan', 'manual', 'dontAsk', 'auto'];
 export const CLAUDE_DANGEROUS = ['bypassPermissions'];
@@ -23,7 +24,8 @@ export class RunValidationError extends Error {}
 interface RunRec {
   info: RunInfo;
   dir: string;
-  events: RunStreamEvent[];
+  events?: RunStreamEvent[];
+  needsLogSeparator?: boolean;
   child?: ChildProcess;
   facts: StreamFacts;
   stopRequested?: boolean;
@@ -33,6 +35,7 @@ interface RunRec {
 const MAX_EVENTS_IN_MEMORY = 5000;
 
 export class RunManager extends EventEmitter {
+  nativeStop?: (id: string) => Promise<RunInfo | undefined>;
   rt: Runtime;
   runs = new Map<string, RunRec>();
   dir: string;
@@ -56,13 +59,13 @@ export class RunManager extends EventEmitter {
       const d = path.join(this.dir, n);
       try {
         const info: RunInfo = JSON.parse(fs.readFileSync(path.join(d, 'run.json'), 'utf8'));
-        if (info.status === 'running' || info.status === 'starting') {
-          info.status = 'failed';
+        if (['running', 'starting', 'waiting_input', 'waiting_approval'].includes(info.status)) {
+          info.status = info.id.startsWith('native-') ? 'unknown' : 'failed';
           info.error = 'observatory restarted while this run was active; final process state unknown';
           info.endedAt = info.endedAt ?? new Date().toISOString();
           fs.writeFileSync(path.join(d, 'run.json'), JSON.stringify(info, null, 2));
         }
-        this.runs.set(info.id, { info, dir: d, events: [], facts: {}, seq: 0 });
+        this.runs.set(info.id, { info, dir: d, facts: {}, seq: info.eventCount ?? 0 });
       } catch {
         /* ignore broken run dirs */
       }
@@ -77,21 +80,55 @@ export class RunManager extends EventEmitter {
     return this.runs.get(id)?.info;
   }
 
-  /** Backlog for SSE subscribers (memory for live runs, events.jsonl for persisted ones). */
+  wishNotice(packet: WakePacket) {
+    this.emit('wishNotice', { event_id: packet.event_id, type: packet.type });
+  }
+
+  /** Native app-server turns use the existing run store, SSE and detail view. */
+  beginNative(cwd: string, threadId: string, prompt: string, mode: string): string {
+    const id = `native-${crypto.randomUUID()}`;
+    const dir = path.join(this.dir, id);
+    fs.mkdirSync(dir, { recursive: true });
+    const info: RunInfo = { id, harness: 'codex', cwd, sessionId: threadId, prompt, mode, status: 'starting', startedAt: new Date().toISOString(), eventCount: 0 };
+    const rec: RunRec = { info, dir, events: [], facts: {}, seq: 0 };
+    this.runs.set(id, rec); this.persist(rec); this.emitStatus(rec);
+    return id;
+  }
+
+  nativeEvent(id: string, ev: Omit<RunStreamEvent, 'seq' | 'ts'>, update: Partial<RunInfo> = {}) {
+    const rec = this.runs.get(id);
+    if (!rec) throw new Error('Native run missing');
+    Object.assign(rec.info, update);
+    this.push(rec, ev); this.persist(rec); this.emitStatus(rec);
+  }
+
+  /** A recovered run keeps the same bounded backlog when it starts receiving events again. */
   backlog(id: string): RunStreamEvent[] {
     const r = this.runs.get(id);
-    if (!r) return [];
-    if (r.events.length || r.child) return r.events;
+    return r ? this.eventsOf(r) : [];
+  }
+
+  private eventsOf(rec: RunRec): RunStreamEvent[] {
+    if (rec.events) return rec.events;
+    rec.events = [];
     try {
-      return fs
-        .readFileSync(path.join(r.dir, 'events.jsonl'), 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((l) => JSON.parse(l))
-        .slice(-MAX_EVENTS_IN_MEMORY);
+      const log = fs.readFileSync(path.join(rec.dir, 'events.jsonl'), 'utf8');
+      rec.needsLogSeparator = !!log && !log.endsWith('\n');
+      for (const line of log.split('\n').filter(Boolean).slice(-MAX_EVENTS_IN_MEMORY)) {
+        try {
+          const event: RunStreamEvent = JSON.parse(line);
+          if (!Number.isSafeInteger(event?.seq) || event.seq < 1) continue;
+          rec.events.push(event);
+          rec.seq = Math.max(rec.seq, event.seq);
+        } catch {
+          /* A damaged record does not hide the other persisted events. */
+        }
+      }
+      rec.info.eventCount = rec.seq;
     } catch {
-      return [];
+      /* A new run may not have an event log yet. */
     }
+    return rec.events;
   }
 
   /** Launch-form choices; mirrors validate(). Dangerous modes are listed so the UI can warn, but are only usable when allowed. */
@@ -101,6 +138,7 @@ export class RunManager extends EventEmitter {
       harnesses: {
         claude: { modes: [...CLAUDE_MODES, ...(allow ? CLAUDE_DANGEROUS : [])], defaultMode: 'default', dangerousModes: [...CLAUDE_DANGEROUS] },
         codex: { modes: [...CODEX_MODES, ...(allow ? CODEX_DANGEROUS : [])], defaultMode: 'read-only', dangerousModes: [...CODEX_DANGEROUS] },
+        antigravity: { modes: [], defaultMode: '', dangerousModes: [] },
       },
       allowDangerousRunModes: allow,
     };
@@ -109,6 +147,7 @@ export class RunManager extends EventEmitter {
   validate(req: any): RunRequest & { mode: string } {
     if (!req || typeof req !== 'object') throw new RunValidationError('body must be a JSON object');
     const harness = req.harness;
+    if (harness === 'antigravity') throw new RunValidationError('Antigravity headless runs are unsupported');
     if (harness !== 'claude' && harness !== 'codex') throw new RunValidationError('harness must be "claude" or "codex"');
     if (typeof req.cwd !== 'string' || !path.isAbsolute(req.cwd)) throw new RunValidationError('cwd must be an absolute path');
     let st: fs.Stats;
@@ -255,12 +294,14 @@ export class RunManager extends EventEmitter {
   }
 
   private push(rec: RunRec, ev: Omit<RunStreamEvent, 'seq' | 'ts'>) {
+    const events = this.eventsOf(rec);
     const full: RunStreamEvent = { seq: ++rec.seq, ts: new Date().toISOString(), ...ev };
-    rec.events.push(full);
-    if (rec.events.length > MAX_EVENTS_IN_MEMORY) rec.events.splice(0, rec.events.length - MAX_EVENTS_IN_MEMORY);
+    events.push(full);
+    if (events.length > MAX_EVENTS_IN_MEMORY) events.splice(0, events.length - MAX_EVENTS_IN_MEMORY);
     rec.info.eventCount = rec.seq;
     try {
-      fs.appendFileSync(path.join(rec.dir, 'events.jsonl'), JSON.stringify(full) + '\n');
+      fs.appendFileSync(path.join(rec.dir, 'events.jsonl'), (rec.needsLogSeparator ? '\n' : '') + JSON.stringify(full) + '\n');
+      rec.needsLogSeparator = false;
     } catch {
       /* best effort */
     }
@@ -285,6 +326,7 @@ export class RunManager extends EventEmitter {
   stop(id: string): Promise<RunInfo | undefined> {
     const rec = this.runs.get(id);
     if (!rec) return Promise.resolve(undefined);
+    if (id.startsWith('native-') && this.nativeStop) return this.nativeStop(id);
     const child = rec.child;
     if (!child || child.pid === undefined || rec.info.status === 'exited' || rec.info.status === 'stopped' || rec.info.status === 'failed') return Promise.resolve(rec.info);
     rec.stopRequested = true;

@@ -91,6 +91,7 @@ export interface SessionState {
   source?: string;
   originator?: string;
   forkedFrom?: string;
+  antigravityRateLimitAt?: number;
 }
 
 export interface FileEntry {
@@ -102,7 +103,8 @@ export interface FileEntry {
   pv: number; // parser version
   state: SessionState;
   zst?: { status: 'ok' | 'partial' | 'undecodable'; error?: string };
+  antigravityFile?: { identity: string; anchors: string };
   error?: string;
 }
 
-export const PARSER_VERSION = 5;
+export const PARSER_VERSION = 6;

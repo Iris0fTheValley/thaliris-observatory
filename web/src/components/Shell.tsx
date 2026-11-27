@@ -1,148 +1,115 @@
-import { useCallback, useState } from 'react';
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { Link, useLocation } from 'wouter';
 import { useNavCounts } from '../lib/api.ts';
 import { prefs, useLive, usePrefs } from '../lib/store.ts';
 import type { Theme } from '../lib/store.ts';
 import {
-  IconCoins, IconDatabase, IconDispatch, IconEye, IconEyeOff, IconFlow, IconGauge, IconMenu, IconMonitor, IconMoon, IconPlay, IconRadar, IconSessions, IconSun, IconWrench,
+  IconCoins, IconDatabase, IconDispatch, IconFlow, IconGauge, IconGear, IconMenu, IconMonitor,
+  IconMoon, IconPlay, IconRadar, IconSearch, IconSessions, IconSun, IconTerminal, IconWrench, IconChevron, IconPanel,
 } from './icons.tsx';
 import { TooltipLayer } from './ui.tsx';
 import { Palette, usePaletteHotkey } from './Palette.tsx';
 import { IndexBanner } from './IndexBanner.tsx';
-import { IconSearch } from './icons.tsx';
+import { RestartButton, RestartNotice } from './RestartControl.tsx';
 
-let navFlat: { href: string; label: string }[] | undefined;
-const NAV_FLAT = () => (navFlat ??= NAV.flatMap((g) => g.items.map((i) => ({ href: i.href, label: i.label }))));
-
-const NAV: { group: string; items: { href: string; label: string; icon: (p: React.SVGProps<SVGSVGElement>) => ReactNode; badge?: 'live' | 'tasks' | 'runs' }[] }[] = [
-  {
-    group: '观察',
-    items: [
-      { href: '/', label: '总览', icon: IconRadar, badge: 'live' },
-      { href: '/sessions', label: '会话', icon: IconSessions },
-      { href: '/thaliris', label: 'Thaliris 调度', icon: IconDispatch, badge: 'tasks' },
-      { href: '/flow', label: '数据流向', icon: IconFlow },
-    ],
-  },
-  {
-    group: '消耗',
-    items: [
-      { href: '/usage', label: '消耗', icon: IconCoins },
-      { href: '/quota', label: '额度', icon: IconGauge },
-      { href: '/tools', label: '工具调用', icon: IconWrench },
-    ],
-  },
-  {
-    group: '控制',
-    items: [
-      { href: '/runs', label: '控制 / Runs', icon: IconPlay, badge: 'runs' },
-      { href: '/health', label: '数据源 / 健康', icon: IconDatabase },
-    ],
-  },
+const MAIN = [
+  { href: '/', label: '总览', icon: IconRadar },
+  { href: '/workbench', label: '工作台', icon: IconTerminal },
+  { href: '/config', label: '配置中心', icon: IconGear },
 ];
+const ANALYSIS = [
+  { href: '/usage', label: '消耗统计', icon: IconCoins },
+  { href: '/quota', label: '套餐额度', icon: IconGauge },
+  { href: '/flow', label: '数据流向', icon: IconFlow },
+  { href: '/tools', label: '工具调用', icon: IconWrench },
+  { href: '/health', label: '数据源与健康', icon: IconDatabase },
+  { href: '/sessions', label: '全部会话', icon: IconSessions },
+  { href: '/thaliris', label: 'Thaliris 调度', icon: IconDispatch },
+  { href: '/runs', label: 'Headless 运行', icon: IconPlay },
+];
+const ALL = [...MAIN, ...ANALYSIS];
+const nextTheme: Record<Theme, Theme> = { system: 'dark', dark: 'light', light: 'system' };
 
-function Logo() {
-  return (
-    <svg className="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
-      <rect width="32" height="32" rx="8" fill="var(--raised)" />
-      <circle cx="16" cy="16" r="9" fill="none" stroke="var(--s1)" strokeWidth="2.2" />
-      <path d="M16 16 L22.4 9.6" stroke="var(--s1)" strokeWidth="2" strokeLinecap="round" />
-      <circle cx="16" cy="16" r="3" fill="var(--s2)" />
-    </svg>
-  );
+export function Connection() {
+  const { connected } = useLive();
+  const label = connected ? '实时已连接' : '重连中…';
+  return <span className="wb-connection" title={label}><i className={`sdot ${connected ? 'live' : 'idle'}`} /><span>{label}</span></span>;
 }
 
-export function Shell({ title, crumbs, actions, children, flush }: { title: ReactNode; crumbs?: ReactNode; actions?: ReactNode; children: ReactNode; flush?: boolean }) {
-  const [loc] = useLocation();
-  const [open, setOpen] = useState(false);
-  const [pal, setPalRaw] = useState(false);
-  const setPal = useCallback((f: (o: boolean) => boolean) => setPalRaw(f), []);
-  usePaletteHotkey(setPal);
-  const p = usePrefs();
-  const live = useLive();
-  // nav badges from GET /api/counts (~300 B), not the whole overview, so list pages stay light
-  const nc = useNavCounts();
-  const liveCount = nc.data?.liveSessions;
-  const activeTasks = nc.data?.activeTasks;
-  const activeRuns = nc.data?.runningRuns;
-  const prog = live.progress ?? nc.data?.indexing;
-  const isActive = (href: string) => (href === '/' ? loc === '/' : loc === href || loc.startsWith(`${href}/`));
-  const nextTheme: Record<Theme, Theme> = { system: 'dark', dark: 'light', light: 'system' };
-  const ThemeIcon = p.theme === 'dark' ? IconMoon : p.theme === 'light' ? IconSun : IconMonitor;
-  const themeLabel = p.theme === 'dark' ? '深色' : p.theme === 'light' ? '浅色' : '跟随系统';
+function Logo() {
+  return <svg className="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+    <rect width="32" height="32" rx="8" fill="var(--raised)" />
+    <circle cx="16" cy="16" r="9" fill="none" stroke="var(--s1)" strokeWidth="2.2" />
+    <path d="M16 16 L22.4 9.6" stroke="var(--s1)" strokeWidth="2" strokeLinecap="round" />
+    <circle cx="16" cy="16" r="3" fill="var(--s2)" />
+  </svg>;
+}
 
-  return (
-    <div className={`shell ${open ? 'nav-open' : ''}`}>
-      <aside className="sidebar">
-        <div className="brand">
-          <Logo />
-          <div className="brand-text">
-            <div className="brand-name">Thaliris Observatory</div>
-            <div className="brand-sub">本地多 harness 观测与控制</div>
-          </div>
+interface ShellProps {
+  title: ReactNode;
+  crumbs?: ReactNode;
+  actions?: ReactNode;
+  children: ReactNode;
+  flush?: boolean;
+  sidebar?: (closeMobile: () => void) => ReactNode;
+  attention?: ReactNode;
+}
+
+export function Shell({ title, crumbs, actions, children, flush, sidebar, attention }: ShellProps) {
+  const [loc] = useLocation();
+  const p = usePrefs();
+  const [open, setOpen] = useState(false);
+  const [analysis, setAnalysis] = useState(() => ANALYSIS.some(it => loc.startsWith(it.href)));
+  const [pal, setPal] = useState(false);
+  usePaletteHotkey(setPal);
+  const live = useLive();
+  const counts = useNavCounts();
+  const prog = live.progress ?? counts.data?.indexing;
+  const ThemeIcon = { system: IconMonitor, dark: IconMoon, light: IconSun }[p.theme];
+  const themeLabel = { system: '跟随系统', dark: '深色', light: '浅色' }[p.theme];
+  const collapsed = p.sidebarCollapsed && !open;
+  const collapseLabel = collapsed ? '展开侧栏' : '收起侧栏';
+  const close = () => setOpen(false);
+  const links = (items: typeof MAIN) => items.map(({ href, icon: Icon, label }) => {
+    const active = loc === href || (href !== '/' && loc.startsWith(href + '/'));
+    return <Link key={href} href={href} className={active ? 'on' : ''} aria-current={active ? 'page' : undefined} title={label} aria-label={label} onClick={close}><Icon /><span>{label}</span></Link>;
+  });
+  const menu = <button className="btn ghost icon wb-menu" onClick={() => setOpen(true)} aria-label="展开侧栏"><IconMenu /></button>;
+  return <div className={`shell wb-shell ${collapsed ? 'wb-rail' : ''} ${open ? 'nav-open' : ''} ${attention ? 'wb-home' : ''}`}>
+    {attention && <header className="wb-attention-shell">{menu}{attention}<RestartButton mobile /></header>}
+    <aside className="sidebar wb-sidebar">
+      <div className="wb-brand">
+        {!collapsed && <><Logo /><span className="brand-name">Thaliris Observatory</span></>}
+        <button className="btn ghost icon wb-collapse" title={collapseLabel} aria-label={collapseLabel} onClick={() => {
+          if (open) close(); else prefs.set({ sidebarCollapsed: !p.sidebarCollapsed });
+        }}><IconPanel /></button>
+      </div>
+      <nav className="wb-nav wb-main-nav" aria-label="主导航">{links(MAIN)}</nav>
+      <button className="wb-jump" title="快速跳转 (Ctrl/⌘+K)" aria-label="快速跳转" onClick={() => setPal(true)}><IconSearch /><span>跳转…</span><kbd>⌘K</kbd></button>
+      <div className="wb-side-body">{!collapsed && sidebar?.(close)}</div>
+      <div className="wb-secondary">
+        <button className="wb-analysis-toggle" aria-expanded={analysis && !collapsed} aria-label="分析与系统" title="分析与系统" onClick={() => {
+          if (collapsed) { prefs.set({ sidebarCollapsed: false }); setAnalysis(true); } else setAnalysis(!analysis);
+        }}><IconDispatch /><span>分析与系统</span><IconChevron className={analysis ? 'wb-rot' : ''} /></button>
+        {analysis && !collapsed && <nav className="wb-nav wb-analysis-nav" aria-label="分析与系统">{links(ANALYSIS)}</nav>}
+      </div>
+      <div className="wb-sidebar-foot">
+        <Connection />
+        <div className="wb-prefs">
+          <button className="btn ghost sm" title={`界面主题：${themeLabel}`} aria-label={`界面主题：${themeLabel}`} onClick={() => prefs.set({ theme: nextTheme[p.theme] })}><ThemeIcon /><span>{themeLabel}</span></button>
+          <RestartButton />
         </div>
-        <button className="palette-btn" onClick={() => setPalRaw(true)} title="快速跳转 (Ctrl/⌘+K 或 /)">
-          <IconSearch />
-          <span className="label">跳转…</span>
-          <kbd className="label">⌘K</kbd>
-        </button>
-        <nav className="nav" aria-label="主导航">
-          {NAV.map((g) => (
-            <div key={g.group}>
-              <div className="nav-group">{g.group}</div>
-              {g.items.map((it) => {
-                const Icon = it.icon;
-                const badge = it.badge === 'live' ? liveCount : it.badge === 'tasks' ? activeTasks : it.badge === 'runs' ? activeRuns : undefined;
-                return (
-                  <Link key={it.href} href={it.href} className={isActive(it.href) ? 'active' : ''} onClick={() => setOpen(false)} title={it.label}>
-                    <Icon />
-                    <span>{it.label}</span>
-                    {!!badge && <em className={`nav-badge ${it.badge === 'live' ? 'live' : ''}`} style={{ fontStyle: 'normal' }}>{badge}</em>}
-                  </Link>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
-        <div className="sidebar-foot">
-          <div className="row small" title={live.connected ? '实时事件流已连接 (/api/events)' : '实时事件流断开，正在重连'}>
-            <span className={`sdot ${live.connected ? 'live pulse' : 'err'}`} />
-            <span className="label muted">{live.connected ? '实时已连接' : '重连中…'}</span>
-          </div>
-          <div className="row">
-            <button className="btn ghost sm" onClick={() => prefs.set({ theme: nextTheme[p.theme] })} title={`主题：${themeLabel}（点击切换）`}>
-              <ThemeIcon />
-              <span className="label">{themeLabel}</span>
-            </button>
-            <button className={`btn ghost sm ${p.privacy ? 'on' : ''}`} onClick={() => prefs.set({ privacy: !p.privacy })} title="演示模式：隐藏标题、提示词、路径与转录内容（用于截图/投屏）">
-              {p.privacy ? <IconEyeOff /> : <IconEye />}
-              <span className="label">{p.privacy ? '演示模式' : '显示内容'}</span>
-            </button>
-          </div>
-        </div>
-      </aside>
-      {open && <div className="scrim" onClick={() => setOpen(false)} />}
-      <main className="main">
-        <header className="topbar">
-          <button className="btn ghost icon menu-btn" onClick={() => setOpen(true)} aria-label="打开导航">
-            <IconMenu />
-          </button>
-          <div className="crumbs">
-            {crumbs}
-            <h1>{title}</h1>
-          </div>
-          <span className="spacer" />
-          {actions}
-          <button className="btn ghost icon palette-top" onClick={() => setPalRaw(true)} aria-label="快速跳转">
-            <IconSearch />
-          </button>
-        </header>
-        {prog && prog.phase !== 'ready' && <IndexBanner p={prog} />}
-        <div className={`content ${flush ? 'flush' : ''}`}>{children}</div>
-      </main>
-      <TooltipLayer />
-      {pal && <Palette nav={NAV_FLAT()} onClose={() => setPalRaw(false)} />}
-    </div>
-  );
+      </div>
+    </aside>
+    {open && <div className="scrim" onClick={close} />}
+    <main className="main">
+      {!attention && <header className="topbar">{menu}<div className="crumbs">{crumbs}<h1>{title}</h1></div><span className="spacer" />{actions}<RestartButton mobile /></header>}
+      {!attention && prog && prog.phase !== 'ready' && <IndexBanner p={prog} />}
+      <div className={attention ? 'wb-content' : `content ${flush ? 'flush' : ''}`}>{children}</div>
+    </main>
+    <RestartNotice />
+    <TooltipLayer />
+    {pal && <Palette nav={ALL} onClose={() => setPal(false)} />}
+  </div>;
 }

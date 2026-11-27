@@ -118,6 +118,7 @@ export interface World {
   root: string;
   claudeHome: string;
   codexHome: string;
+  antigravityHome: string;
   thalirisHome: string;
   workspace: string;
   appHome: string;
@@ -129,6 +130,7 @@ export function buildWorld(overrides: Partial<Config> = {}): World {
   const root = tmpDir();
   const claudeHome = path.join(root, 'claude');
   const codexHome = path.join(root, 'codex');
+  const antigravityHome = path.join(root, 'antigravity');
   const thalirisHome = path.join(root, 'thaliris');
   const workspace = path.join(root, 'ws');
   const appHome = path.join(root, 'app');
@@ -262,6 +264,7 @@ export function buildWorld(overrides: Partial<Config> = {}): World {
     {
       claudeHome,
       codexHome,
+      antigravityHome,
       thalirisHome,
       thalirisWorkspaces: [workspace],
       thalirisAutoDiscover: false,
@@ -272,7 +275,7 @@ export function buildWorld(overrides: Partial<Config> = {}): World {
     },
     appHome,
   );
-  return { root, claudeHome, codexHome, thalirisHome, workspace, appHome, rt, files: { claudeSession, claudeSub, codexParent, codexChild, zst, badZst } };
+  return { root, claudeHome, codexHome, antigravityHome, thalirisHome, workspace, appHome, rt, files: { claudeSession, claudeSub, codexParent, codexChild, zst, badZst } };
 }
 
 export function rmrf(p: string) {

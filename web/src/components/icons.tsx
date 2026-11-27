@@ -16,6 +16,11 @@ export const IconRadar = (p: P) => (
     <circle cx="12" cy="12" r="1" fill="currentColor" />
   </S>
 );
+export const IconRestart = (p: P) => (
+  <S {...p}>
+    <path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5" />
+  </S>
+);
 export const IconSessions = (p: P) => (
   <S {...p}>
     <rect x="3" y="4" width="18" height="5" rx="1.5" />
@@ -186,6 +191,15 @@ export const IconMenu = (p: P) => (
   <S {...p}>
     <path d="M4 7h16M4 12h16M4 17h16" />
   </S>
+);
+export const IconPanel = (p: P) => (
+  <S {...p}><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16" /></S>
+);
+export const IconFolder = (p: P) => (
+  <S {...p}><path d="M3 7V5h6l2 2h10v12H3z" /></S>
+);
+export const IconSend = (p: P) => (
+  <S {...p}><path d="m3 11 18-8-7 18-3-8zM11 13l10-10" /></S>
 );
 export const IconExternal = (p: P) => (
   <S {...p}>

@@ -11,6 +11,7 @@ import type {
   Harness,
   HarnessTotals,
   NavCounts,
+  Overview,
   QuotaResponse,
   QuotaWindow,
   SessionDetail,
@@ -25,11 +26,46 @@ import type { Indexer } from './indexer.ts';
 import type { FileEntry, ReqRec } from './types.ts';
 import { parseClaudeDetail } from '../collectors/claude.ts';
 import { parseCodexDetail } from '../collectors/codex.ts';
-import { claudeBlockEstimate, claudeStatuslineQuota, codexQuota, codexQuotaHistory } from '../collectors/quota.ts';
+import { readAntigravityTimeline } from '../collectors/antigravity.ts';
+import { antigravityQuota, claudeBlockEstimate, claudeStatuslineQuota, codexQuota, codexQuotaHistory } from '../collectors/quota.ts';
 import { summarizeTask, taskDetail } from '../collectors/thaliris.ts';
 import { CostAcc, costOf } from '../model/pricing.ts';
 import { addUsage, emptyUsage, promptTokens } from '../model/usage.ts';
 import { rangeToMs } from '../util/misc.ts';
+import { latestAntigravitySession } from '../wish/antigravity-session.ts';
+import type { CallMetadata, ClientKind } from '../wish/dispatcher.ts';
+import { identifyWorkspace, matchingWorkspace } from '../wish/workspace.ts';
+
+/** Resolve only clients whose own transcripts the Observatory indexes. */
+export function latestDispatcherSession(ix: Pick<Indexer, 'states' | 'statusOf'>, workspace: string, kind: ClientKind,
+  excluded: ReadonlySet<string>): Pick<CallMetadata, 'caller_session_id' | 'caller_cwd'> | undefined {
+  if (kind === 'antigravity') return latestAntigravitySession(workspace, excluded);
+  const harness = kind === 'claude-code' ? 'claude' : kind === 'codex-cli' || kind === 'codex-desktop' ? 'codex' : undefined;
+  if (!harness) return;
+  const identity = identifyWorkspace(workspace);
+  const now = Date.now();
+  const candidates = ix.states().filter((entry) => {
+    const state = entry.state;
+    if (entry.harness !== harness || state.kind !== 'session' || state.parentId || excluded.has(state.id) || !state.userPrompts ||
+        !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(state.id) ||
+        !state.cwd || !state.lastActivityAt || ix.statusOf(entry, now).status === 'ended') return false;
+    if (kind === 'codex-cli') return state.source === 'cli' && state.originator !== 'Codex Desktop';
+    if (kind === 'codex-desktop') return state.originator === 'Codex Desktop';
+    return true;
+  }).sort((a, b) => b.state.lastActivityAt! - a.state.lastActivityAt!);
+  let result: { caller_session_id: string; caller_cwd: string } | undefined;
+  let lastActivity: number | undefined;
+  for (const { state } of candidates) {
+    if (result && state.lastActivityAt !== lastActivity) break;
+    let caller_cwd: string | undefined;
+    try { caller_cwd = matchingWorkspace(identity, [state.cwd!]); } catch { continue; }
+    if (!caller_cwd) continue;
+    if (result) return;
+    result = { caller_session_id: state.id, caller_cwd };
+    lastActivity = state.lastActivityAt;
+  }
+  return result;
+}
 
 // ------------------------------------------------------------ detail cache (LRU of full parses)
 
@@ -41,7 +77,8 @@ const lru: Parsed[] = [];
 const inflight = new Map<string, Promise<Parsed['detail']>>();
 
 async function parsed(ix: Indexer, e: FileEntry): Promise<Parsed['detail']> {
-  const key = `${e.path}|${e.size}|${e.mtimeMs}`;
+  if (!e.path) return { timeline: [], requests: [], contexts: [] };
+  const key = `${e.path}|${e.size}|${e.mtimeMs}|${e.antigravityFile?.identity ?? ''}|${e.antigravityFile?.anchors ?? ''}`;
   const hit = lru.find((p) => p.key === key);
   if (hit) return hit.detail;
   let p = inflight.get(key);
@@ -49,7 +86,8 @@ async function parsed(ix: Indexer, e: FileEntry): Promise<Parsed['detail']> {
     p =
       e.harness === 'claude'
         ? parseClaudeDetail(e.path)
-        : parseCodexDetail(e.path, ix.rt.config.maxCodexFileMB * 1024 * 1024, ix.codexChildResolver());
+        : e.harness === 'antigravity' ? readAntigravityTimeline(e.path)
+          : parseCodexDetail(e.path, ix.rt.config.maxCodexFileMB * 1024 * 1024, ix.codexChildResolver());
     inflight.set(key, p);
   }
   try {
@@ -70,7 +108,7 @@ function inRange(s: SessionSummary, sinceMs: number) {
 
 function totalsFor(states: FileEntry[], sinceMs: number): Record<Harness, HarnessTotals> {
   const mk = (): HarnessTotals & { acc: CostAcc } => ({ usage: emptyUsage(), cost: { usd: null, provenance: 'unknown' }, requests: 0, toolCalls: 0, sessions: 0, acc: new CostAcc() });
-  const t = { claude: mk(), codex: mk() };
+  const t = { claude: mk(), codex: mk(), antigravity: mk() };
   for (const e of states) {
     const h = t[e.harness];
     let any = false;
@@ -85,7 +123,7 @@ function totalsFor(states: FileEntry[], sinceMs: number): Record<Harness, Harnes
     if (any || (e.state.lastActivityAt ?? 0) >= sinceMs) h.sessions++;
   }
   const out = {} as Record<Harness, HarnessTotals>;
-  for (const k of ['claude', 'codex'] as const) {
+  for (const k of ['claude', 'codex', 'antigravity'] as const) {
     const { acc, ...rest } = t[k];
     out[k] = { ...rest, cost: acc.result() };
   }
@@ -99,9 +137,22 @@ export function quota(ix: Indexer, historyRange = '7d'): QuotaResponse {
   const windows: QuotaWindow[] = codexQuota(codexStates);
   const cap = claudeStatuslineQuota(ix.rt.home, since);
   windows.push(...cap.windows);
+  windows.push(antigravityQuota(states.map(e => e.state)));
   const claudeReqs: ReqRec[] = [];
-  for (const e of states) if (e.harness === 'claude') for (const r of e.state.requests) if (r.t >= Date.now() - 6 * 3600e3) claudeReqs.push(r);
-  windows.push(claudeBlockEstimate(claudeReqs, ix.rt.config.claudeBlockBudget));
+  const weekSince = Date.now() - 7 * 24 * 3600e3;
+  for (const e of states) if (e.harness === 'claude') for (const r of e.state.requests) if (r.t >= weekSince) claudeReqs.push(r);
+  windows.push(claudeBlockEstimate(claudeReqs.filter((r) => r.t >= Date.now() - 6 * 3600e3), ix.rt.config.claudeBlockBudget));
+  // Claude's native 7d percentage only exists when statusline capture is enabled.
+  // Keep a visible weekly token total even without that opt-in, instead of rendering
+  // an empty card and making the monitor look broken.
+  if (!cap.windows.some((w) => w.label === '7d')) {
+    windows.push({
+      harness: 'claude', label: '7d', windowMinutes: 10080,
+      usedPercent: { value: null, provenance: 'unknown', note: 'Claude 套餐百分比需 statusline capture；以下显示转录累计 token' },
+      observedAt: new Date().toISOString(), source: 'claude transcript weekly total',
+      tokens: claudeReqs.reduce((n, r) => n + r.u.total, 0),
+    });
+  }
   const history = [...codexQuotaHistory(codexStates, since), ...cap.history].sort((a, b) => a.ts.localeCompare(b.ts));
   return { windows, history };
 }
@@ -154,7 +205,7 @@ export function navCounts(ix: Indexer, runs: { status: string }[]): NavCounts {
   };
 }
 
-export function overview(ix: Indexer, range: string, runs: unknown[]) {
+export function overview(ix: Indexer, range: string, runs: Overview['runs']): Overview {
   const since = Date.now() - rangeToMs(range, '24h');
   const all = ix.summaries();
   const live = all.filter((s) => s.status === 'live' || s.status === 'idle');
@@ -399,8 +450,8 @@ export function sessionTree(ix: Indexer, q: URLSearchParams): SessionTreePage {
 export function sessionFacets(ix: Indexer): SessionFacets {
   const projects: string[] = [];
   const seenP = new Set<string>();
-  const models: SessionFacets['models'] = { claude: [], codex: [] };
-  const seenM = { claude: new Set<string>(), codex: new Set<string>() };
+  const models: SessionFacets['models'] = { claude: [], codex: [], antigravity: [] };
+  const seenM = { claude: new Set<string>(), codex: new Set<string>(), antigravity: new Set<string>() };
   for (const s of ix.summaries()) {
     if (!s.parentId && s.project && !seenP.has(s.project)) {
       seenP.add(s.project);
@@ -412,7 +463,9 @@ export function sessionFacets(ix: Indexer): SessionFacets {
         models[s.harness].push(m);
       }
   }
-  return { projects: projects.slice(0, 300), models: { claude: models.claude.slice(0, 60), codex: models.codex.slice(0, 60) } };
+  return { projects: projects.slice(0, 300), models: {
+    claude: models.claude.slice(0, 60), codex: models.codex.slice(0, 60), antigravity: models.antigravity.slice(0, 60),
+  } };
 }
 
 export async function sessionDetail(ix: Indexer, harness: Harness, id: string, q: URLSearchParams): Promise<SessionDetail | undefined> {

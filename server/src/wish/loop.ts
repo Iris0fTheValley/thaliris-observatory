@@ -1,0 +1,725 @@
+import { resolveWebhookSecret } from './webhook-secret.ts';
+import { readPrompt } from './prompts.ts';
+import { createHash, randomUUID } from 'node:crypto';
+import type { Config } from '../config.ts';
+import type { WishContract } from './bridge.ts';
+import { auditFreshness, auditSnapshot, gitHead } from './audit-snapshot.ts';
+import type { AuditSnapshot } from './audit-snapshot.ts';
+import { bounded, clip, WishEvaluator } from './evaluator.ts';
+import type { Assessment, Evaluation, SentinelErrorCode } from './evaluator.ts';
+import { recordCount, recordCriterionTest, recordProgress, syncAcceptance, trajectoryPacket, verifyAcceptance } from './trajectory.ts';
+import type { TrajectoryState } from './trajectory.ts';
+import { isDispatcherWake, requiresDesktopAck, WishWake } from './wake.ts';
+import type { Delivery, WakePacket, WakeRecord, WakeType } from './wake.ts';
+import type { LastDispatcher } from './dispatcher.ts';
+import { classifyAuditFailure, criticalAcceptance, reportOrDecisionOnly, internalReview, visualAcceptance } from './review-policy.ts';
+import type { InternalReview, Rework } from './review-policy.ts';
+
+export const checkpointKinds = ['scope', 'milestone', 'friction', 'outcome'] as const;
+export type CheckpointKind = typeof checkpointKinds[number];
+type Checkpoint = { kind: CheckpointKind; key: string; summary: string; abnormal?: boolean; terminal?: 'completed' | 'failed' | 'interrupted' };
+export interface SentinelState {
+  status: 'idle' | 'healthy' | 'sentinel_error' | 'keyless';
+  last_code?: SentinelErrorCode;
+  last_reason?: string;
+  last_at?: string;
+  consecutive_errors: number;
+  last_action?: Assessment['action'];
+}
+export interface LoopState {
+  baseline?: { runId: string; snapshot: AuditSnapshot };
+  checkpoints?: Record<string, { state: 'claimed' | 'done'; result?: string }>;
+  failed_steers?: number;
+  failed_audits?: number;
+  wake_count?: number;
+  circuit_open?: string;
+  last_steer?: { turn: string; progress: string };
+  audit_intent?: { checkpoint: string; turn: string; state: 'sending' | 'unknown' };
+  wakes?: WakeRecord[];
+  trajectory_rollup?: TrajectoryState;
+  rework_count?: number;
+  sentinel?: SentinelState;
+}
+
+export interface LoopFrame {
+  bindingKey: string;
+  wishSessionKey: string;
+  workspace: string;
+  session: string;
+  threadId: string;
+  turnId: string;
+  runId: string;
+  contract: WishContract;
+  state: LoopState;
+}
+
+type TurnSignals = {
+  messages: string[];
+  diff: string;
+  diffKey: string;
+  startingSnapshot?: Promise<AuditSnapshot>;
+  nativeEdit: boolean;
+  tests: string;
+  toolsWithoutProgress: number;
+  testOutcomes: Map<string, boolean>;
+  errors: Map<string, number>;
+  review?: InternalReview;
+  reviewChildren: Set<string>;
+  crossModule: boolean;
+};
+type Batch = { frame: LoopFrame; points: Checkpoint[]; signals: TurnSignals; timer: NodeJS.Timeout };
+type Guard = 'running' | 'exited' | 'blocked' | 'stale';
+export interface LoopHooks {
+  save(): void;
+  guard(frame: LoopFrame): Guard;
+  quiet(frame: LoopFrame): boolean;
+  quietEpoch(frame: LoopFrame): number;
+  lastDispatcher?(frame: LoopFrame): LastDispatcher | undefined;
+  relay?(frame: LoopFrame, packet: WakePacket, canRoute: () => boolean): Promise<Delivery>;
+  verifyInternalReview(frame: LoopFrame, evidence: InternalReview): Promise<boolean>;
+  rework(frame: LoopFrame, checkpointKey: string, correction: Rework, valid: () => boolean,
+    prepare: () => Promise<boolean>, dispatched: () => void): Promise<'accepted' | 'failed' | 'skipped'>;
+  audit(frame: LoopFrame, checkpointKey: string, valid: () => boolean, sentinelFailure: boolean): Promise<boolean>;
+  notify(packet: WakePacket): void;
+  error(): void;
+}
+
+const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+const testCommand = /\b(?:task-verify|pytest|vitest|jest|ctest|go test|cargo test|node --test|npm test|pnpm test|yarn test|dotnet test|npm run (?:build|test|lint|check|typecheck))\b/i;
+const bad = /^(?:failed|declined|interrupted|error)$/;
+const executableItems = ['commandExecution', 'mcpToolCall', 'dynamicToolCall', 'functionCallOutput'];
+const observedMethods = new Set(['turn/completed', 'thread/compacted', 'turn/diff/updated', 'turn/plan/updated', 'error', 'item/completed']);
+const pathBudget = 240;
+
+function fileChanges(diff: string) {
+  const headers = [...diff.matchAll(/^diff --git (?:"a\/(.+?)" "b\/(.+)"|a\/(.+?) b\/(.+))\r?$/gm)];
+  return new Map(headers.map((m, i) => [(m[2] ?? m[4]).trim(), hash(diff.slice(m.index, headers[i + 1]?.index).trimEnd())]));
+}
+
+function completedEdit(item: any) {
+  return item?.type === 'fileChange' && item.status === 'completed' && Array.isArray(item.changes) && item.changes.length > 0;
+}
+
+function finalText(turn: any) {
+  if (!Array.isArray(turn?.items)) return;
+  const messages = turn.items.filter((item: any) =>
+    item?.type === 'agentMessage' && item.phase !== 'analysis' && typeof item.text === 'string' && item.text.trim());
+  return (messages.findLast((item: any) => item.phase === 'final_answer') ?? messages.at(-1))?.text as string | undefined;
+}
+
+export class WishLoop {
+  private batches = new Map<string, Batch>();
+  private signals = new WeakMap<LoopState, { turn: string; signals: TurnSignals }>();
+  private tasks = new Map<string, Promise<void>>();
+  private revisions = new WeakMap<LoopState, number>();
+  private generation = 0;
+  private closed = false;
+  private config: Config;
+  private hooks: LoopHooks;
+  private home?: string;
+  readonly evaluator: Pick<WishEvaluator, 'evaluate'>;
+  readonly wake: Pick<WishWake, 'deliver'>;
+  enabled: boolean;
+
+  constructor(config: Config, hooks: LoopHooks,
+    adapters?: { evaluator?: Pick<WishEvaluator, 'evaluate'>; wake?: Pick<WishWake, 'deliver'> }, home?: string) {
+    this.config = config;
+    this.home = home;
+    this.hooks = hooks;
+    this.enabled = config.loop_enabled === true;
+    this.evaluator = adapters?.evaluator ?? new WishEvaluator(config.wish_loop, undefined, undefined, home);
+    this.wake = adapters?.wake ?? new WishWake(config.wish_loop?.wake, hooks.notify, undefined, () => resolveWebhookSecret(home));
+  }
+
+  refreshConfig() {
+    if (this.evaluator instanceof WishEvaluator) this.evaluator.updateConfig(this.config.wish_loop);
+    if (this.wake instanceof WishWake) this.wake.updateConfig(this.config.wish_loop?.wake);
+  }
+
+  isStalled(state: LoopState | undefined, turn: string | undefined) {
+    const observed = state && this.signals.get(state);
+    return !!observed && observed.turn === turn &&
+      observed.signals.toolsWithoutProgress >= bounded(this.config.wish_loop?.stalled_tools, 12, 2, 10000);
+  }
+
+  setEnabled(enabled: boolean) {
+    if (this.enabled === enabled) return;
+    this.enabled = enabled;
+    this.generation++;
+    for (const batch of this.batches.values()) clearTimeout(batch.timer);
+    this.batches.clear();
+    this.signals = new WeakMap();
+  }
+
+  reset(state: LoopState) {
+    this.revisions.set(state, (this.revisions.get(state) ?? 0) + 1);
+    for (const [key, batch] of this.batches) {
+      if (batch.frame.state !== state) continue;
+      clearTimeout(batch.timer);
+      this.batches.delete(key);
+    }
+    delete state.circuit_open;
+    delete state.failed_steers;
+    delete state.failed_audits;
+    delete state.rework_count;
+    delete state.wake_count;
+    delete state.last_steer;
+    delete state.sentinel;
+    if (state.trajectory_rollup) delete state.trajectory_rollup.compaction_turns;
+    if (state.trajectory_rollup) delete state.trajectory_rollup.compactions;
+    if (state.trajectory_rollup) delete state.trajectory_rollup.compaction_alias;
+    this.hooks.save();
+  }
+
+  private forTurn(frame: LoopFrame) {
+    let stored = this.signals.get(frame.state);
+    if (stored?.turn !== frame.turnId) {
+      stored = { turn: frame.turnId, signals: {
+        messages: [], diff: '', diffKey: '', nativeEdit: false, tests: '', toolsWithoutProgress: 0,
+        testOutcomes: new Map(), errors: new Map(), reviewChildren: new Set(),
+        crossModule: frame.state.trajectory_rollup?.event_turn === frame.turnId && frame.state.trajectory_rollup.cross_module_seen === true,
+      } };
+      this.signals.set(frame.state, stored);
+    }
+    return stored.signals;
+  }
+
+  private trajectory(frame: LoopFrame) {
+    return frame.state.trajectory_rollup ??= {};
+  }
+
+  rebase(frame: LoopFrame) {
+    const signals = this.forTurn(frame);
+    signals.review = undefined;
+    signals.reviewChildren.clear();
+    for (const batch of this.batches.values()) {
+      if (batch.frame.state === frame.state && batch.frame.turnId === frame.turnId) batch.frame = frame;
+    }
+  }
+
+  private observe(frame: LoopFrame, raw: any, s: TurnSignals) {
+    const rollup = this.trajectory(frame);
+    const ledger = syncAcceptance(rollup, frame.contract);
+    const runPointer = '/api/runs/' + frame.runId + '/events';
+    const p = raw.params ?? {};
+    const item = p.item ?? {};
+    const points: Checkpoint[] = [];
+    if (rollup.event_turn !== frame.turnId) {
+      rollup.event_turn = frame.turnId;
+      rollup.seen_events = [];
+      delete rollup.compaction_alias;
+      delete rollup.diff_file_digests;
+      delete rollup.last_diff_digest;
+      delete rollup.cross_module_seen;
+      if (rollup.acceptance?.state === 'audit_passed') rollup.acceptance = { state: 'in_progress' };
+    }
+    const events = rollup.seen_events ??= [];
+    const seen = (id: string) => {
+      const digest = hash(id);
+      if (events.includes(digest)) return true;
+      events.push(digest);
+      return false;
+    };
+    const progresses = () => {
+      s.toolsWithoutProgress = 0;
+      s.errors.clear();
+    };
+    const repeatedError = (name: string) => {
+      const key = hash(name.trim().replace(/\s+/g, ' '));
+      const count = (s.errors.get(key) ?? 0) + 1;
+      s.errors.set(key, count);
+      if (count === 2) points.push({ kind: 'friction', key: 'repeat:' + key + ':' + s.diffKey, summary: 'Repeated native or tool error', abnormal: true });
+    };
+
+    const terminal = raw.method === 'turn/completed';
+    const compacted = raw.method === 'thread/compacted' || raw.method === 'item/completed' && item.type === 'contextCompaction';
+    let advanced = 0;
+    if (terminal) {
+      const status = p.turn?.status;
+      if (!['completed', 'failed', 'interrupted'].includes(status)) return { points, terminal };
+      // Keep the persisted checkpoint key stable across upgrades and terminal replay.
+      const key = status === 'completed' ? 'terminal-milestone' : 'terminal-' + status;
+      if (frame.state.checkpoints?.[this.checkpointId(frame, key)]) return { points, terminal };
+      if (Array.isArray(p.turn?.items) && p.turn.items.some(completedEdit)) s.nativeEdit = true;
+      const nativeText = finalText(p.turn);
+      if (nativeText) {
+        const message = clip(nativeText.trim(), 3200);
+        if (s.messages.at(-1) !== message) s.messages = [...s.messages.slice(-2), message];
+      }
+      const detail = typeof p.turn?.error?.message === 'string' ? p.turn.error.message : nativeText ?? s.messages.at(-1) ?? '';
+      const summary = status === 'completed' ? 'Controller turn completed.' :
+        clip('Controller turn ' + status + '. ' + detail, 500);
+      recordProgress(rollup, summary);
+      points.push({ kind: 'outcome', terminal: status, summary, key });
+    } else if (compacted) {
+      const id = item.id ?? p.compactionId;
+      const identity = typeof id === 'string' ? 'compaction:' + id : 'anonymous-compaction';
+      if (seen(identity)) return { points, terminal };
+      const prior = rollup.compaction_alias;
+      if (prior && prior.method !== 'paired' && prior.method !== raw.method && (!prior.id || !id || prior.id === id)) {
+        rollup.compaction_alias = { method: 'paired', id: id ?? prior.id };
+        return { points, terminal };
+      }
+      rollup.compaction_alias = { method: raw.method, id };
+      const turns = rollup.compaction_turns ??= [];
+      if (!turns.includes(frame.turnId)) turns.push(frame.turnId);
+      rollup.compactions = (rollup.compactions ?? turns.length - 1) + 1;
+      recordProgress(rollup, 'Controller context compacted.');
+      points.push({ kind: 'friction', key: 'compaction:' + rollup.compactions, summary: 'Context compaction', abnormal: true });
+    } else if (raw.method === 'turn/diff/updated' && typeof p.diff === 'string') {
+      const changes = fileChanges(p.diff);
+      const files = [...changes.keys()];
+      const digest = hash(p.diff);
+      if (digest !== rollup.last_diff_digest && !(typeof p.id === 'string' && seen('diff:' + p.id))) {
+        rollup.last_diff_digest = digest;
+        s.diffKey = digest;
+        s.review = undefined;
+        const modules = new Set(files.map((f) => f.includes('/') ? f.split('/')[0] : '.'));
+        const shareable = files.filter((file) => !file.split(/[\\/]/).some((part) => /^(?:\.env(?:\.|$)|auth\.json$|sessions$|archived_sessions$)|credentials/i.test(part)));
+        s.diff = files.length + ' files, ' + modules.size + ' modules. ' + clip(shareable.slice(0, 12).join(', '), 1600);
+        const prior = rollup.diff_file_digests ?? {};
+        const snapshot = [...changes].slice(0, 128);
+        for (const [file, patch] of snapshot) {
+          if (prior[file] !== patch && shareable.includes(file)) recordCount(rollup.file_counts ??= {}, clip(file, pathBudget), frame.turnId);
+        }
+        if (files.length || Object.keys(prior).length) { progresses(); advanced++; }
+        rollup.diff_file_digests = Object.fromEntries(snapshot);
+        if (modules.size >= 2) {
+          s.crossModule = true;
+          rollup.cross_module_seen = true;
+          if (files.length >= bounded(this.config.wish_loop?.cross_module_files, 5, 2, 10000)) {
+            points.push({ kind: 'scope', key: 'cross-module', summary: 'Cross-module diff: ' + s.diff });
+          }
+        }
+      }
+    } else if (raw.method === 'turn/plan/updated' && Array.isArray(p.plan)) {
+      const complete = p.plan.filter((entry: any) => entry?.status === 'completed' && typeof entry.step === 'string');
+      for (const entry of complete) {
+        if (seen('plan:' + entry.step)) continue;
+        recordProgress(rollup, 'Stage advanced: ' + entry.step);
+        advanced++;
+        progresses();
+      }
+    } else if (raw.method === 'error') {
+      repeatedError(typeof p.error?.message === 'string' ? p.error.message : 'native error');
+    } else if (raw.method === 'item/completed') {
+      if (typeof item.id === 'string' && seen('item:' + item.id)) return { points, terminal };
+      if (item.type === 'agentMessage' && item.phase !== 'analysis' && typeof item.text === 'string' && item.text.trim()) {
+        const message = clip(item.text.trim(), 3200);
+        if (s.messages.at(-1) !== message) s.messages = [...s.messages.slice(-2), message];
+      } else if (completedEdit(item)) {
+        s.nativeEdit = true;
+        s.review = undefined;
+      } else if (item.type === 'userMessage' && Array.isArray(item.content)) {
+        const message = item.content.flatMap((entry: any) => entry?.type === 'text' && typeof entry.text === 'string' ? [entry.text] : []).join(' ');
+        if (message && s.messages.at(-1) !== message) s.messages = [...s.messages.slice(-2), clip(message, 3200)];
+      } else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' && item.status === 'completed' &&
+          item.senderThreadId === frame.threadId && Array.isArray(item.receiverThreadIds)) {
+        for (const child of item.receiverThreadIds) if (typeof child === 'string' && child !== frame.threadId) s.reviewChildren.add(child);
+      } else if (item.type === 'subAgentActivity' && item.kind === 'completed' ||
+        item.type === 'collabAgentToolCall' && item.tool === 'wait' && item.status === 'completed') {
+        const child = item.agentThreadId ?? item.receiverThreadIds?.join(',');
+        if (typeof child === 'string' && child && !seen('child:' + child)) {
+          recordProgress(rollup, 'Subagent phase completed.');
+          const role = typeof item.agentType === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(item.agentType) ? item.agentType : 'subagent';
+          recordCount(rollup.work_counts ??= {}, role + ' completion', frame.turnId);
+          s.review = internalReview(item, frame.contract, s.reviewChildren) ?? s.review;
+          progresses();
+          advanced++;
+        }
+      } else if (executableItems.includes(item.type) && typeof item.id === 'string') {
+        const tool = item.command ?? item.tool ?? item.name ?? '';
+        const test = typeof tool === 'string' ? tool.match(testCommand)?.[0] : undefined;
+        const failed = bad.test(item.status) || item.success === false || (typeof item.exitCode === 'number' && item.exitCode !== 0);
+        if (item.type === 'commandExecution' && typeof item.command === 'string' && typeof item.exitCode === 'number') {
+          recordCriterionTest(rollup, ledger, frame.contract, item.command.trim(), item.exitCode !== 0, runPointer);
+        }
+        if (test) {
+          const command = hash(tool.trim().replace(/\s+/g, ' '));
+          const check = test.toLowerCase() === 'task-verify' ? /--check\s+['"]?([A-Za-z0-9_-]{1,64})(?=['"\s]|$)/.exec(tool)?.[1] : undefined;
+          recordCount(rollup.work_counts ??= {}, test.toLowerCase() + (check ? ' ' + check : ''), frame.turnId);
+          s.tests = test + ': ' + (failed ? 'failed' : 'completed') + (typeof item.exitCode === 'number' ? ' (exit ' + item.exitCode + ')' : '');
+          rollup.acceptance = { state: failed ? 'verification_failed' : 'verification_passed', evidence: s.tests };
+          if (!failed) {
+            if (s.testOutcomes.get(command) === true) s.toolsWithoutProgress++;
+            else progresses();
+          }
+          s.testOutcomes.set(command, !failed);
+        } else if (!failed) {
+          s.toolsWithoutProgress++;
+        }
+        if (failed) {
+          s.toolsWithoutProgress++;
+          repeatedError(String(tool) + ':' + String(item.exitCode ?? item.error?.message ?? item.status));
+        }
+        if (s.toolsWithoutProgress === bounded(this.config.wish_loop?.stalled_tools, 12, 2, 10000)) {
+          points.push({ kind: 'friction', key: 'stalled:' + s.diffKey, summary: s.toolsWithoutProgress + ' tool completions without verifiable progress', abnormal: true });
+        }
+        if (!failed) advanced++;
+      }
+    }
+    if (advanced) {
+      const previous = rollup.steps ?? 0;
+      const steps = rollup.steps = previous + advanced;
+      const cadence = bounded(this.config.wish_loop?.cadence_steps, 10, 1, 10000);
+      if (Math.floor(steps / cadence) > Math.floor(previous / cadence)) {
+        points.push({ kind: 'milestone', key: 'cadence:' + steps, summary: 'Progress cadence at ' + steps + ' observed steps' });
+      }
+    }
+    return { points, terminal };
+  }
+
+  ingest(frame: LoopFrame, raw: any) {
+    if (!this.enabled || this.closed) return;
+    if (raw.method === 'turn/started') {
+      const signals = this.forTurn(frame);
+      if (frame.state.baseline?.runId !== frame.runId) signals.startingSnapshot ??= auditSnapshot(frame.workspace);
+      return;
+    }
+    if (!observedMethods.has(raw.method)) return;
+    const signals = this.forTurn(frame);
+    const { points, terminal } = this.observe(frame, raw, signals);
+    const key = frame.bindingKey + ':' + frame.threadId + ':' + frame.turnId;
+    const existing = this.batches.get(key);
+    this.hooks.save();
+    if (!terminal && (frame.state.circuit_open || this.hooks.quiet(frame)) || ['blocked', 'stale'].includes(this.hooks.guard(frame))) {
+      if (existing) { clearTimeout(existing.timer); this.batches.delete(key); }
+      return;
+    }
+    const selected = points.filter((point) => (point.terminal || (this.config.wish_loop?.checkpoint_kinds ?? checkpointKinds).includes(point.kind)) && this.claim(frame, point.key));
+    const epoch = this.hooks.quietEpoch(frame);
+    if (terminal || selected.some((p) => p.abnormal)) {
+      if (existing) { clearTimeout(existing.timer); this.batches.delete(key); }
+      const batch = [...(existing?.points ?? []), ...selected];
+      if (batch.length) this.queue(frame.bindingKey, () => this.process(frame, batch, signals, epoch), frame.state);
+    } else if (selected.length) {
+      if (existing) { existing.points.push(...selected); return; }
+      const timer = setTimeout(() => {
+        this.batches.delete(key);
+        this.queue(frame.bindingKey, () => this.process(batch.frame, selected, signals, epoch), frame.state);
+      }, bounded(this.config.wish_loop?.batch_ms, 8000, 1000, 30000));
+      timer.unref();
+      const batch = { frame, points: selected, signals, timer };
+      this.batches.set(key, batch);
+    }
+  }
+
+  private checkpointId(frame: LoopFrame, checkpoint: string) {
+    return hash(JSON.stringify([frame.bindingKey, frame.turnId, checkpoint]));
+  }
+
+  private claim(frame: LoopFrame, checkpoint: string) {
+    const id = this.checkpointId(frame, checkpoint);
+    const checkpoints = frame.state.checkpoints ??= {};
+    if (checkpoints[id]) return false;
+    checkpoints[id] = { state: 'claimed' };
+    this.hooks.save();
+    return true;
+  }
+
+  private queue(key: string, action: () => Promise<void>, state?: LoopState) {
+    const generation = this.generation;
+    const revision = state && this.revisions.get(state);
+    const next = (this.tasks.get(key) ?? Promise.resolve()).then(async () => {
+      if (this.enabled && !this.closed && generation === this.generation && (!state || revision === this.revisions.get(state))) await action();
+    }).catch(() => this.hooks.error());
+    this.tasks.set(key, next);
+    void next.then(() => { if (this.tasks.get(key) === next) this.tasks.delete(key); });
+  }
+
+  private current(frame: LoopFrame) {
+    const generation = this.generation;
+    const revision = this.revisions.get(frame.state);
+    return () => this.enabled && !this.closed && generation === this.generation && revision === this.revisions.get(frame.state);
+  }
+
+  private usable(frame: LoopFrame, terminal = false) {
+    const current = this.current(frame);
+    const epoch = this.hooks.quietEpoch(frame);
+    return (checkQuiet = true) => {
+      const guard = this.hooks.guard(frame);
+      return current() && (terminal || !frame.state.circuit_open) &&
+        (terminal || !checkQuiet || !this.hooks.quiet(frame) && epoch === this.hooks.quietEpoch(frame)) &&
+        (guard === 'running' || guard === 'exited');
+    };
+  }
+
+  blocking(frame: LoopFrame, type: Extract<WakeType, 'waiting_input' | 'waiting_approval' | 'desktop_trust' | 'authentication' | 'loop_error'>, key = type as string) {
+    if (!this.enabled || this.closed || !this.claim(frame, 'blocked:' + key)) return;
+    void this.emitWake(frame, type, null, null, true).catch(() => this.hooks.error());
+  }
+
+  auditResult(frame: LoopFrame, key: string, verdict: 'PASS' | 'FAIL' | null,
+    freshness: 'fresh' | 'stale' | 'unknown', snapshot: AuditSnapshot, auditPointer: string, excerpt: string,
+    markChanged: (snapshot: AuditSnapshot, status: 'stale' | 'unknown') => void) {
+    if (!this.enabled || this.closed || !this.claim(frame, 'audit:' + key)) return;
+    const usable = this.usable(frame);
+    this.queue(frame.bindingKey, async () => {
+      if (!usable()) return;
+      const fresh = async () => {
+        const current = await auditSnapshot(frame.workspace);
+        if (!usable()) return false;
+        const state = auditFreshness(snapshot, current);
+        if (state === 'fresh') return true;
+        markChanged(current, state);
+        await this.emitWake(frame, state === 'stale' ? 'stale_audit' : 'loop_error', null, verdict, true, [auditPointer]);
+        return false;
+      };
+      if (freshness !== 'fresh' || !verdict) {
+        await this.emitWake(frame, freshness === 'stale' ? 'stale_audit' : 'loop_error', null, verdict, true, [auditPointer]);
+        return;
+      }
+      if (!await fresh()) return;
+      const rollup = this.trajectory(frame);
+      if (verdict === 'PASS') verifyAcceptance(rollup, syncAcceptance(rollup, frame.contract), auditPointer);
+      rollup.acceptance = { state: verdict === 'PASS' ? 'audit_passed' : 'audit_failed', evidence: auditPointer };
+      recordProgress(rollup, 'Independent audit ' + verdict + '.');
+      frame.state.rework_count ??= reworkCount(frame.state);
+      frame.state.failed_audits = verdict === 'PASS' ? 0 : (frame.state.failed_audits ?? 0) + 1;
+      if (verdict === 'PASS') frame.state.rework_count = 0;
+      this.hooks.save();
+      const reportOutcome = (this.config.wish_loop?.checkpoint_kinds ?? checkpointKinds).includes('outcome') ||
+        rollup.milestone?.turn === frame.turnId && rollup.milestone.next_milestone;
+      if (verdict === 'PASS') {
+        if (!reportOutcome) return;
+        const finish = rollup.milestone?.turn === frame.turnId ? rollup.milestone : undefined;
+        const visual = visualAcceptance(frame.contract);
+        const pointers = [auditPointer, ...(finish?.evidence ?? [])];
+        if (visual || finish?.next_milestone) {
+          await this.emitWake(frame, 'WAKE_WISH', { action: 'WAKE_WISH', reason: visual ? 'Visual acceptance is ready for review.' : 'Confirm the next milestone.', category: visual ? 'tradeoff' : 'next_milestone' }, verdict, false, pointers, 'completed');
+        } else {
+          await this.emitAuditPass(frame, pointers);
+        }
+        return;
+      }
+      const { rework, locations } = await classifyAuditFailure(frame.workspace, excerpt);
+      rollup.failures = [...new Set([...(rollup.failures ?? []), ...locations])].slice(-12);
+      this.hooks.save();
+      if (!reportOutcome || !usable()) return;
+      if (!rework) {
+        await this.wakeWish(frame, { action: 'WAKE_WISH', category: 'tradeoff', reason: 'Audit FAIL requires a decision on scope, specification, direction or insufficient local evidence.' }, verdict, [auditPointer, ...locations]);
+      } else if (reworkCount(frame.state) >= bounded(this.config.wish_loop?.max_rework, 3, 0, 1000)) {
+        await this.openCircuit(frame, 'rework_limit', verdict, [auditPointer, ...locations], snapshot.git_head);
+      } else {
+        const dispatched = () => { frame.state.rework_count = reworkCount(frame.state) + 1; this.hooks.save(); };
+        const result = await this.hooks.rework(frame, key, rework, usable, fresh, dispatched);
+        if (result === 'failed') await this.wakeWish(frame, { action: 'WAKE_WISH', category: 'ineffective_correction', reason: 'The original Controller could not confirm the bounded audit rework.' }, verdict, [auditPointer, ...locations]);
+      }
+    });
+  }
+
+  private async process(frame: LoopFrame, points: Checkpoint[], signals: TurnSignals, epoch: number) {
+    const terminal = points.find((point) => point.terminal);
+    const current = this.current(frame);
+    const usable = this.usable(frame, !!terminal);
+    if (!usable() || !terminal && epoch !== this.hooks.quietEpoch(frame)) return;
+    const pointers = ['/api/runs/' + frame.runId + '/events'];
+    const multiCompaction = points.some((point) => point.key.startsWith('compaction:')) &&
+      (this.trajectory(frame).compactions ?? 0) >= 2;
+    let outcome: string;
+    if (terminal && terminal.terminal !== 'completed') {
+      const reason = terminal.summary + (frame.state.circuit_open ? ' Circuit open: ' + frame.state.circuit_open : '');
+      await this.emitWake(frame, 'WAKE_WISH', { action: 'WAKE_WISH', category: 'ineffective_correction', reason },
+        null, false, pointers, terminal.terminal);
+      outcome = 'WAKE_WISH';
+    } else if (!terminal && multiCompaction) {
+      outcome = (this.trajectory(frame).compaction_turns?.length ?? 0) >= 2 ? 'multi_turn_compaction' : 'repeated_compaction';
+      await this.openCircuit(frame, outcome, null, pointers);
+    } else {
+      const rollup = this.trajectory(frame);
+      const changedFiles = Object.keys(rollup.diff_file_digests ?? {}).length;
+      // A cumulative turn diff (including an empty one after a revert) supersedes individual edits.
+      const baseline = frame.state.baseline;
+      const nativeChanged = rollup.last_diff_digest ? changedFiles > 0 : signals.nativeEdit;
+      const start = baseline?.runId === frame.runId ? baseline.snapshot : signals.startingSnapshot && await signals.startingSnapshot;
+      const treeChanged = !nativeChanged && terminal && start && auditFreshness(start, await auditSnapshot(frame.workspace)) === 'stale';
+      if (!usable()) return;
+      const changed = treeChanged || nativeChanged;
+      const diff = signals.diff || (changed ? 'Native changes observed in this turn.' : '');
+      let result: Evaluation;
+      try {
+        result = await this.evaluator.evaluate({
+          contract: frame.contract, checkpoint: points.map((point) => point.kind + ': ' + point.summary).join('; '),
+          messages: signals.messages, terminal: !!terminal, diff, tests: signals.tests, pointers,
+          trajectory_rollup: trajectoryPacket(this.trajectory(frame), frame.contract),
+        });
+      } catch {
+        result = { unavailable: 'failed', sentinel_error: true, code: 'unknown' };
+      }
+      if (!current() || this.hooks.guard(frame) === 'stale') return;
+      const fault = 'unavailable' in result ? result : undefined;
+      const last_at = new Date().toISOString();
+      frame.state.sentinel = 'assessment' in result ? {
+        status: 'healthy', consecutive_errors: 0, last_at, last_action: result.assessment.action,
+      } : {
+        status: result.code === 'keyless' ? 'keyless' : 'sentinel_error',
+        consecutive_errors: (frame.state.sentinel?.consecutive_errors ?? 0) + 1,
+        last_code: result.code, last_reason: result.message ?? result.code, last_at,
+      };
+      this.hooks.save();
+      if (!usable()) return;
+      outcome = 'assessment' in result ? result.assessment.action : 'sentinel_error:' + result.code;
+      const decision = 'assessment' in result ? result.assessment : undefined;
+      const reviewNext = terminal && changed && decision?.action === 'WAKE_WISH' && decision.category === 'next_milestone';
+      const fallback = terminal && decision?.action === 'CONTINUE_SILENT';
+      const mandatoryAudit = !!(terminal && changed && fault);
+      const audit = terminal && (decision?.action === 'AUDIT' || reviewNext ||
+        mandatoryAudit || fallback && changed && !reportOrDecisionOnly(signals.messages.at(-1) ?? ''));
+      if (reviewNext) {
+        rollup.milestone = { turn: frame.turnId, evidence: [], next_milestone: true };
+        this.hooks.save();
+      }
+      if (audit && frame.state.circuit_open && !mandatoryAudit) {
+        const reason = 'Controller completed and needs review. Automatic audit paused: ' + frame.state.circuit_open;
+        await this.emitWake(frame, 'WAKE_WISH', { action: 'WAKE_WISH', category: 'ineffective_correction', reason },
+          null, false, pointers, terminal.terminal);
+        outcome = 'WAKE_WISH';
+      } else if (audit) {
+        outcome = 'AUDIT';
+        const canSkip = decision?.action === 'AUDIT' && this.config.wish_loop?.skip_cold_audit_on_internal_review === true &&
+          !signals.crossModule && !criticalAcceptance(frame.contract) && !visualAcceptance(frame.contract) && signals.review;
+        if (!canSkip || !await this.hooks.verifyInternalReview(frame, canSkip) ||
+            auditFreshness(canSkip.snapshot, await auditSnapshot(frame.workspace)) !== 'fresh') {
+          if (usable()) await this.hooks.audit(frame, hash(JSON.stringify(points.map((p) => p.key).sort())), () => usable(false), mandatoryAudit);
+        } else if (usable()) {
+          const rollup = this.trajectory(frame);
+          const reviewPointer = '/api/runs/' + frame.runId + '/events';
+          verifyAcceptance(rollup, syncAcceptance(rollup, frame.contract), reviewPointer);
+          rollup.acceptance = { state: 'audit_passed', evidence: reviewPointer };
+          recordProgress(rollup, 'Fresh independent internal review PASS.');
+          await this.emitAuditPass(frame, [canSkip.evidence, ...pointers]);
+        }
+      } else if (decision?.action === 'WAKE_WISH' || fallback || terminal && fault) {
+        const wake: Assessment = decision?.action === 'WAKE_WISH' ? decision : {
+          action: 'WAKE_WISH', category: 'ambiguity', reason: fault ?
+            'sentinel_error (' + fault.code + '): Controller completed. No current-turn changes were observed.' :
+            'Controller completed. Sentinel result: ' + outcome +
+            (changed ? '. The reply is a report or decision request.' : '. No current-turn changes were observed.'),
+        };
+        if (terminal) await this.emitWake(frame, 'WAKE_WISH', wake, null, false, pointers, terminal.terminal);
+        else await this.wakeWish(frame, wake, null, pointers);
+        outcome = 'WAKE_WISH';
+      } else if (fault && (fault.code === 'packet_too_large' || frame.state.sentinel.consecutive_errors >= 2 ||
+          points.some((point) => point.abnormal))) {
+        await this.emitWake(frame, 'loop_error', null, null, true, pointers, outcome);
+      }
+    }
+    this.finish(frame, points, outcome);
+  }
+
+  private finish(frame: LoopFrame, points: Checkpoint[], outcome: string) {
+    for (const point of points) frame.state.checkpoints![this.checkpointId(frame, point.key)] = { state: 'done', result: outcome };
+    this.hooks.save();
+  }
+
+  private async wakeWish(frame: LoopFrame, ds: Assessment, verdict: 'PASS' | 'FAIL' | null, pointers: string[]) {
+    if (!this.hasWakeBudget(frame)) {
+      await this.openCircuit(frame, 'wake_limit', verdict, pointers);
+    } else {
+      await this.emitWake(frame, 'WAKE_WISH', ds, verdict, false, pointers);
+    }
+  }
+  private emitAuditPass(frame: LoopFrame, pointers: string[]) {
+    return this.emitWake(frame, 'audit_pass', null, 'PASS', false, pointers);
+  }
+
+  private hasWakeBudget(frame: LoopFrame) {
+    return (frame.state.wake_count ?? 0) < bounded(this.config.wish_loop?.max_wakes, 3, 1, 1000);
+  }
+
+  private async openCircuit(frame: LoopFrame, reason: string, verdict: 'PASS' | 'FAIL' | null, pointers: string[], head?: string | null) {
+    const usable = this.usable(frame);
+    const baseline = head === undefined ? await gitHead(frame.workspace) : head;
+    if (!usable()) return;
+    frame.state.circuit_open = reason;
+    this.hooks.save();
+    if (reason === 'rework_limit' && this.hasWakeBudget(frame)) {
+      const decision: Assessment = { action: 'WAKE_WISH', category: 'ineffective_correction', reason: 'Fresh audit findings exceeded the local rework limit.' };
+      await this.emitWake(frame, 'WAKE_WISH', decision, verdict, false, pointers, reason, baseline);
+    } else {
+      await this.emitWake(frame, 'circuit_open', null, verdict, reason === 'rework_limit', pointers, reason, baseline);
+    }
+  }
+
+  private async emitWake(frame: LoopFrame, type: WakeType, ds: Assessment | null, verdict: 'PASS' | 'FAIL' | null,
+    forceNotify = false, pointers: string[] = [], detail?: string, head?: string | null) {
+    const generation = this.generation;
+    const revision = this.revisions.get(frame.state);
+    const git_head = head === undefined ? await gitHead(frame.workspace) : head;
+    if (this.closed || !this.enabled || generation !== this.generation || revision !== this.revisions.get(frame.state)) return;
+    const guard = this.hooks.guard(frame);
+    const humanBlock = ['waiting_input', 'waiting_approval', 'desktop_trust', 'authentication'].includes(type);
+    const terminalWake = type === 'WAKE_WISH' && ['completed', 'failed', 'interrupted'].includes(detail ?? '');
+    const auditPass = type === 'audit_pass';
+    const mode = this.config.wish_loop?.wake?.mode ?? 'last_dispatcher';
+    const routed = isDispatcherWake(type) && (mode === 'relay' || mode === 'last_dispatcher');
+    if (terminalWake) {
+      if (guard === 'blocked' || guard === 'stale') return;
+      forceNotify ||= !!frame.state.circuit_open || this.hooks.quiet(frame) || !this.hasWakeBudget(frame);
+    }
+    if (auditPass) {
+      if (guard !== 'running' && guard !== 'exited' || frame.state.circuit_open) return;
+      forceNotify = !routed;
+    }
+    if ((!humanBlock && !terminalWake && this.hooks.quiet(frame)) || (!forceNotify && (guard === 'blocked' || guard === 'stale'))) return;
+    if (type === 'WAKE_WISH') frame.state.wake_count = (frame.state.wake_count ?? 0) + 1;
+    const state = this.trajectory(frame);
+    const trajectory_rollup = trajectoryPacket(state, frame.contract);
+    const context_pointers = [...new Set([...pointers, frame.runId && '/api/runs/' + frame.runId + '/events', ...frame.contract.context_pointers.slice(0, 4)].filter(Boolean))];
+    const dispatcher = routed ? this.hooks.lastDispatcher?.(frame) : undefined;
+    const newSession = ds?.action === 'WAKE_WISH' && ds.category === 'new_session';
+    const packet: WakePacket = {
+      event_id: randomUUID(), type, workspace: frame.workspace, session: frame.session, wish_session_key: frame.wishSessionKey,
+      thread_id: frame.threadId, turn_id: frame.turnId || null, git_head, ds_assessment: ds, audit_verdict: verdict,
+      last_3_messages: this.forTurn(frame).messages.map((message) => clip(message, 500)),
+      context_pointers, trajectory_rollup,
+      rework_count: reworkCount(frame.state), wake_count: frame.state.wake_count ?? 0,
+      ...(detail && { detail }),
+      ...(dispatcher && { last_dispatcher: { ...dispatcher } }),
+    };
+    const auditPassReason = 'Independent audit PASS; ready to verify or advance.';
+    if (type === 'WAKE_WISH' || routed) {
+      const fields: Record<string, string> = { workspace: frame.workspace, session: frame.session, type,
+        reason: auditPass ? auditPassReason : ds?.reason ?? detail ?? type, status: guard, pointers: context_pointers.join(', ') };
+      packet.report = readPrompt(this.home, 'wakeReport').replace(/{{(workspace|session|type|reason|status|pointers)}}/g, (_, key: string) => fields[key]);
+    }
+    if (detail === 'failed' || detail === 'interrupted' || routed || type === 'circuit_open' || detail === 'rework_limit' || newSession) {
+      packet.memento_draft = {
+        tried_strategies: [...trajectory_rollup.progress.slice(-5), ...trajectory_rollup.repeated_work.slice(0, 3).map(({ work, count }) => work + ' (' + count + ' occurrences)')],
+        failed_paths: state.failures ?? [],
+        current_baseline: [...(git_head ? ['git:' + git_head] : []), ...context_pointers, '#/trajectory_rollup/acceptance'],
+        common_cause: detail === 'multi_turn_compaction' ? 'Context compacted in multiple turns.' : detail === 'repeated_compaction' ?
+          'Context compacted repeatedly in the same turn.' : detail === 'rework_limit' ?
+          'Repeated independently audited failures exhausted bounded rework.' : detail === 'wake_limit' ?
+          'Repeated intervention requests reached the binding limit.' : newSession ?
+          'Fresh session requested. Compare the progress and audit evidence before changing direction.' : auditPass ? auditPassReason : ds?.reason ?? type,
+      };
+    }
+    const record: WakeRecord = { packet };
+    const existing = frame.state.wakes ?? [];
+    frame.state.wakes = [...existing.filter((item, index) => index >= existing.length - 49 ||
+      item.delivery?.result === 'sending' || requiresDesktopAck(item) && !item.desktop_ack_at), record];
+    this.hooks.save();
+    const progress = (delivery: Delivery) => { record.delivery = delivery; this.hooks.save(); };
+    const canRoute = () => !this.closed && this.enabled && generation === this.generation && revision === this.revisions.get(frame.state) &&
+      (!auditPass || !frame.state.circuit_open) && !this.hooks.quiet(frame) &&
+      ['running', 'exited'].includes(this.hooks.guard(frame)) && this.hooks.lastDispatcher?.(frame) === dispatcher;
+    const relay = this.hooks.relay;
+    record.delivery = await this.wake.deliver(packet, forceNotify, { progress, canRoute,
+      ...(routed && relay && { relay: () => relay(frame, packet, canRoute) }) });
+    this.hooks.save();
+  }
+
+  close() {
+    this.closed = true;
+    this.setEnabled(false);
+  }
+}
+
+export function reworkCount(state?: LoopState) {
+  return state?.rework_count ?? ((state?.failed_steers ?? 0) + (state?.failed_audits ?? 0));
+}
+
+export function sentinelState(state?: LoopState): SentinelState {
+  return state?.sentinel ?? { status: 'idle', consecutive_errors: 0 };
+}

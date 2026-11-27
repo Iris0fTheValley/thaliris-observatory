@@ -4,6 +4,7 @@
 // - .jsonl.zst files are decoded whole (they are finished rollouts) and cached by size+mtime.
 // - All state lives in OBSERVATORY_HOME/cache; source directories are only read.
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CollectorStatus, Harness, IndexProgress, SessionStatus, SessionSummary } from '../../../shared/api.ts';
@@ -12,20 +13,35 @@ import { discoverClaudeFiles, ingestClaudeFile, newClaudeState, readAgentMeta, r
 import type { ClaudeAgentMeta, ClaudeFile, ClaudeLiveEntry } from '../collectors/claude.ts';
 import { decodeZst, discoverCodexFiles, ingestCodexBuffer, ingestCodexJsonl, newCodexState, readCodexSessionIndex, readCodexStateDb } from '../collectors/codex.ts';
 import type { CodexFile, CodexThreadRow } from '../collectors/codex.ts';
+import { antigravityStatus, discoverAntigravityFiles, ingestAntigravityFile, newAntigravityState, readAntigravityPresence, readAntigravitySummaries } from '../collectors/antigravity.ts';
+import type { AntigravityFile, AntigravitySummary } from '../collectors/antigravity.ts';
 import { loadThaliris } from '../collectors/thaliris.ts';
 import type { SessionLookup, ThalirisIndex } from '../collectors/thaliris.ts';
-import { claudePidMatches, codexProcessRunning, snapshotProcesses } from '../collectors/processes.ts';
+import { antigravityProcessRunning, claudePidMatches, codexProcessRunning, snapshotProcesses } from '../collectors/processes.ts';
 import type { ProcSnapshot } from '../collectors/processes.ts';
 import { CostAcc, contextWindowFor } from '../model/pricing.ts';
 import { sha256 } from '../util/misc.ts';
 import { PARSER_VERSION } from './types.ts';
 import type { FileEntry, SessionState } from './types.ts';
 
-type Source = { harness: 'claude'; f: ClaudeFile } | { harness: 'codex'; f: CodexFile };
+type Source = { harness: 'claude'; f: ClaudeFile } | { harness: 'codex'; f: CodexFile } | { harness: 'antigravity'; f: AntigravityFile };
 
 const LIVE_WINDOW_MS = 2 * 60e3;
 const LEDGER_DIR = '.' + 'context';
 const IDLE_WINDOW_MS = 30 * 60e3;
+const fileIdentity = (stat: fs.Stats) => `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+
+function transcriptAnchors(fd: number, offset: number): string {
+  // Check both ends of the consumed prefix without rereading the whole transcript.
+  const width = 4096;
+  const hash = createHash('sha256');
+  for (const start of offset <= width ? [0] : [0, Math.max(width, offset - width)]) {
+    const bytes = Buffer.alloc(Math.min(width, offset - start));
+    if (fs.readSync(fd, bytes, 0, bytes.length, start) !== bytes.length) throw new Error('transcript changed while indexing');
+    hash.update(bytes);
+  }
+  return hash.digest('hex');
+}
 
 export interface IndexerOptions {
   /** Disable timers/watchers (tests). */
@@ -47,18 +63,24 @@ export class Indexer extends EventEmitter {
   codexEdges = new Map<string, string>();
   codexNames = new Map<string, string>();
   codexDbError: string | undefined;
+  antigravityRows = new Map<string, AntigravitySummary>();
+  antigravityPresence = new Set<string>();
+  antigravityDbError: string | undefined;
   version = 0;
   private metaCache = new Map<string, { mtimeMs: number; meta?: ClaudeAgentMeta }>();
   private titleCache = new Map<string, { at: number; title?: string }>();
   private hashMemo = new Map<string, string>();
   private locks = new Map<string, Promise<void>>();
+  private processScan = new AbortController();
+  private processRefresh: Promise<void> | undefined;
   private dirty = false;
+  private cacheSave: Promise<void> = Promise.resolve();
   private timers: NodeJS.Timeout[] = [];
   private watchers: fs.FSWatcher[] = [];
   private summaryCache: { v: number; at: number; list: SessionSummary[] } | undefined;
   private thalirisSig = new Map<string, string>();
-  errors = { claude: 0, codex: 0 };
-  lastError: { claude?: string; codex?: string } = {};
+  errors: Record<Harness, number> = { claude: 0, codex: 0, antigravity: 0 };
+  lastError: Partial<Record<Harness, string>> = {};
   lastScan: string | undefined;
   stopped = false;
 
@@ -78,6 +100,12 @@ export class Indexer extends EventEmitter {
     if (!h) {
       h = sha256(id);
       this.hashMemo.set(id, h);
+      // Session ids are effectively unbounded over a long-running monitor.
+      // Keep a bounded memo so old workspaces cannot retain strings forever.
+      if (this.hashMemo.size > 20_000) {
+        const first = this.hashMemo.keys().next().value;
+        if (first) this.hashMemo.delete(first);
+      }
     }
     return h;
   }
@@ -86,21 +114,29 @@ export class Indexer extends EventEmitter {
 
   async start(): Promise<void> {
     await this.loadCache();
+    if (this.stopped) return;
     this.refreshThaliris();
     this.refreshRegistry();
     if (!this.opts.noProcesses) void this.refreshProcesses();
     void this.refreshCodexDb();
     await this.fullScan();
     this.refreshThaliris(); // again, now that session cwds are known (workspace auto-discovery)
-    if (!this.opts.passive) this.startTimers();
+    if (!this.opts.passive && !this.stopped) this.startTimers();
   }
 
   stop() {
     this.stopped = true;
+    this.processScan.abort();
     for (const t of this.timers) clearInterval(t);
     for (const w of this.watchers) w.close();
     this.timers = [];
     this.watchers = [];
+  }
+
+  async flush() {
+    this.stop();
+    await Promise.all([...this.locks.values(), this.processRefresh]);
+    await this.saveCache();
   }
 
   private startTimers() {
@@ -138,6 +174,7 @@ export class Indexer extends EventEmitter {
     };
     watch(path.join(this.rt.config.claudeHome, 'projects'), schedule);
     watch(path.join(this.rt.config.codexHome, 'sessions'), schedule);
+    watch(path.join(this.rt.config.antigravityHome, 'brain'), schedule);
   }
 
   // ------------------------------------------------------------ cache
@@ -154,7 +191,12 @@ export class Indexer extends EventEmitter {
     }
   }
 
-  async saveCache() {
+  saveCache(): Promise<void> {
+    this.cacheSave = this.cacheSave.then(() => this.writeCache());
+    return this.cacheSave;
+  }
+
+  private async writeCache() {
     if (!this.dirty) return;
     this.dirty = false;
     try {
@@ -173,6 +215,7 @@ export class Indexer extends EventEmitter {
     const out: Source[] = [];
     for (const f of discoverClaudeFiles(this.rt.config.claudeHome)) out.push({ harness: 'claude', f });
     for (const f of discoverCodexFiles(this.rt.config.codexHome, this.rt.config.codexIncludeZst)) out.push({ harness: 'codex', f });
+    for (const f of discoverAntigravityFiles(this.rt.config.antigravityHome)) out.push({ harness: 'antigravity', f });
     return out;
   }
 
@@ -182,15 +225,16 @@ export class Indexer extends EventEmitter {
     if (this.scanning || this.stopped) return;
     this.scanning = true;
     try {
+      this.refreshAntigravity();
       const srcs = this.discover();
-      const work: { s: Source; size: number; mtimeMs: number }[] = [];
+      const work: { s: Source; stat: fs.Stats }[] = [];
       const seen = new Set<string>();
       for (const s of srcs) {
         seen.add(s.f.path);
         this.sources.set(s.f.path, s);
         try {
           const st = fs.statSync(s.f.path);
-          work.push({ s, size: st.size, mtimeMs: st.mtimeMs });
+          work.push({ s, stat: st });
         } catch {
           /* vanished */
         }
@@ -202,17 +246,17 @@ export class Indexer extends EventEmitter {
         this.version++;
       }
       // Claude first (small, usually current), then newest Codex rollouts first.
-      work.sort((a, b) => (a.s.harness === b.s.harness ? b.mtimeMs - a.mtimeMs : a.s.harness === 'claude' ? -1 : 1));
+      work.sort((a, b) => Number(b.s.harness === 'claude') - Number(a.s.harness === 'claude') || b.stat.mtimeMs - a.stat.mtimeMs);
       const first = this.progress.phase !== 'ready';
-      const todo = work.filter((w) => this.needsWork(w.s.f.path, w.size, w.mtimeMs));
+      const todo = work.filter((w) => this.needsWork(w.s.f.path, w.stat));
       if (first) {
         this.progress = {
           ...this.progress,
           phase: 'indexing',
           filesTotal: work.length,
           filesDone: work.length - todo.length,
-          bytesTotal: work.reduce((a, w) => a + w.size, 0),
-          bytesDone: work.filter((w) => !todo.includes(w)).reduce((a, w) => a + w.size, 0),
+          bytesTotal: work.reduce((a, w) => a + w.stat.size, 0),
+          bytesDone: work.filter((w) => !todo.includes(w)).reduce((a, w) => a + w.stat.size, 0),
         };
         this.emit('progress', this.progress);
       }
@@ -222,7 +266,7 @@ export class Indexer extends EventEmitter {
         await this.ingest(w.s.f.path, !first);
         if (first) {
           this.progress.filesDone++;
-          this.progress.bytesDone += w.size;
+          this.progress.bytesDone += w.stat.size;
           if (Date.now() - lastEmit > 500) {
             lastEmit = Date.now();
             this.emit('progress', { ...this.progress });
@@ -245,12 +289,14 @@ export class Indexer extends EventEmitter {
   /** Re-check files modified recently (cheap stat) — the polling fallback for fs.watch. */
   async hotScan() {
     if (this.scanning || this.stopped) return;
+    this.refreshAntigravity();
     const now = Date.now();
     for (const [p, e] of this.entries) {
       if (now - e.mtimeMs > 6 * 3600e3 && e.state.lastActivityAt && now - e.state.lastActivityAt > 6 * 3600e3) continue;
       try {
         const st = fs.statSync(p);
-        if (st.size !== e.size || st.mtimeMs !== e.mtimeMs) await this.ingest(p, true);
+        if (st.size !== e.size || st.mtimeMs !== e.mtimeMs ||
+            (e.harness === 'antigravity' && e.antigravityFile?.identity !== fileIdentity(st))) await this.ingest(p, true);
       } catch {
         /* ignore */
       }
@@ -267,6 +313,7 @@ export class Indexer extends EventEmitter {
   private discoverRecent(): Source[] {
     const out: Source[] = [];
     for (const f of discoverClaudeFiles(this.rt.config.claudeHome)) if (!this.sources.has(f.path)) out.push({ harness: 'claude', f });
+    for (const f of discoverAntigravityFiles(this.rt.config.antigravityHome)) if (!this.sources.has(f.path)) out.push({ harness: 'antigravity', f });
     const d = new Date();
     for (const off of [0, 1]) {
       const x = new Date(d.getTime() - off * 86400e3);
@@ -286,9 +333,11 @@ export class Indexer extends EventEmitter {
     return out;
   }
 
-  private needsWork(p: string, size: number, mtimeMs: number): boolean {
+  private needsWork(p: string, stat: fs.Stats): boolean {
+    const { size, mtimeMs } = stat;
     const e = this.entries.get(p);
     if (!e || e.pv !== PARSER_VERSION) return true;
+    if (e.harness === 'antigravity' && e.antigravityFile?.identity !== fileIdentity(stat)) return true;
     if (p.endsWith('.zst')) return e.size !== size || e.mtimeMs !== mtimeMs;
     return size !== e.offset || e.size !== size || mtimeMs !== e.mtimeMs;
   }
@@ -305,6 +354,7 @@ export class Indexer extends EventEmitter {
   }
 
   private async ingestNow(p: string, notify: boolean): Promise<void> {
+    if (this.stopped) return;
     const src = this.sources.get(p);
     if (!src) return;
     let stat: fs.Stats;
@@ -314,6 +364,7 @@ export class Indexer extends EventEmitter {
       return;
     }
     let e = this.entries.get(p);
+    let replaced = false;
     const before = e ? `${e.offset}|${e.state.lastActivityAt}|${e.state.requests.length}` : '';
     try {
       if (src.harness === 'claude') {
@@ -322,6 +373,21 @@ export class Indexer extends EventEmitter {
         }
         const r = await ingestClaudeFile(e.state, p, e.offset);
         e.offset = r.offset;
+      } else if (src.harness === 'antigravity') {
+        const file = await fs.promises.open(p, 'r');
+        try {
+          stat = await file.stat();
+          const identity = fileIdentity(stat);
+          if (!e || e.pv !== PARSER_VERSION || stat.size < e.size ||
+              (stat.size === e.size && stat.mtimeMs !== e.mtimeMs) ||
+              e.antigravityFile?.identity !== identity || e.antigravityFile.anchors !== transcriptAnchors(file.fd, e.offset)) {
+            replaced = !!e;
+            e = { path: p, harness: 'antigravity', size: 0, mtimeMs: 0, offset: 0, pv: PARSER_VERSION, state: newAntigravityState(src.f) };
+          }
+          const r = await ingestAntigravityFile(e.state, file, e.offset);
+          e.offset = r.offset;
+          e.antigravityFile = { identity, anchors: transcriptAnchors(file.fd, e.offset) };
+        } finally { await file.close(); }
       } else {
         const f = src.f;
         const maxBytes = this.rt.config.maxCodexFileMB * 1024 * 1024;
@@ -355,11 +421,12 @@ export class Indexer extends EventEmitter {
       return;
     }
     const after = `${e.offset}|${e.state.lastActivityAt}|${e.state.requests.length}`;
-    if (after !== before) {
+    if (replaced || after !== before) {
       this.dirty = true;
       this.version++;
       if (notify) this.emit('session_updated', { harness: e.harness, id: e.state.id });
       if (notify && e.harness === 'codex' && e.state.rateSnap?.length) this.emit('quota');
+      if (notify && e.harness === 'antigravity' && e.state.antigravityRateLimitAt) this.emit('quota');
     }
   }
 
@@ -420,9 +487,13 @@ export class Indexer extends EventEmitter {
     } else this.registry = next;
   }
 
-  async refreshProcesses() {
-    this.procs = await snapshotProcesses();
-    this.summaryCache = undefined;
+  refreshProcesses(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    return this.processRefresh ??= snapshotProcesses(15000, this.processScan.signal).then(snapshot => {
+      if (this.stopped) return;
+      this.procs = snapshot;
+      this.summaryCache = undefined;
+    }).finally(() => { this.processRefresh = undefined; });
   }
 
   async refreshCodexDb() {
@@ -432,6 +503,21 @@ export class Indexer extends EventEmitter {
     this.codexDbError = r.error;
     this.codexNames = readCodexSessionIndex(this.rt.config.codexHome);
     this.summaryCache = undefined;
+  }
+
+  refreshAntigravity() {
+    const next = readAntigravitySummaries(this.rt.config.antigravityHome);
+    const presence = readAntigravityPresence(this.rt.config.antigravityHome);
+    const prev = this.antigravityRows;
+    const prevPresence = this.antigravityPresence;
+    this.antigravityRows = next.rows;
+    this.antigravityPresence = presence;
+    this.antigravityDbError = next.error;
+    for (const id of new Set([...prev.keys(), ...next.rows.keys(), ...prevPresence, ...presence])) {
+      if (prevPresence.has(id) === presence.has(id) && JSON.stringify(prev.get(id)) === JSON.stringify(next.rows.get(id))) continue;
+      this.summaryCache = undefined;
+      if (this.progress.phase === 'ready') this.emit('session_updated', { harness: 'antigravity', id });
+    }
   }
 
   // ------------------------------------------------------------ views
@@ -445,7 +531,18 @@ export class Indexer extends EventEmitter {
       const cur = by.get(k);
       if (!cur || (e.state.lastActivityAt ?? 0) > (cur.state.lastActivityAt ?? 0) || ((e.state.lastActivityAt ?? 0) === (cur.state.lastActivityAt ?? 0) && e.size > cur.size)) by.set(k, e);
     }
+    for (const id of new Set([...this.antigravityRows.keys(), ...this.antigravityPresence])) {
+      const key = `antigravity:${id}`;
+      if (!by.has(key)) by.set(key, this.antigravityMetadataEntry(id));
+    }
     return [...by.values()];
+  }
+
+  private antigravityMetadataEntry(id: string): FileEntry {
+    const meta = this.antigravityRows.get(id);
+    const t = meta?.modifiedAt ?? meta?.viewedAt ?? 0;
+    return { path: '', harness: 'antigravity', size: 0, mtimeMs: t, offset: 0, pv: PARSER_VERSION,
+      state: newAntigravityState({ path: '', id }) };
   }
 
   findEntry(harness: Harness, id: string): FileEntry | undefined {
@@ -454,7 +551,8 @@ export class Indexer extends EventEmitter {
       if (e.harness !== harness || e.state.id !== id || e.zst?.status === 'undecodable') continue;
       if (!best || (e.state.lastActivityAt ?? 0) > (best.state.lastActivityAt ?? 0)) best = e;
     }
-    return best;
+    if (best || harness !== 'antigravity') return best;
+    if (this.antigravityRows.has(id) || this.antigravityPresence.has(id)) return this.antigravityMetadataEntry(id);
   }
 
   agentMeta(e: FileEntry): ClaudeAgentMeta | undefined {
@@ -493,6 +591,8 @@ export class Indexer extends EventEmitter {
 
   statusOf(e: FileEntry, now = Date.now()): { status: SessionStatus; source: string } {
     const st = e.state;
+    if (e.harness === 'antigravity') return antigravityStatus(
+      this.antigravityRows.get(st.id), this.antigravityPresence.has(st.id), st.lastActivityAt ?? 0, now);
     const last = st.lastActivityAt ?? e.mtimeMs;
     const age = now - Math.max(last, e.harness === 'claude' ? e.mtimeMs : 0);
     if (e.harness === 'claude') {
@@ -527,9 +627,12 @@ export class Indexer extends EventEmitter {
     const list: SessionSummary[] = [];
     for (const e of this.states()) list.push(this.summarize(e, th, now));
     const childCount = new Map<string, number>();
-    for (const s of list) if (s.parentId) childCount.set(s.parentId, (childCount.get(s.parentId) ?? 0) + 1);
+    for (const s of list) if (s.parentId) {
+      const key = `${s.harness}:${s.parentId}`;
+      childCount.set(key, (childCount.get(key) ?? 0) + 1);
+    }
     for (const s of list) {
-      const c = childCount.get(s.id);
+      const c = childCount.get(`${s.harness}:${s.id}`);
       if (c) s.childCount = c;
     }
     list.sort((a, b) => b.lastActivityAt.localeCompare(a.lastActivityAt));
@@ -563,7 +666,7 @@ export class Indexer extends EventEmitter {
       errors: st.errors,
       userPrompts: st.userPrompts,
       lastContextTokens: st.lastContextTokens,
-      sourcePath: e.path,
+      sourcePath: e.path || undefined,
     };
     if (e.harness === 'claude') {
       if (st.kind === 'subagent') {
@@ -596,6 +699,16 @@ export class Indexer extends EventEmitter {
       }
       if (typeof st.nativeCostUsd === 'number')
         s.nativeCost = { usd: st.nativeCostUsd, provenance: 'native', note: 'Claude cost-state totalCostUSD (cumulative, written periodically; may lag)' };
+    } else if (e.harness === 'antigravity') {
+      const meta = this.antigravityRows.get(st.id);
+      s.project = meta?.workspace ?? s.project;
+      s.title = meta?.title ?? s.title;
+      s.parentId = meta?.parentId?.toLowerCase() ?? s.parentId;
+      s.depth = meta?.depth || (s.parentId ? 1 : 0);
+      s.agentNickname = meta?.agentName ?? st.agentNickname;
+      const modified = Math.max(meta?.modifiedAt ?? 0, st.lastActivityAt ?? 0);
+      if (modified) s.lastActivityAt = new Date(modified).toISOString();
+      else if (meta?.viewedAt) s.lastActivityAt = new Date(meta.viewedAt).toISOString();
     } else {
       const row = this.codexThreads.get(st.id);
       s.title = this.codexNames.get(st.id) ?? row?.title ?? row?.name ?? st.title;
@@ -636,11 +749,13 @@ export class Indexer extends EventEmitter {
   collectorStatus(): CollectorStatus[] {
     let claudeFiles = 0;
     let codexFiles = 0;
+    let antigravityFiles = 0;
     let undecodable = 0;
     let partial = 0;
     let skipped = 0;
     for (const e of this.entries.values()) {
       if (e.harness === 'claude') claudeFiles++;
+      else if (e.harness === 'antigravity') antigravityFiles++;
       else {
         codexFiles++;
         if (e.zst?.status === 'undecodable') undecodable++;
@@ -667,6 +782,10 @@ export class Indexer extends EventEmitter {
           ...(partial ? [`${partial} .jsonl.zst file(s) partially decoded (prefix salvaged)`] : []),
         ],
       },
+      { source: 'antigravity', ok: this.errors.antigravity === 0 && !this.antigravityDbError,
+        filesIndexed: antigravityFiles, errors: this.errors.antigravity + Number(!!this.antigravityDbError), lastScan: this.lastScan,
+        lastError: this.lastError.antigravity ?? this.antigravityDbError,
+        notes: [`Process: ${antigravityProcessRunning(this.procs) ?? 'unknown'}`, `${this.antigravityPresence.size} open presence record(s)`] },
       { source: 'thaliris', ok: !!th && th.errors.length === 0, filesIndexed: th?.filesRead ?? 0, errors: th?.errors.length ?? 0, lastScan: th?.lastScan, lastError: th?.errors[0] },
       {
         source: 'processes',

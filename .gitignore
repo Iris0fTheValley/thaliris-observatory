@@ -9,3 +9,15 @@ coverage/
 .observatory-data/
 # never commit real transcripts or secrets
 auth.json
+# thaliris:begin
+.context/backups/
+.context/recovery/
+.context/state.json
+.context/tasks/
+.context/context.lock
+# thaliris:end
+# thaliris-codex:begin
+.context/audit/
+# thaliris-codex:end
+
+release/

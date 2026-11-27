@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 
 export interface ReadResult {
   /** Byte offset just after the last complete line consumed. A trailing partial line is NOT consumed. */
@@ -16,12 +17,12 @@ const CHUNK = 4 * 1024 * 1024;
  * `onLine` may return a promise-free 'stop' to abort early.
  */
 export async function readAppendedLines(
-  file: string,
+  file: string | FileHandle,
   offset: number,
   onLine: (line: string, lineStart: number) => void,
   opts: { yieldEveryBytes?: number; maxBytes?: number } = {},
 ): Promise<ReadResult> {
-  const fh = await fs.promises.open(file, 'r');
+  const fh = typeof file === 'string' ? await fs.promises.open(file, 'r') : file;
   try {
     const stat = await fh.stat();
     const end = opts.maxBytes ? Math.min(stat.size, offset + opts.maxBytes) : stat.size;
@@ -64,7 +65,7 @@ export async function readAppendedLines(
     }
     return { offset: consumed, lines, bytes: consumed - offset };
   } finally {
-    await fh.close();
+    if (typeof file === 'string') await fh.close();
   }
 }
 

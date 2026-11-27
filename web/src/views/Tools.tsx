@@ -29,7 +29,7 @@ export function ToolsView() {
       title="工具调用"
       actions={
         <div className="row">
-          <Seg value={h} onChange={setH} options={[{ v: 'all', l: '全部' }, { v: 'claude', l: 'Claude' }, { v: 'codex', l: 'Codex' }]} label="harness" />
+          <Seg value={h} onChange={setH} options={[{ v: 'all', l: '全部' }, { v: 'claude', l: 'Claude' }, { v: 'codex', l: 'Codex' }, { v: 'antigravity', l: 'Antigravity' }]} label="harness" />
           <Seg value={range} onChange={setRange} options={[{ v: '24h', l: '24h' }, { v: '7d', l: '7 天' }, { v: '30d', l: '30 天' }]} label="范围" />
         </div>
       }

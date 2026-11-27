@@ -5,7 +5,7 @@ import { normRole } from './format.ts';
 export const SLOTS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)', 'var(--s7)', 'var(--s8)'];
 export const OTHER = 'var(--s-other)';
 
-export const HARNESS_COLOR: Record<Harness, string> = { codex: 'var(--s1)', claude: 'var(--s2)' };
+export const HARNESS_COLOR: Record<Harness, string> = { codex: 'var(--s1)', claude: 'var(--s2)', antigravity: 'var(--harness-antigravity)' };
 
 export const SEGMENTS: { kind: ContextSegmentKind; label: string; color: string }[] = [
   { kind: 'system_and_tools', label: '系统提示与工具定义', color: 'var(--s1)' },

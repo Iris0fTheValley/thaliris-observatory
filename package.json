@@ -4,8 +4,13 @@
   "private": true,
   "description": "Local multi-harness visual controller and observability for Claude Code, Codex and Thaliris ledgers",
   "type": "module",
-  "engines": { "node": ">=24" },
-  "workspaces": ["server", "web"],
+  "engines": {
+    "node": ">=24"
+  },
+  "workspaces": [
+    "server",
+    "web"
+  ],
   "scripts": {
     "start": "node scripts/start.mjs",
     "launch": "node scripts/launch.mjs",
@@ -14,7 +19,21 @@
     "server": "npm run start -w server",
     "test": "npm test -w server && npm run typecheck -w web --if-present",
     "typecheck": "npm run typecheck -w server",
-    "update-prices": "node scripts/update-prices.mjs"
+    "update-prices": "node scripts/update-prices.mjs",
+    "desktop": "electron .",
+    "desktop:static": "npm run build -w web && electron . --static",
+    "dist": "npm run build -w web && electron-builder --config electron-builder.json",
+    "dev:open": "node scripts/dev-launch.mjs",
+    "start:windows": "node scripts/launch.mjs",
+    "dev:electron": "node scripts/electron-dev.mjs"
   },
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "devDependencies": {
+    "electron": "^45.2.1",
+    "electron-builder": "^26.18.0"
+  },
+  "main": "electron/main.cjs",
+  "dependencies": {
+    "jsonc-parser": "3.3.1"
+  }
 }

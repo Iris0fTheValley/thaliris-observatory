@@ -18,17 +18,17 @@ export interface ProcSnapshot {
 
 const PS_SCRIPT =
   "$ErrorActionPreference='Stop'; " +
-  "Get-CimInstance Win32_Process -Filter \"Name like 'claude%' or Name like 'codex%' or Name like 'ChatGPT%'\" | " +
+  "Get-CimInstance Win32_Process -Filter \"Name like 'claude%' or Name like 'codex%' or Name like 'ChatGPT%' or Name like 'antigravity%' or Name like 'language[_]server%'\" | " +
   "ForEach-Object { [pscustomobject]@{ pid=$_.ProcessId; ppid=$_.ParentProcessId; name=$_.Name; start=[string]$_.CreationDate.ToFileTimeUtc() } } | " +
   'ConvertTo-Json -Compress';
 
-export function snapshotProcesses(timeoutMs = 15000): Promise<ProcSnapshot> {
+export function snapshotProcesses(timeoutMs = 15000, signal?: AbortSignal): Promise<ProcSnapshot> {
   if (process.platform !== 'win32') return Promise.resolve({ at: Date.now(), ok: false, procs: new Map(), error: 'process snapshot only implemented on Windows; using pid liveness' });
   return new Promise((resolve) => {
     execFile(
       'powershell.exe',
       ['-NoProfile', '-NonInteractive', '-Command', PS_SCRIPT],
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      { timeout: timeoutMs, signal, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout) => {
         const procs = new Map<number, ProcInfo>();
         if (err) return resolve({ at: Date.now(), ok: false, procs, error: String(err.message ?? err).slice(0, 200) });
@@ -77,4 +77,9 @@ export function codexProcessRunning(snap: ProcSnapshot | undefined): boolean | u
   if (!snap?.ok) return undefined;
   for (const p of snap.procs.values()) if (/^codex/i.test(p.name)) return true;
   return false;
+}
+
+export function antigravityProcessRunning(snap: ProcSnapshot | undefined): boolean | undefined {
+  if (!snap?.ok) return undefined;
+  return Array.from(snap.procs.values()).some(p => /^(?:antigravity|language_server)/i.test(p.name));
 }

@@ -104,3 +104,13 @@ docs/
 Cost figures are estimates from a vendored snapshot of LiteLLM's
 `model_prices_and_context_window.json` (MIT, see the source URL and fetch date inside
 `server/src/model/prices.json`).
+
+## 启动入口
+
+- **Windows 一键启动（生产入口）**：双击 `Observatory.cmd`，必要时会构建最新的 `web/dist`，然后启动本地 server 并打开浏览器。
+- **热修复开发入口（不构建）**：双击 `Observatory-Dev.cmd`，或运行 `npm run dev:open`。它直接启动 Node 24 server watch + Vite HMR，源码保存后浏览器自动更新，不会触发 `web/dist` 构建。
+- **Electron 桌面开发**：运行 `npm run desktop`；Windows 安装包使用 `npm run dist`。
+# 许愿层接入
+
+Claude / Antigravity 可通过同一个薄 MCP 连接 Observatory 中持久绑定的 Codex Controller，并按需请求无主线程历史的只读独立检查。安装、工具与真实验收见 [许愿工作流](docs/wish-workflow.md)。
+

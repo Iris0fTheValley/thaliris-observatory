@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link } from 'wouter';
 import type { Cost, Harness, UsagePoint } from '../lib/api.ts';
 import { useUsage } from '../lib/api.ts';
-import { baseName, compact, int, sessionName, usd } from '../lib/format.ts';
+import { baseName, compact, HARNESS_LABEL, int, sessionName, usd } from '../lib/format.ts';
 import { HARNESS_COLOR, TOKEN_TYPES } from '../lib/colors.ts';
 import { useLocal } from '../lib/store.ts';
 import { Shell } from '../components/Shell.tsx';
@@ -14,6 +14,7 @@ import { sessionHref } from '../components/domain.tsx';
 type Metric = 'total' | 'nocache' | 'cost' | 'requests';
 type Split = 'harness' | 'type';
 const RANGE_DAYS: Record<string, number> = { '24h': 1, '7d': 7, '30d': 30, '90d': 90 };
+const HARNESSES = ['claude', 'codex', 'antigravity'] as const;
 
 const p2 = (n: number) => String(n).padStart(2, '0');
 function bucketKeys(range: string, hourly: boolean): string[] {
@@ -59,6 +60,7 @@ export function UsageView() {
   const gb = hourly ? 'hour' : 'day';
   const cl = useUsage(range, gb, 'claude');
   const cx = useUsage(range, gb, 'codex');
+  const ag = useUsage(range, gb, 'antigravity');
   const all = useUsage(range, gb);
   const byHarness = useUsage(range, 'harness');
   const keys = useMemo(() => bucketKeys(range, hourly), [range, hourly]);
@@ -68,6 +70,7 @@ export function UsageView() {
   const data: ColumnDatum[] = useMemo(() => {
     const ci = new Map((cl.data ?? []).map((p) => [p.key, p]));
     const xi = new Map((cx.data ?? []).map((p) => [p.key, p]));
+    const gi = new Map((ag.data ?? []).map((p) => [p.key, p]));
     const ai = new Map((all.data ?? []).map((p) => [p.key, p]));
     return keys.map((k) => ({
       key: k,
@@ -75,17 +78,17 @@ export function UsageView() {
       title: hourly ? `${k.slice(0, 10)} ${k.slice(11)}` : k,
       values:
         effSplit === 'harness'
-          ? { claude: metricOf(ci.get(k), metric), codex: metricOf(xi.get(k), metric) }
+          ? { claude: metricOf(ci.get(k), metric), codex: metricOf(xi.get(k), metric), antigravity: metricOf(gi.get(k), metric) }
           : Object.fromEntries(TOKEN_TYPES.filter((t) => metric === 'total' || t.key !== 'cacheRead').map((t) => [t.key, ai.get(k)?.usage[t.key] ?? 0])),
     }));
-  }, [cl.data, cx.data, all.data, keys, hourly, metric, effSplit]);
+  }, [cl.data, cx.data, ag.data, all.data, keys, hourly, metric, effSplit]);
 
   const series =
     effSplit === 'harness'
-      ? (['claude', 'codex'] as Harness[]).map((h) => ({ key: h, label: h === 'claude' ? 'Claude Code' : 'Codex', color: HARNESS_COLOR[h] }))
+      ? HARNESSES.map((h) => ({ key: h, label: HARNESS_LABEL[h], color: HARNESS_COLOR[h] }))
       : TOKEN_TYPES.filter((t) => metric === 'total' || t.key !== 'cacheRead').map((t) => ({ key: t.key, label: t.label, color: t.color }));
-  const err = cl.error ?? cx.error ?? all.error;
-  const loading = !cl.data || !cx.data || !all.data;
+  const err = cl.error ?? cx.error ?? ag.error ?? all.error;
+  const loading = !cl.data || !cx.data || !ag.data || !all.data;
   const tot = (h: Harness) => byHarness.data?.find((p) => p.key === h);
 
   return (
@@ -97,7 +100,7 @@ export function UsageView() {
       <div className="stack">
         <Card flush>
           <div className="stat-strip">
-            {(['claude', 'codex'] as Harness[]).map((h) => {
+            {HARNESSES.map((h) => {
               const p = tot(h);
               return (
                 <Stat
