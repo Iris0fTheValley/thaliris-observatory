@@ -1,8 +1,9 @@
+import { DEFAULT_LOOPBACK_HOST, resolveObservatoryHome } from '../shared/defaults.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
+const connectionUrl = /^http:\/\/([^:/?#]+):\d{1,5}\/?$/;
 const usage = 'Usage: node scripts/wish-chat.mjs send|switch KIND|history|open [--workspace PATH] [--session NAME] [--event-id UUID]\nSend and switch read the message from stdin.';
 
 async function main([action, ...args]) {
@@ -20,9 +21,9 @@ async function main([action, ...args]) {
   if (!send && options.has('--event-id')) throw new Error(usage);
   const workspace = path.resolve(options.get('--workspace') ?? process.cwd());
   const session = options.get('--session') ?? 'main';
-  const home = path.resolve(process.env.OBSERVATORY_HOME ?? path.join(os.homedir(), '.thaliris-observatory'));
+  const home = resolveObservatoryHome();
   const connection = JSON.parse(fs.readFileSync(path.join(home, 'wish-connection.json'), 'utf8'));
-  if (typeof connection.url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d{1,5}\/?$/.test(connection.url) ||
+  if (typeof connection.url !== 'string' || connectionUrl.exec(connection.url)?.[1] !== DEFAULT_LOOPBACK_HOST ||
       typeof connection.token !== 'string' || !connection.token || /[\r\n]/.test(connection.token)) {
     throw new Error('The Observatory connection file must specify numeric loopback and a local token');
   }

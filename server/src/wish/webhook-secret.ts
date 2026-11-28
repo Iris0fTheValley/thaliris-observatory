@@ -1,3 +1,4 @@
+import { resolveObservatoryHome } from '../../../shared/defaults.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,7 +22,7 @@ export function readLocalObject(file: string) {
   } catch { return undefined; }
 }
 
-export function resolveWebhookSecret(home = process.env.OBSERVATORY_HOME ?? path.join(os.homedir(), '.thaliris-observatory'), manifest = managedManifestPath()): string | undefined {
+export function resolveWebhookSecret(home = resolveObservatoryHome(), manifest = managedManifestPath()): string | undefined {
   const value = (v: unknown) => typeof v === 'string' && v.trim() ? v : undefined;
   return value(process.env.WISH_WAKE_WEBHOOK_SECRET) ??
     value(readLocalObject(path.join(home, 'wish-secrets.json'))?.wish_wake_webhook_secret) ??

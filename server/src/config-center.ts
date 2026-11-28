@@ -1,3 +1,4 @@
+import { DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL, DEFAULT_WISH_LOOP, DEFAULT_SIDECAR_URL, DEFAULT_VITE_ORIGIN } from '../../shared/defaults.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,8 +23,8 @@ const repo = fileURLToPath(new URL('../../', import.meta.url));
 const script = path.join(repo, 'scripts', 'setup-wish.mjs');
 const labels = { wishRules: '许愿层规则', dsSentinel: '只读哨兵', coldSummary: '会话状态摘要', wakeReport: '唤醒汇报' };
 const loopBounds: Record<string, [number, number, number]> = {
-  cadence_steps: [10, 1, 10000], batch_ms: [8000, 1000, 30000], cross_module_files: [5, 2, 10000],
-  stalled_tools: [12, 2, 10000], max_rework: [3, 0, 1000], max_wakes: [3, 1, 1000], max_packet_bytes: [24576, 4096, 65536],
+  cadence_steps: [DEFAULT_WISH_LOOP.cadenceSteps, 1, 10000], batch_ms: [DEFAULT_WISH_LOOP.batchMs, 1000, 30000], cross_module_files: [DEFAULT_WISH_LOOP.crossModuleFiles, 2, 10000],
+  stalled_tools: [DEFAULT_WISH_LOOP.stalledTools, 2, 10000], max_rework: [DEFAULT_WISH_LOOP.maxRework, 0, 1000], max_wakes: [DEFAULT_WISH_LOOP.maxWakes, 1, 1000], max_packet_bytes: [DEFAULT_WISH_LOOP.maxPacketBytes, 4096, 65536],
 };
 const providerFields = ['ds_base_url', 'ds_model', 'ds_reasoning_effort', 'ds_max_tokens', 'ds_timeout_ms', 'apiKey', 'clearApiKey'];
 const wakeModes = ['notify_only', 'webhook', 'command', 'last_dispatcher', 'relay'];
@@ -66,9 +67,9 @@ function provider(rt: Runtime) {
   const key = localKey(rt.home);
   const configured = typeof key === 'string' && key.trim().length > 0;
   return {
-    ds_base_url: config?.ds_base_url ?? 'https://api.deepseek.com', ds_model: config?.ds_model ?? 'deepseek-flash',
-    ds_reasoning_effort: config?.ds_reasoning_effort ?? 'disabled', ds_timeout_ms: config?.ds_timeout_ms ?? 5000,
-    ds_max_tokens: config?.ds_max_tokens ?? (!config?.ds_reasoning_effort || config.ds_reasoning_effort === 'disabled' ? 384 : 2048),
+    ds_base_url: config?.ds_base_url ?? DEFAULT_DEEPSEEK_BASE_URL, ds_model: config?.ds_model ?? DEFAULT_DEEPSEEK_MODEL,
+    ds_reasoning_effort: config?.ds_reasoning_effort ?? 'disabled', ds_timeout_ms: config?.ds_timeout_ms ?? DEFAULT_WISH_LOOP.dsTimeoutMs,
+    ds_max_tokens: config?.ds_max_tokens ?? (!config?.ds_reasoning_effort || config.ds_reasoning_effort === 'disabled' ? DEFAULT_WISH_LOOP.dsMaxTokensDisabled : DEFAULT_WISH_LOOP.dsMaxTokensReasoning),
     apiKey: { configured, source: configured ? (process.env.DEEPSEEK_API_KEY?.trim() ? 'env' : 'file') : 'none',
       masked: configured ? '••••••••' : null, secretsPath: pathsFor(rt).secrets },
   };
@@ -84,9 +85,9 @@ function wakeRelay(rt: Runtime) {
   const wake = c.wish_loop?.wake;
   const relay = c.wish_relay;
   return { webhookSecretConfigured: !!resolveWebhookSecret(rt.home), wake: { mode: wake?.mode ?? 'last_dispatcher' }, fallback_order: wake?.fallback_order ?? [],
-    antigravity_url: relay?.antigravity_url ?? (wake?.targets?.antigravity?.mode === 'webhook' ? wake.targets.antigravity.url : 'http://127.0.0.1:8123/wish'),
+    antigravity_url: relay?.antigravity_url ?? (wake?.targets?.antigravity?.mode === 'webhook' ? wake.targets.antigravity.url : DEFAULT_SIDECAR_URL),
     dsh_url: relay?.dsh_url ?? (wake?.targets?.dsh?.mode === 'webhook' ? wake.targets.dsh.url : ''), claude_executable: relay?.claude_executable ?? c.claudeCommand[0],
-    timeout_ms: relay?.timeout_ms ?? 125000, desktop_notifications_enabled: c.desktop_notifications_enabled !== false };
+    timeout_ms: relay?.timeout_ms ?? DEFAULT_WISH_LOOP.relayTimeoutMs, desktop_notifications_enabled: c.desktop_notifications_enabled !== false };
 }
 function managedFile(key: string, file: string) {
   let backups: string[] = [];
@@ -163,7 +164,7 @@ export class ConfigCenter {
       wakeRelay: { ...wakeRelay(rt), ...meta('hot', files.config), sidecarProbe: '/api/config/probe-sidecar' },
       environment: { ...meta('external', rt.home), thalirisWorkspaces: c.thalirisWorkspaces, managedFiles,
         diagnostics: { node: process.version, home: rt.home, codexExecutable: c.codexCommand[0], ...this.diagnostic() },
-        frontendMode: mode, devOrigin: mode === 'vite-hmr' ? (process.env.OBSERVATORY_DEV_ORIGIN || 'http://127.0.0.1:5173') : null,
+        frontendMode: mode, devOrigin: mode === 'vite-hmr' ? (process.env.OBSERVATORY_DEV_ORIGIN || DEFAULT_VITE_ORIGIN) : null,
         shortcuts: await shortcuts() },
     };
   }
@@ -276,7 +277,7 @@ export class ConfigCenter {
     try {
       const endpoint = completionEndpoint(candidate.ds_base_url);
       if (!endpoint) return { ok: false, model, latencyMs: elapsed(), error: 'invalid_endpoint' };
-      const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(bounded(candidate.ds_timeout_ms, 5000, 1, 30000)),
+      const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(bounded(candidate.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000)),
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, max_tokens: 1, ...(candidate.ds_reasoning_effort === 'disabled' ? { thinking: { type: 'disabled' } } : { reasoning_effort: candidate.ds_reasoning_effort }),
           messages: [{ role: 'user', content: 'ping' }] }) });

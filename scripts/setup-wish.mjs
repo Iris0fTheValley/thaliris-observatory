@@ -1,3 +1,4 @@
+import { resolveObservatoryHome } from '../shared/defaults.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -86,7 +87,7 @@ export function configureWishRules(text, file, rules = defaultWishRules) {
 
 function setup(rulesOnly) {
   const home = os.homedir();
-  const observatoryHome = process.env.OBSERVATORY_HOME ?? path.join(home, '.thaliris-observatory');
+  const observatoryHome = resolveObservatoryHome();
   const rules = readPrompt(observatoryHome, 'wishRules');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const backups = [];

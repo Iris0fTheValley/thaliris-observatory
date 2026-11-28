@@ -23,7 +23,7 @@ const gitScope = ['.', ...[...privateNames, ...privatePaths].flatMap((name) => [
 const denied = () => new Error('Credential, history, internal Git or unsafe path outside audit transport');
 
 export const inspectionTool = {
-  type: 'function', name: 'wish_read',
+  type: 'function', name: 'readonly_inspect',
   description: 'Inspect existing local evidence read-only. Read/list accept workspace-relative or absolute paths, including external reports, specifications, acceptance evidence and safe links. Read returns numbered text and SHA256 (10 MiB/file, 128000 source characters/page). Git operations are workspace-scoped: git_diff shows tracked changes and git_status includes untracked files. task_status/task_get use exact task IDs. native_facts reports launch policy; bootstrap_receipt returns verified native bootstrap results. Credential, private-key, chat-history and internal Git paths are restricted. No shell commands or writes.',
   inputSchema: { type: 'object', additionalProperties: false, required: ['operation'], properties: { operation: { type: 'string', enum: ['read', 'list', 'git_diff', 'git_status', 'task_status', 'task_get', 'native_facts', 'bootstrap_receipt'] }, path: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: maxPage }, task_id: { type: 'string' }, id: { type: 'string' } } },
 };

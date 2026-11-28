@@ -1,3 +1,4 @@
+import { DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL, DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
 import fs from 'node:fs';
 import { readPrompt } from './prompts.ts';
 import { isIP } from 'node:net';
@@ -29,7 +30,7 @@ export interface EvaluationInput {
   trajectory_rollup?: TrajectoryRollup;
 }
 
-export const evaluationPacketBytes = 24_576;
+export const evaluationPacketBytes = DEFAULT_WISH_LOOP.maxPacketBytes;
 class EvaluationPacketOverflow extends Error {}
 
 export function inlineAndSpill(input: EvaluationInput, body: (packet: string) => string = (packet) => packet, maxBytes = evaluationPacketBytes) {
@@ -104,7 +105,7 @@ function unavailable(code: SentinelErrorCode, reason: string = code): SentinelFa
 }
 
 export function completionEndpoint(base: unknown): string | undefined {
-  if (base === undefined) base = 'https://api.deepseek.com';
+  if (base === undefined) base = DEFAULT_DEEPSEEK_BASE_URL;
   if (typeof base !== 'string' || /[\s\u0000-\u001f\u007f]/u.test(base)) return;
   // Check the raw authority before URL parsing can normalize ambiguous hosts or separators.
   const authority = /^https:\/\/([a-z0-9.-]+)(?::443)?(?:\/[^?#\\]*)?$/i.exec(base);
@@ -148,7 +149,7 @@ export class WishEvaluator {
   updateConfig(config: Config['wish_loop']) { this.config = config; }
 
   async evaluate(input: EvaluationInput): Promise<Evaluation> {
-    const timeout = AbortSignal.timeout(bounded(this.config?.ds_timeout_ms, 5000, 1, 30000));
+    const timeout = AbortSignal.timeout(bounded(this.config?.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000));
     let phase: SentinelErrorCode = 'invalid_config';
     try {
       const endpoint = completionEndpoint(this.config?.ds_base_url);
@@ -157,11 +158,11 @@ export class WishEvaluator {
         return unavailable('invalid_config');
       }
       const reasoning = effort === 'disabled' ? { thinking: { type: 'disabled' } } : { reasoning_effort: effort };
-      const maxTokens = bounded(this.config?.ds_max_tokens, effort === 'disabled' ? 384 : 2048, 1, 8192);
+      const maxTokens = bounded(this.config?.ds_max_tokens, effort === 'disabled' ? DEFAULT_WISH_LOOP.dsMaxTokensDisabled : DEFAULT_WISH_LOOP.dsMaxTokensReasoning, 1, 8192);
       const instruction = readPrompt(this.home, 'dsSentinel') + (input.terminal ?
         '\nThis Controller turn is complete. Choose AUDIT or WAKE_WISH from the goal, acceptance, final reply and observed work.' : '');
       const body = (packet: string) => JSON.stringify({
-        model: this.config?.ds_model ?? 'deepseek-flash',
+        model: this.config?.ds_model ?? DEFAULT_DEEPSEEK_MODEL,
         ...reasoning, max_tokens: maxTokens, response_format: { type: 'json_object' },
         messages: [{ role: 'system', content: instruction }, { role: 'user', content: packet }],
       });

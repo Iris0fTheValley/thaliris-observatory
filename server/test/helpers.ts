@@ -279,5 +279,5 @@ export function buildWorld(overrides: Partial<Config> = {}): World {
 }
 
 export function rmrf(p: string) {
-  fs.rmSync(p, { recursive: true, force: true });
+  fs.rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

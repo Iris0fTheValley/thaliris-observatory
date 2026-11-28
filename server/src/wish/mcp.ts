@@ -1,5 +1,5 @@
+import { DEFAULT_LOOPBACK_HOST, resolveObservatoryHome } from '../../../shared/defaults.mjs';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -9,14 +9,14 @@ import { readPrompt } from './prompts.ts';
 import { mcpCallMetadata } from './dispatcher.ts';
 
 // Stateless stdio adapters in both frontends connect to ONE Observatory owner.
-const home = process.env.OBSERVATORY_HOME ?? path.join(os.homedir(), '.thaliris-observatory');
+const home = resolveObservatoryHome();
 const server = new Server({ name: 'thaliris-wish', version: '1.0.0' }, { capabilities: { tools: {} }, instructions: readPrompt(home, 'wishRules') });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: wishTools }));
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
   try {
     const connection = JSON.parse(fs.readFileSync(path.join(home, 'wish-connection.json'), 'utf8'));
     const url = new URL(connection.url);
-    if (url.hostname !== '127.0.0.1' || url.protocol !== 'http:') throw new Error('Invalid local Observatory endpoint');
+    if (url.hostname !== DEFAULT_LOOPBACK_HOST || url.protocol !== 'http:') throw new Error('Invalid local Observatory endpoint');
     // No retry: transport ambiguity must never become duplicate work.
     const call_metadata = params.name === 'wish_bind' || params.name === 'wish_send' ? mcpCallMetadata(server.getClientVersion(), process.env) : undefined;
     const response = await fetch(new URL('/api/wish/call', url), { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', 'X-Observatory-Token': connection.token }, body: JSON.stringify({ name: params.name, arguments: params.arguments ?? {}, call_metadata }), signal: AbortSignal.timeout(65_000) });

@@ -3,6 +3,7 @@
 // - Plain .jsonl files are tailed by byte offset: only appended bytes are parsed after the first pass.
 // - .jsonl.zst files are decoded whole (they are finished rollouts) and cached by size+mtime.
 // - All state lives in OBSERVATORY_HOME/cache; source directories are only read.
+import { DEFAULT_SESSION_WINDOWS } from '../../../shared/defaults.mjs';
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -26,9 +27,7 @@ import type { FileEntry, SessionState } from './types.ts';
 
 type Source = { harness: 'claude'; f: ClaudeFile } | { harness: 'codex'; f: CodexFile } | { harness: 'antigravity'; f: AntigravityFile };
 
-const LIVE_WINDOW_MS = 2 * 60e3;
 const LEDGER_DIR = '.' + 'context';
-const IDLE_WINDOW_MS = 30 * 60e3;
 const fileIdentity = (stat: fs.Stats) => `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
 
 function transcriptAnchors(fd: number, offset: number): string {
@@ -603,20 +602,20 @@ export class Indexer extends EventEmitter {
             return { status: reg.status === 'busy' ? 'live' : 'idle', source: 'claude sessions registry' };
           return { status: 'ended', source: 'claude sessions registry (process gone)' };
         }
-        return age < LIVE_WINDOW_MS ? { status: 'live', source: 'file activity' } : { status: 'ended', source: 'no live registry entry' };
+        return age < DEFAULT_SESSION_WINDOWS.liveMs ? { status: 'live', source: 'file activity' } : { status: 'ended', source: 'no live registry entry' };
       }
       const meta = this.agentMeta(e);
       if (meta?.finished) return { status: 'ended', source: 'subagent meta finished' };
-      if (age < LIVE_WINDOW_MS) return { status: 'live', source: 'file activity' };
+      if (age < DEFAULT_SESSION_WINDOWS.liveMs) return { status: 'live', source: 'file activity' };
       if (st.lastStopReason === 'end_turn') return { status: 'ended', source: 'last stop_reason end_turn' };
-      return age < IDLE_WINDOW_MS ? { status: 'idle', source: 'file activity' } : { status: 'ended', source: 'inactive' };
+      return age < DEFAULT_SESSION_WINDOWS.idleMs ? { status: 'idle', source: 'file activity' } : { status: 'ended', source: 'inactive' };
     }
     const running = this.opts.noProcesses ? undefined : codexProcessRunning(this.procs);
     if (running === false) return { status: 'ended', source: 'no codex process running' };
     const open = Object.values(st.openTurns ?? {}).some((t) => now - t < 6 * 3600e3);
     if (open && age < 15 * 60e3) return { status: 'live', source: 'open turn' };
-    if (age < LIVE_WINDOW_MS) return { status: 'live', source: 'file activity' };
-    if (age < IDLE_WINDOW_MS) return { status: 'idle', source: 'file activity' };
+    if (age < DEFAULT_SESSION_WINDOWS.liveMs) return { status: 'live', source: 'file activity' };
+    if (age < DEFAULT_SESSION_WINDOWS.idleMs) return { status: 'idle', source: 'file activity' };
     return { status: 'ended', source: 'inactive' };
   }
 

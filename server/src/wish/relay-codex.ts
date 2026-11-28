@@ -1,6 +1,6 @@
 import { NativeError, recoveryReason, unsubscribeNativeThread } from './native.ts';
 import type { NativeClient } from './native.ts';
-import { relayPrompt } from './relay-drivers.ts';
+import { nativeRelayPrompt } from './relay-drivers.ts';
 import type { RelayDriver, RelayOutcome } from './relay.ts';
 import { identifyWorkspace, matchingWorkspace } from './workspace.ts';
 
@@ -122,7 +122,7 @@ export function independentCodexRelay(makeClient: () => NativeClient, timeout: (
         client.on('transportError', lost);
         try {
           submitting = true;
-          const started = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: relayPrompt(packet), text_elements: [] }] }, deadline);
+          const started = await client.request('turn/start', { threadId: id, input: [{ type: 'text', text: nativeRelayPrompt(packet), text_elements: [] }] }, deadline);
           accepted = true;
           turnId = started.turn?.id;
           if (!turnId || previous.has(turnId)) return { status: 'unknown', reason: 'codex_turn_identity_unconfirmed' };

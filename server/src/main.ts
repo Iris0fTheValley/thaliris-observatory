@@ -1,3 +1,4 @@
+import { DEFAULT_LOOPBACK_HOST } from '../../shared/defaults.mjs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { loadRuntime } from './config.ts';
@@ -108,10 +109,10 @@ try {
   const port = await app.listen();
   if (replacementChild) await send({ type: 'observatory:backend-ready', pid: process.pid, port });
   // The UI is served immediately; indexing proceeds progressively in the background.
-  console.log(`Thaliris Observatory listening on http://127.0.0.1:${port}`);
+  console.log(`Thaliris Observatory listening on http://${DEFAULT_LOOPBACK_HOST}:${port}`);
   console.log(`data dir: ${rt.home}`);
 } catch (e: any) {
-  console.error(`failed to listen on 127.0.0.1:${rt.config.port}: ${e?.message ?? e}`);
+  console.error(`failed to listen on ${DEFAULT_LOOPBACK_HOST}:${rt.config.port}: ${e?.message ?? e}`);
   process.exit(1);
 }
 

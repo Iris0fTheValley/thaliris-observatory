@@ -42,7 +42,7 @@ Other commands:
 ```sh
 npm test             # server typecheck + node:test suite (synthetic fixtures only) + web typecheck
 npm run build -w web # rebuild the UI into web/dist (npm start only builds it when dist is missing)
-npm run dev          # API server (watch) + Vite dev server on http://localhost:5173 (proxies /api)
+npm run dev          # API server (watch) + Vite dev server on http://127.0.0.1:5173 (proxies /api)
 npm run update-prices   # refresh the trimmed LiteLLM price snapshot used for cost estimates
 ```
 

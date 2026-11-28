@@ -1,5 +1,5 @@
+import { DEFAULT_OBSERVATORY_PORT, resolveObservatoryHome } from '../../shared/defaults.mjs';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './util/misc.ts';
 import type { CheckpointKind } from './wish/loop.ts';
@@ -38,6 +38,7 @@ export interface Config {
     checkpoint_kinds?: CheckpointKind[];
     batch_ms?: number;
     cadence_steps?: number;
+    /** Retained for existing configurations. Independent audits cannot be bypassed. */
     skip_cold_audit_on_internal_review?: boolean;
     cross_module_files?: number;
     stalled_tools?: number;
@@ -61,12 +62,12 @@ export interface Runtime {
 
 export function defaultConfig(): Config {
   return {
-    port: 7842,
+    port: DEFAULT_OBSERVATORY_PORT,
     claudeHome: '~/.claude',
     codexHome: '~/.codex',
     antigravityHome: '~/.gemini/antigravity',
     thalirisHome: '~/.thaliris',
-    thalirisWorkspaces: ['I:/AI PROJECT/Thaliris'],
+    thalirisWorkspaces: [],
     thalirisAutoDiscover: true,
     codexIncludeZst: true,
     maxCodexFileMB: 200,
@@ -86,7 +87,7 @@ function asArgv(v: unknown, fallback: string[]): string[] {
 
 /** Load (and create with defaults if absent) the app's own config. Only writes inside OBSERVATORY_HOME. */
 export function loadRuntime(overrides: Partial<Config> = {}, homeOverride?: string): Runtime {
-  const home = path.resolve(expandHome(homeOverride ?? process.env.OBSERVATORY_HOME ?? path.join(os.homedir(), '.thaliris-observatory')));
+  const home = resolveObservatoryHome(homeOverride);
   fs.mkdirSync(home, { recursive: true });
   const configPath = path.join(home, 'config.json');
   const def = defaultConfig();

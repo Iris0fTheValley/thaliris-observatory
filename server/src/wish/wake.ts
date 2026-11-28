@@ -1,3 +1,4 @@
+import { DEFAULT_LOOPBACK_HOST, DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
 import path from 'node:path';
@@ -115,7 +116,8 @@ function commandArgv(target: Extract<WakeTarget, { mode: 'command' }>, packet: W
 
 export function trustedLoopback(value: string) {
   const url = new URL(value);
-  if (!/^https?:\/\/(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:[/?#]|$)/i.test(value) || !['127.0.0.1', '[::1]'].includes(url.hostname) ||
+  const host = /^https?:\/\/([^:/?#]+|\[::1\])(?::[0-9]+)?(?:[/?#]|$)/i.exec(value)?.[1];
+  if (host !== url.hostname || ![DEFAULT_LOOPBACK_HOST, '[::1]'].includes(url.hostname) ||
       !['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) throw new Error('Wake webhook requires a numeric loopback endpoint');
   return url;
 }
@@ -155,7 +157,7 @@ export class WishWake {
     let result: Delivery;
     try {
       const body = JSON.stringify(packet);
-      const ms = bounded(this.config?.timeout_ms, 5000, 1, 30000);
+      const ms = bounded(this.config?.timeout_ms, DEFAULT_WISH_LOOP.wakeTimeoutMs, 1, 30000);
       if (mode === 'command') {
         const argv = this.config?.argv;
         if (!Array.isArray(argv) || !argv.length || !argv.every((arg) => typeof arg === 'string' && !arg.includes('\0')) || !path.isAbsolute(argv[0])) throw new Error('Invalid wake command');
@@ -216,7 +218,7 @@ export class WishWake {
   }
 
   private async attempt(target: Extract<WakeTarget, { mode: 'command' | 'webhook' }>, packet: WakePacket): Promise<TransportResult> {
-    const ms = bounded(target.timeout_ms ?? this.config?.timeout_ms, 5000, 1, 30000);
+    const ms = bounded(target.timeout_ms ?? this.config?.timeout_ms, DEFAULT_WISH_LOOP.wakeTimeoutMs, 1, 30000);
     const body = JSON.stringify(packet);
     try {
       if (target.mode === 'webhook') return await this.webhook(target.url, packet.event_id, body, ms);

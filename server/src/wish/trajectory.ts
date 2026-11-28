@@ -36,7 +36,6 @@ export interface TrajectoryState {
   seen_events?: string[];
   diff_file_digests?: Record<string, string>;
   last_diff_digest?: string;
-  cross_module_seen?: boolean;
   steps?: number;
 }
 

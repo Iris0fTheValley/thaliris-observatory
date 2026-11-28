@@ -27,7 +27,7 @@ function fixture(t: TestContext) {
   return { root, workspace, write, linkDir, read, list };
 }
 
-test('wish_read reads external reports, brain specs, JSONL acceptance evidence and cross-directory links', async (t) => {
+test('readonly_inspect reads external reports, brain specs, JSONL acceptance evidence and cross-directory links', async (t) => {
   const { root, workspace, write, linkDir, read, list } = fixture(t);
   t.mock.method(os, 'homedir', () => root);
   for (const [name, request] of [
@@ -46,7 +46,7 @@ test('wish_read reads external reports, brain specs, JSONL acceptance evidence a
   assert.equal((await read('reports/M2-verification.md')).path, fs.realpathSync.native(path.join(root, 'Temp/M2-verification.md')));
 });
 
-test('wish_read filters requested, resolved and intermediate restricted paths from reads and listings', async (t) => {
+test('readonly_inspect filters requested, resolved and intermediate restricted paths from reads and listings', async (t) => {
   const { root, workspace, write, linkDir, read, list } = fixture(t);
   const evidence = path.join(root, 'evidence');
   write(path.join(evidence, 'report.md'), 'public');
@@ -106,7 +106,7 @@ test('configured Claude projects stay private through local aliases and Git whil
   }
 });
 
-test('wish_read accepts public file symlinks and filters file aliases at both ends', async (t) => {
+test('readonly_inspect accepts public file symlinks and filters file aliases at both ends', async (t) => {
   const { root, workspace, write, read, list } = fixture(t);
   const report = write(path.join(root, 'report.md'), 'public proof');
   const sensitive = write(path.join(root, 'wish-connection.json'), 'synthetic connection');
@@ -126,7 +126,7 @@ test('wish_read accepts public file symlinks and filters file aliases at both en
   assert.deepEqual(await list('.'), ['proof.md']);
 });
 
-test('wish_read paginates 128000 source characters and enforces the 10 MiB file boundary', async (t) => {
+test('readonly_inspect paginates 128000 source characters and enforces the 10 MiB file boundary', async (t) => {
   const { root, write, read } = fixture(t);
   const limit = 128000;
   assert.equal(inspectionTool.inputSchema.properties.limit.maximum, limit);

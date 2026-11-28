@@ -1,11 +1,8 @@
-import { createHash } from 'node:crypto';
 import path from 'node:path';
-import type { AuditSnapshot } from './audit-snapshot.ts';
 import type { WishContract } from './bridge.ts';
 import { inspectWorkspace } from './inspect.ts';
 
 export type Rework = { kind: 'code' | 'test'; findings: { file: string; line: number; issue: string }[] };
-export type InternalReview = { agentId: string; role: string; evidence: string; snapshot: AuditSnapshot };
 
 function marker(text: string, prefix: string): any {
   const results = text.split(/\r?\n/).filter((line) => line.startsWith(prefix + ' '));
@@ -15,7 +12,6 @@ function marker(text: string, prefix: string): any {
 
 const humanDecision = /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*\*)?(?:blocked|waiting (?:for|on)|approval (?:needed|required)|requires (?:your|user) (?:input|approval|confirmation)|please (?:approve|confirm|decide)|等待(?:用户|批准|确认)|(?:需要|请)(?:用户)?(?:批准|确认|决定)|阻塞(?:原因|中|：|:))/iu;
 const inlineDecision = /\b(?:awaiting (?:your|user) (?:input|approval|confirmation)|waiting (?:on|for) (?:your|user) (?:input|approval|confirmation)|(?:need|require)s? your (?:input|approval|confirmation|decision)|please (?:approve|confirm)\b|blocked (?:on|by)|can you (?:confirm|approve))|等待(?:您|你|用户)(?:的)?(?:输入|批准|确认|决定)|(?:需要|请)(?:您|你|用户)(?:的)?(?:批准|确认|决定)/iu;
-const criticalWork = /\b(?:critical|security|breaking change|migration|cross.module|authorization|permissions?)\b|关键|安全|迁移|跨模块|授权|权限/iu;
 
 // A question appended to a delivery report does not make the whole report a question.
 export function reportOrDecisionOnly(text: string) {
@@ -25,31 +21,8 @@ export function reportOrDecisionOnly(text: string) {
     humanDecision.test(line) || inlineDecision.test(line) || /[?？]\s*$/u.test(line));
 }
 
-export function criticalAcceptance(contract: WishContract) {
-  return criticalWork.test([contract.goal, ...contract.acceptance].join('\n'));
-}
-
 export function visualAcceptance(contract: WishContract) {
   return /\b(?:visual|screenshot|pixel.perfect|UI screenshot)\b|视觉|截图|像素级|图像验收/iu.test(contract.acceptance.join('\n'));
-}
-
-export function internalReview(item: any, contract: WishContract, spawned: ReadonlySet<string>): InternalReview | undefined {
-  const children: [string, any][] = item.type === 'subAgentActivity' ? [[item.agentThreadId, item]] :
-    (Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.map((id: string) => [id, item.agentsStates?.[id]]) : []);
-  const contractHash = createHash('sha256').update(JSON.stringify([contract.goal, contract.acceptance])).digest('hex');
-  for (const [id, result] of children) {
-    if (typeof id !== 'string' || !spawned.has(id) || !result ||
-        item.type !== 'subAgentActivity' && result.status !== 'completed' || typeof result.message !== 'string') continue;
-    const data = marker(result.message, 'WISH_INTERNAL_REVIEW');
-    if (data?.agent_id === id && ['thaliris-reviewer', 'thaliris-verifier'].includes(data.role) && data.readonly === true &&
-        data.verdict === 'PASS' && data.contract_sha256 === contractHash &&
-        typeof data.evidence === 'string' && /^[^\r\n]{1,500}$/.test(data.evidence) &&
-        typeof data.git_head === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(data.git_head) &&
-        typeof data.worktree_fingerprint === 'string' && /^[a-f0-9]{64}$/.test(data.worktree_fingerprint)) {
-      return { agentId: id, role: data.role, evidence: data.evidence,
-        snapshot: { git_head: data.git_head, worktree_fingerprint: data.worktree_fingerprint } };
-    }
-  }
 }
 
 function eligibleLocation(file: unknown, line: unknown): file is string {
@@ -59,7 +32,7 @@ function eligibleLocation(file: unknown, line: unknown): file is string {
 }
 
 export async function classifyAuditFailure(workspace: string, excerpt: string): Promise<{ rework?: Rework; locations: string[] }> {
-  const data = marker(excerpt, 'WISH_REWORK');
+  const data = marker(excerpt, 'REWORK_FINDINGS');
   const locations = new Set<string>();
   for (const match of excerpt.matchAll(/(?:^|[\s\x60("'“])([\p{L}\d_.-]+(?:[\\/][\p{L}\d_. -]+)*\.[A-Za-z0-9]+):([1-9]\d*)/gmu)) {
     if (eligibleLocation(match[1], Number(match[2]))) locations.add(match[1] + ':' + match[2]);

@@ -2,12 +2,13 @@ const { app, BrowserWindow, clipboard, dialog, Notification } = require('electro
 const { spawn } = require('node:child_process');
 const { randomUUID, randomBytes } = require('node:crypto');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 const { setTimeout: delay } = require('node:timers/promises');
 
-const home = path.resolve(process.env.OBSERVATORY_HOME || path.join(os.homedir(), '.thaliris-observatory'));
+const { DEFAULT_LOOPBACK_HOST, DEFAULT_OBSERVATORY_PORT, DEFAULT_VITE_PORT, resolveObservatoryHome } = require('../shared/defaults.mjs');
+
+const home = resolveObservatoryHome(process.env.OBSERVATORY_HOME || undefined);
 const children = new Set();
 let notificationRequest;
 let notificationRetry;
@@ -17,13 +18,13 @@ let backend;
 const shownPendingNotices = new Set();
 let configuredPort;
 try { configuredPort = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8')).port; } catch { /* first run */ }
-const port = Number(process.env.OBSERVATORY_PORT || configuredPort || 7842);
-const url = `http://127.0.0.1:${port}/`;
+const port = Number(process.env.OBSERVATORY_PORT || configuredPort || DEFAULT_OBSERVATORY_PORT);
+const url = `http://${DEFAULT_LOOPBACK_HOST}:${port}/`;
 
 function devOrigin() {
   const explicit = process.env.OBSERVATORY_DEV_ORIGIN;
-  const dev = new URL(explicit || `http://127.0.0.1:${process.env.OBSERVATORY_VITE_PORT || 5173}`);
-  if (dev.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(dev.hostname) ||
+  const dev = new URL(explicit || `http://${DEFAULT_LOOPBACK_HOST}:${process.env.OBSERVATORY_VITE_PORT || DEFAULT_VITE_PORT}`);
+  if (dev.protocol !== 'http:' || ![DEFAULT_LOOPBACK_HOST, 'localhost'].includes(dev.hostname) ||
       dev.username || dev.password || dev.pathname !== '/' || dev.search || dev.hash || dev.port === '0' ||
       Number(dev.port || 80) === port) throw new Error('Vite 地址必须为使用独立端口的本地 HTTP 地址。');
   return dev;

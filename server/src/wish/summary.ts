@@ -1,3 +1,4 @@
+import { DEFAULT_DEEPSEEK_MODEL, DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
 import { createHash } from 'node:crypto';
 import type { WishBridge } from './bridge.ts';
 import { bounded, completionEndpoint, localKey } from './evaluator.ts';
@@ -67,9 +68,9 @@ export class WishSummary {
       const packet = { status: binding.status, released: binding.release?.state ?? null, attention: attention.map(a => a.type),
         latestAudit: binding.latestAudit?.verdict ?? null, auditFreshness: binding.latestAudit?.status ?? null,
         messages: binding.recentMessages.map(m => clip(m.text, 1600)), tools: tools.map(t => ({ ...t, name: clip(t.name, 240) })) };
-      const body = JSON.stringify({ model: config?.ds_model ?? 'deepseek-flash',
+      const body = JSON.stringify({ model: config?.ds_model ?? DEFAULT_DEEPSEEK_MODEL,
         ...(effort === 'disabled' ? { thinking: { type: 'disabled' } } : { reasoning_effort: effort }),
-        max_tokens: bounded(config?.ds_max_tokens, effort === 'disabled' ? 1536 : 2048, 1, 8192), response_format: { type: 'json_object' },
+        max_tokens: bounded(config?.ds_max_tokens, effort === 'disabled' ? DEFAULT_WISH_LOOP.summaryMaxTokensDisabled : DEFAULT_WISH_LOOP.dsMaxTokensReasoning, 1, 8192), response_format: { type: 'json_object' },
         messages: [{ role: 'system', content: readPrompt(rt.home, 'coldSummary') }, { role: 'user', content: JSON.stringify(packet) }] });
       if (body.includes(key)) return failed;
       const cacheKey = createHash('sha256').update(JSON.stringify([endpoint, key, workspace, session, binding.threadId, binding.runId, body])).digest('hex');
@@ -81,7 +82,7 @@ export class WishSummary {
       }
       const inFlight = this.pending.get(cacheKey);
       if (inFlight) return await inFlight;
-      const pending = requestSummary(this.fetcher, endpoint, key, body, bounded(config?.ds_timeout_ms, 5000, 1, 30000));
+      const pending = requestSummary(this.fetcher, endpoint, key, body, bounded(config?.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000));
       this.pending.set(cacheKey, pending);
       try {
         const result = await pending;
