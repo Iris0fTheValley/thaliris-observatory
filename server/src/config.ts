@@ -1,4 +1,4 @@
-import { DEFAULT_OBSERVATORY_PORT, DEFAULT_WISH_LOOP, resolveObservatoryHome } from '../../shared/defaults.mjs';
+import { DEFAULT_IDENTITY, DEFAULT_OBSERVATORY_PORT, DEFAULT_WISH_LOOP, resolveObservatoryHome } from '../../shared/defaults.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expandHome } from './util/misc.ts';
@@ -51,6 +51,10 @@ export interface Config {
   antigravityHome: string;
   thalirisHome: string;
   thalirisWorkspaces: string[];
+  thaliris_runner?: string;
+  identity_draft_max_bytes?: number;
+  identity_draft_timeout_ms?: number;
+  identity_cli_timeout_ms?: number;
   /** Also treat any ancestor of an indexed session cwd that holds a Thaliris task ledger as a workspace. */
   thalirisAutoDiscover: boolean;
   codexIncludeZst: boolean;
@@ -113,6 +117,10 @@ export function defaultConfig(): Config {
     antigravityHome: '~/.gemini/antigravity',
     thalirisHome: '~/.thaliris',
     thalirisWorkspaces: [],
+    thaliris_runner: DEFAULT_IDENTITY.thalirisRunner,
+    identity_draft_max_bytes: DEFAULT_IDENTITY.draftMaxBytes,
+    identity_draft_timeout_ms: DEFAULT_IDENTITY.draftTimeoutMs,
+    identity_cli_timeout_ms: DEFAULT_IDENTITY.cliTimeoutMs,
     thalirisAutoDiscover: true,
     codexIncludeZst: true,
     maxCodexFileMB: 200,

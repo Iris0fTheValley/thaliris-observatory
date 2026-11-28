@@ -1,5 +1,87 @@
 @import './workbench.css';
 
+.identity-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.identity-detail, .identity-directory { min-width: 0; }
+.identity-path-form, .identity-editor, .identity-detail-head, .identity-markdown { padding: 14px 16px; }
+.identity-path-form { display: grid; gap: 8px; border-bottom: 1px solid var(--line); }
+.identity-path-form .btn { justify-self: start; }
+.identity-projects { max-height: 65vh; overflow: auto; }
+.identity-projects a {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 3px 8px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+.identity-projects a:hover { background: var(--hover); }
+.identity-projects a[aria-current='page'] { background: var(--accent-wash); color: var(--accent-ink); }
+.identity-projects a > span, .identity-projects code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.identity-projects code { grid-column: 1 / -1; color: var(--ink-3); font-size: 11px; }
+.identity-projects small { color: var(--ink-2); }
+.identity-detail-head { display: grid; gap: 10px; border-bottom: 1px solid var(--line); }
+.identity-binding { color: var(--ink-2); overflow-wrap: anywhere; }
+.identity-binding span { color: var(--ink); font-family: var(--mono); }
+.identity-actions, .identity-anchors { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.identity-actions h2 { margin: 0; font-size: 17px; }
+.identity-detail-head .btn { margin-inline-start: auto; }
+.identity-anchors { color: var(--ink-2); }
+.identity-anchors code, .identity-markdown code {
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--ink);
+}
+.identity-editor fieldset { margin: 0; padding: 0; border: 0; min-width: 0; display: grid; gap: 12px; }
+.identity-editor .seg { justify-self: start; flex-wrap: wrap; }
+.identity-editor .field > span { color: var(--ink-2); }
+.identity-editor input, .identity-editor textarea, .identity-editor select, .identity-path-form input {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--panel-2);
+  color: var(--ink);
+  font: inherit;
+}
+.identity-editor textarea { resize: vertical; }
+.identity-editor .identity-source { font-family: var(--mono); line-height: 1.55; }
+.identity-models { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.identity-import { display: grid; gap: 8px; padding: 12px; border: 1px dashed var(--line-2); border-radius: var(--radius); }
+.identity-error { color: var(--crit-ink); overflow-wrap: anywhere; }
+.identity-success { margin: 12px 16px 0; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--good-wash); color: var(--good-ink); }
+.identity-markdown { color: var(--ink-2); line-height: 1.7; overflow-wrap: anywhere; }
+.identity-markdown :is(h2, h3, h4, h5, h6) { color: var(--ink); margin: 1em 0 0.45em; }
+.identity-markdown h2 { font-size: 20px; }
+.identity-markdown h3 { font-size: 16px; }
+.identity-markdown > :first-child { margin-top: 0; }
+.identity-markdown p { margin: 0 0 0.8em; }
+.identity-markdown ul, .identity-markdown ol { padding-inline-start: 24px; }
+.identity-markdown pre, .identity-markdown blockquote { padding: 8px 12px; margin: 0 0 0.8em; background: var(--panel-2); }
+.identity-markdown pre { overflow: auto; }
+.identity-markdown blockquote { white-space: pre-wrap; border-inline-start: 2px solid var(--line-2); }
+.identity-markdown hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
+.identity-pill { white-space: nowrap; }
+.identity-pill:hover { border-color: var(--accent); }
+@media (max-width: 900px) {
+  .identity-grid { grid-template-columns: 1fr; }
+  .identity-projects { max-height: 240px; }
+}
+@media (max-width: 520px) {
+  .identity-models { grid-template-columns: 1fr; }
+}
+
 /* Thaliris Observatory — visual language
    Mission-control: quiet chrome, loud data. One cool neutral ramp for surfaces, a fixed
    categorical order for series (validated reference palette), status colors reserved for state

@@ -140,6 +140,9 @@ export function connectEvents(): () => void {
       const prevPhase = live.get().progress?.phase;
       live.set((s) => ({ ...s, connected: true, lastEventAt: Date.now(), events: s.events + 1, progress: ev.type === 'index_progress' ? ev.progress : s.progress }));
       switch (ev.type) {
+        case 'identity_updated':
+          invalidate(['identities']);
+          break;
         case 'memory_updated':
           memoryNotices.set(s => s.items.some(item => item.id === ev.id) ? s : { items: [...s.items, ev] });
           break;

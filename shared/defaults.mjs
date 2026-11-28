@@ -28,6 +28,13 @@ export function defaultAntigravityExecutable() {
 
 export const DEFAULT_SESSION_WINDOWS = Object.freeze({ liveMs: 120_000, idleMs: 1_800_000, transcriptTailBytes: 4 * 1024 * 1024 });
 
+export const DEFAULT_IDENTITY = Object.freeze({
+  thalirisRunner: '~/.codex/thaliris-run.cmd',
+  draftMaxBytes: 256 * 1024,
+  draftTimeoutMs: 120_000,
+  cliTimeoutMs: 30_000,
+});
+
 export const DEFAULT_WISH_LOOP = Object.freeze({
   batchMs: 8_000,
   cadenceSteps: 10,

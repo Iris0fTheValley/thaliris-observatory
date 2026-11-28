@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Link } from 'wouter';
-import { openRelayDesktop, queryClient, releaseWish, setWishLoop, stopRun, useRelayHistory, useRuns, useSessionsWhere } from '../lib/api.ts';
+import { openRelayDesktop, queryClient, releaseWish, setWishLoop, stopRun, useIdentityDetail, useRelayHistory, useRuns, useSessionsWhere } from '../lib/api.ts';
 import type { SessionRow, WishTarget } from '../lib/api.ts';
 import { baseName, sessionName } from '../lib/format.ts';
 import { HarnessTag, Sens } from './ui.tsx';
@@ -16,6 +16,11 @@ function Action({label, children, reason, onClick}: {label: string; children: Re
 }
 
 export function WorkbenchFocus({row}: {row: FocusRow}) {
+  const identity = useIdentityDetail(row.workspace);
+  const version = identity.data?.version == null ? '' : `v${identity.data.version}`;
+  const identityLabel = identity.data?.state === 'ABSENT' ? '未建立（点击建立）' :
+    identity.data?.state === 'CURRENT' ? version :
+    identity.data ? `${version}（需核对）` : identity.isError ? '状态暂不可用' : '读取中…';
   const b = row.binding;
   const target: WishTarget | null = b ? { workspace: b.workspace, session: b.session } : null;
   const relay = useRelayHistory(b?.relayAvailable ? target : null);
@@ -70,6 +75,8 @@ export function WorkbenchFocus({row}: {row: FocusRow}) {
       </div>
       <div className="wb-identity"><HarnessTag h={row.host} /><span className="wb-divider" /><Sens title={row.workspace}>{baseName(row.workspace)}</Sens>
         <span className="wb-state"><i className={`sdot ${row.status}`} />{statusLabels[row.status]}</span>
+        {row.workspace && <Link className={`chip identity-pill ${identity.data?.state === 'CURRENT' ? 'good' : identity.data?.state === 'ABSENT' ? 'accent' : ''}`}
+          href={'/identities?workspace=' + encodeURIComponent(row.workspace)}>项目身份：{identityLabel}</Link>}
         {row.alerts.map(a => <span key={a.type} className={a.type === 'relay_failed' ? 'wb-result failed' : 'wb-result blocked'}>{attentionLabels[a.type]}</span>)}
       </div>
       <div className="wb-actions">

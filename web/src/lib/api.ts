@@ -5,6 +5,13 @@ import type {
   FlowGraph,
   Harness,
   Health,
+  IdentityAmendInput,
+  IdentityAmendResult,
+  IdentityCatalog,
+  IdentityDetail,
+  IdentityDraft,
+  IdentityDraftInput,
+  IdentityModelOptions,
   NavCounts,
   Overview,
   QuotaResponse,
@@ -204,6 +211,26 @@ export const useTools = (range: string, harness?: Harness) =>
   useQuery({ queryKey: ['tools', range, harness ?? 'all'], queryFn: ({ signal }) => get<ToolsResponse>(`/api/tools${qs({ range, harness })}`, signal), placeholderData: (p) => p });
 
 export const useTasks = () => useQuery({ queryKey: ['thaliris', 'list'], queryFn: ({ signal }) => get<ThalirisTaskSummary[]>('/api/thaliris/tasks', signal) });
+
+export const useIdentities = () => useQuery({
+  queryKey: ['identities', 'list'], queryFn: ({ signal }) => get<IdentityCatalog>('/api/identities', signal),
+});
+const identityDetailKey = (workspace: string) => ['identities', 'detail', workspace] as const;
+export const useIdentityDetail = (workspace: string) => useQuery({
+  queryKey: identityDetailKey(workspace),
+  queryFn: workspace ? ({ signal }) => get<IdentityDetail>(`/api/identities/detail${qs({ workspace })}`, signal) : skipToken,
+});
+export const useIdentityModels = () => useQuery({
+  queryKey: ['identities', 'models'], queryFn: ({ signal }) => get<IdentityModelOptions>('/api/identities/models', signal),
+});
+export const draftIdentity = (input: IdentityDraftInput) => post<IdentityDraft>('/api/identities/draft', input);
+export async function amendIdentity(input: IdentityAmendInput) {
+  const result = await post<IdentityAmendResult>('/api/identities/amend', input);
+  queryClient.setQueryData(identityDetailKey(input.workspace), result);
+  queryClient.setQueryData(identityDetailKey(result.workspace), result);
+  void queryClient.invalidateQueries({ queryKey: ['identities'] });
+  return result;
+}
 
 export const useTask = (id: string) =>
   useQuery({ queryKey: ['thaliris', 'task', id], queryFn: ({ signal }) => get<ThalirisTaskDetail>(`/api/thaliris/tasks/${encodeURIComponent(id)}`, signal) });

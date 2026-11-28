@@ -13,6 +13,12 @@ export const DEFAULT_ANTIGRAVITY_EXE_SEGMENTS: readonly string[];
 export function defaultAntigravityExecutable(): string;
 
 export const DEFAULT_SESSION_WINDOWS: Readonly<{ liveMs: number; idleMs: number; transcriptTailBytes: number }>;
+export const DEFAULT_IDENTITY: Readonly<{
+  thalirisRunner: string;
+  draftMaxBytes: number;
+  draftTimeoutMs: number;
+  cliTimeoutMs: number;
+}>;
 export const DEFAULT_WISH_LOOP: Readonly<{
   batchMs: number;
   cadenceSteps: number;

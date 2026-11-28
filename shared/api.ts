@@ -526,6 +526,92 @@ export interface MemoryUpdatedEvent {
   timestamp: string;
 }
 
+export interface IdentityItem { id: string; title: string }
+export type IdentityState = 'ABSENT' | 'CURRENT' | 'DRIFTED' | 'INVALID';
+export interface IdentityStatus {
+  workspace: string;
+  name: string;
+  state: IdentityState;
+  version: number | null;
+  items: IdentityItem[];
+  last_amendment: { id: string; recorded_at: string; summary: string } | null;
+  on_disk_sha256: string | null;
+  recorded_sha256: string | null;
+}
+export interface IdentityDetail extends IdentityStatus {
+  text: string | null;
+  // Additional diagnostics from Core's identity-status response.
+  [field: string]: unknown;
+}
+export interface IdentityCatalog {
+  projects: IdentityStatus[];
+  unavailable: { workspace: string; name: string; error: string }[];
+}
+
+export function identityItems(text: string, { columnOneOnly = false } = {}): IdentityItem[] {
+  const items: IdentityItem[] = [];
+  let fence: string | undefined;
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    const marker = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = undefined;
+      continue;
+    }
+    if (marker && (marker[1][0] === '~' || !marker[2].includes('`'))) {
+      fence = marker[1];
+      continue;
+    }
+    const heading = /^( {0,3})#{1,6}[ \t]+(.*)$/.exec(line);
+    if (!heading || (columnOneOnly && heading[1])) continue;
+    const title = heading[2].replace(/(?:^|[ \t]+)#+[ \t]*$/, '').trim();
+    const anchor = /^([A-Z][A-Z0-9]{0,15}-[0-9]{1,4})(?![A-Za-z0-9_-])(.*)$/.exec(title);
+    if (anchor) items.push({ id: anchor[1], title: anchor[2].replace(/^[\s:.)\]\-–—]+/, '').trim().slice(0, 200) });
+  }
+  return items;
+}
+export type IdentityProvider = 'codex' | 'claude' | 'deepseek';
+export interface IdentityModelOption {
+  id: string;
+  efforts: string[];
+  defaultEffort: string | null;
+}
+export interface IdentityModelOptions {
+  providers: {
+    id: IdentityProvider;
+    label: string;
+    models: IdentityModelOption[];
+    defaultModel: string | null;
+  }[];
+  defaultProvider: IdentityProvider | null;
+  maxBytes: number;
+}
+export interface IdentityDraftSelection {
+  provider?: IdentityProvider;
+  model?: string;
+  effort?: string;
+}
+export type IdentityDraftInput = IdentityDraftSelection & { workspace: string } & (
+  | { mode: 'session_doc'; filename?: string; content: string }
+  | { mode: 'questions'; answers: { coreGoal: string; boundaries: string; evolvingDirections: string } }
+);
+export interface IdentityDraft {
+  text: string;
+  items: IdentityItem[];
+  source: 'model' | 'questions';
+}
+export interface IdentityAmendInput {
+  workspace: string;
+  text: string;
+  summary: string;
+  rationale: string;
+  humanInstruction: string;
+  baseVersion: number;
+  baseSha256: string | null;
+}
+export interface IdentityAmendResult extends IdentityDetail {
+  amendedVersion: number;
+}
+
 /** Server-sent events on GET /api/events. */
 export type ServerEvent =
   | { type: 'session_updated'; harness: Harness; id: string; status?: SessionStatus; parentId?: string; thalirisTaskId?: string /* (added) */ }
@@ -533,4 +619,5 @@ export type ServerEvent =
   | { type: 'run'; run: RunInfo }
   | { type: 'thaliris_task'; id: string }
   | { type: 'index_progress'; progress: IndexProgress }
+  | { type: 'identity_updated'; workspace: string }
   | MemoryUpdatedEvent;

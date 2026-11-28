@@ -24,6 +24,8 @@ import { requiresDesktopAck } from '../wish/wake.ts';
 import type { WakePacket } from '../wish/wake.ts';
 import type { RelayBinding, RelayDriver, RelayEntry, RelayKind } from '../wish/relay.ts';
 import { sidecarProbe, systemStatus } from './system.ts';
+import { IdentityError, IdentityService } from '../identity/service.ts';
+import type { IdentityDependencies } from '../identity/service.ts';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 export const VERSION: string = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
@@ -34,6 +36,7 @@ export interface AppOptions extends IndexerOptions {
   extraOrigins?: string[];
   relayDriver?: (kind: RelayKind) => RelayDriver | undefined;
   wishClients?: { controller: NativeClient; auditor: AuditTransport };
+  identity?: IdentityDependencies;
   restartMode?: RestartMode;
   onRestart?: () => void | Promise<void>;
 }
@@ -151,6 +154,9 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
   const broadcast = (ev: ServerEvent) => {
     for (const c of clients) sseSend(c, ev);
   };
+  const identities = new IdentityService(rt, () => Q.sessionFacets(indexer),
+    () => Object.values(wish.bindings).map(binding => binding.workspace),
+    workspace => broadcast({ type: 'identity_updated', workspace }), opts.identity);
   const pendingSessions = new Map<string, ServerEvent>();
   let flushTimer: NodeJS.Timeout | undefined;
   const queue = (ev: ServerEvent) => {
@@ -272,6 +278,24 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     const q = url.searchParams;
     const m = req.method;
     let mm: RegExpExecArray | null;
+
+    if (p === '/api/identities' || p.startsWith('/api/identities/')) {
+      if (m === 'POST' && !tokenOk(req, sec)) return json(res, 401, { error: 'missing or invalid X-Observatory-Token' });
+      try {
+        if (m === 'GET' && p === '/api/identities') return json(res, 200, await identities.list());
+        if (m === 'GET' && p === '/api/identities/detail') return json(res, 200, await identities.detail(q.get('workspace')));
+        if (m === 'GET' && p === '/api/identities/models') return json(res, 200, identities.models());
+        if (m === 'POST' && p === '/api/identities/draft') {
+          return json(res, 200, await identities.draft(await readBody(req, identities.draftMaxBytes * 6 + 4096)));
+        }
+        if (m === 'POST' && p === '/api/identities/amend') return json(res, 200, await identities.amend(await readBody(req)));
+        return json(res, 404, { error: 'identity route not found' });
+      } catch (error) {
+        if (error instanceof IdentityError) return json(res, error.status, { error: error.message });
+        if (error instanceof RunValidationError) return json(res, 400, { error: error.message });
+        throw error;
+      }
+    }
 
     if (m === 'GET' && p === '/api/memory/file') {
       const workspace = q.get('workspace');

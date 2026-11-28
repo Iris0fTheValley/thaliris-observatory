@@ -6,7 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  DEFAULT_ANTIGRAVITY_EXE_SEGMENTS, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL, DEFAULT_LOOPBACK_HOST,
+  DEFAULT_ANTIGRAVITY_EXE_SEGMENTS, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL, DEFAULT_IDENTITY, DEFAULT_LOOPBACK_HOST,
   DEFAULT_OBSERVATORY_DIRNAME, DEFAULT_OBSERVATORY_PORT, DEFAULT_SESSION_WINDOWS, DEFAULT_SIDECAR_PORT, DEFAULT_SIDECAR_URL,
   DEFAULT_VITE_ORIGIN, DEFAULT_VITE_PORT, DEFAULT_WISH_LOOP, defaultAntigravityExecutable, resolveObservatoryHome,
 } from '../../shared/defaults.mjs';
@@ -18,12 +18,13 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
   const require = createRequire(import.meta.url);
   const commonjs = require('../../shared/defaults.mjs');
   assert.deepEqual(Object.keys(commonjs).sort(), [
-    'DEFAULT_ANTIGRAVITY_EXE_SEGMENTS', 'DEFAULT_DEEPSEEK_BASE_URL', 'DEFAULT_DEEPSEEK_MODEL', 'DEFAULT_LOOPBACK_HOST',
+    'DEFAULT_ANTIGRAVITY_EXE_SEGMENTS', 'DEFAULT_DEEPSEEK_BASE_URL', 'DEFAULT_DEEPSEEK_MODEL', 'DEFAULT_IDENTITY', 'DEFAULT_LOOPBACK_HOST',
     'DEFAULT_OBSERVATORY_DIRNAME', 'DEFAULT_OBSERVATORY_PORT', 'DEFAULT_SESSION_WINDOWS', 'DEFAULT_SIDECAR_PORT',
     'DEFAULT_SIDECAR_URL', 'DEFAULT_VITE_ORIGIN', 'DEFAULT_VITE_PORT', 'DEFAULT_WISH_LOOP',
     'defaultAntigravityExecutable', 'resolveObservatoryHome',
   ]);
   assert.equal(commonjs.DEFAULT_WISH_LOOP, DEFAULT_WISH_LOOP);
+  assert.equal(commonjs.DEFAULT_IDENTITY, DEFAULT_IDENTITY);
   assert.deepEqual([DEFAULT_LOOPBACK_HOST, DEFAULT_OBSERVATORY_PORT, DEFAULT_SIDECAR_PORT, DEFAULT_VITE_PORT], ['127.0.0.1', 7842, 8123, 5173]);
   assert.equal(DEFAULT_SIDECAR_URL, `http://${DEFAULT_LOOPBACK_HOST}:${DEFAULT_SIDECAR_PORT}/wish`);
   assert.equal(DEFAULT_VITE_ORIGIN, `http://${DEFAULT_LOOPBACK_HOST}:${DEFAULT_VITE_PORT}`);
@@ -45,6 +46,10 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
   assert.equal(completionEndpoint(undefined), `${DEFAULT_DEEPSEEK_BASE_URL}/chat/completions`);
   assert.equal(defaultConfig().port, DEFAULT_OBSERVATORY_PORT);
   assert.deepEqual(defaultConfig().thalirisWorkspaces, []);
+  assert.equal(defaultConfig().thaliris_runner, DEFAULT_IDENTITY.thalirisRunner);
+  assert.equal(defaultConfig().identity_draft_max_bytes, DEFAULT_IDENTITY.draftMaxBytes);
+  assert.equal(defaultConfig().identity_draft_timeout_ms, DEFAULT_IDENTITY.draftTimeoutMs);
+  assert.equal(defaultConfig().identity_cli_timeout_ms, DEFAULT_IDENTITY.cliTimeoutMs);
   assert.deepEqual(defaultConfig().wish_loop, {
     context_prep_enabled: DEFAULT_WISH_LOOP.contextPrepEnabled,
     context_prep_timeout_ms: DEFAULT_WISH_LOOP.contextPrepTimeoutMs,

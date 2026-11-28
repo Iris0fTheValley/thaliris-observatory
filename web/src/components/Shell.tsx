@@ -17,6 +17,7 @@ import { MemoryToast } from './MemoryToast.tsx';
 const MAIN = [
   { href: '/', label: '总览', icon: IconRadar },
   { href: '/workbench', label: '工作台', icon: IconTerminal },
+  { href: '/identities', label: '身份库', icon: IconDatabase },
   { href: '/config', label: '配置中心', icon: IconGear },
 ];
 const ANALYSIS = [
