@@ -18,6 +18,7 @@ import { priceTableInfo } from '../model/pricing.ts';
 import { checkRequest, newToken, tokenOk } from './security.ts';
 import type { SecurityOptions } from './security.ts';
 import { WishBridge } from '../wish/bridge.ts';
+import { readMemoryFile } from '../wish/memory-maintainer.ts';
 import type { AuditTransport, NativeClient } from '../wish/native.ts';
 import { requiresDesktopAck } from '../wish/wake.ts';
 import type { WakePacket } from '../wish/wake.ts';
@@ -180,6 +181,7 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
   indexer.on('thaliris_task', (e: { id: string }) => queue({ type: 'thaliris_task', id: e.id }));
   indexer.on('progress', (p) => broadcast({ type: 'index_progress', progress: p }));
   runs.on('run', (r) => broadcast({ type: 'run', run: r }));
+  runs.on('memoryUpdated', broadcast);
   const onWishNotice = (notice: Pick<WakePacket, 'event_id' | 'type'>) => {
     if (rt.config.desktop_notifications_enabled === false) return;
     const record = notice.type === 'WAKE_WISH' ? wish.wakeRecord(notice.event_id) : undefined;
@@ -271,6 +273,16 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     const m = req.method;
     let mm: RegExpExecArray | null;
 
+    if (m === 'GET' && p === '/api/memory/file') {
+      const workspace = q.get('workspace');
+      const relativePath = q.get('path');
+      if (!workspace || !relativePath) return json(res, 400, { error: 'workspace and path are required' });
+      try {
+        const content = readMemoryFile(workspace, relativePath);
+        if (content !== undefined) return json(res, 200, { content });
+      } catch { /* Missing and unsafe paths share the same response. */ }
+      return json(res, 404, { error: 'memory file not found' });
+    }
     if (m === 'POST' && p === '/api/system/restart') {
       try {
         const body = await readBody(req, 4096) as { confirm?: unknown } | undefined;
@@ -536,6 +548,7 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
       force.unref();
       runs.off('wishNotice', onWishNotice);
       runs.off('wishRelay', onWishRelay);
+      runs.off('memoryUpdated', broadcast);
       for (const client of [...clients, ...wishNoticeClients, ...wishRelayClients.keys(), ...runStreams]) {
         const socket = client.socket;
         client.once('finish', () => socket?.end());

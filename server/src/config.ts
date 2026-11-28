@@ -19,6 +19,10 @@ export const wishLoopTunableBounds = {
   ds_memento_max_items: [DEFAULT_WISH_LOOP.dsMementoMaxItems, 1, Number.MAX_SAFE_INTEGER],
   ds_format_retries: [DEFAULT_WISH_LOOP.dsFormatRetries, 0, DEFAULT_WISH_LOOP.dsFormatRetries],
   summary_field_max_chars: [DEFAULT_WISH_LOOP.summaryFieldMaxChars, 1, Number.MAX_SAFE_INTEGER],
+  context_prep_timeout_ms: [DEFAULT_WISH_LOOP.contextPrepTimeoutMs, 1, 30_000],
+  context_prep_max_index_bytes: [DEFAULT_WISH_LOOP.contextPrepMaxIndexBytes, 1, 1024 * 1024],
+  memory_maintenance_timeout_ms: [DEFAULT_WISH_LOOP.memoryMaintenanceTimeoutMs, 1, 30_000],
+  memory_maintenance_min_changed_lines: [DEFAULT_WISH_LOOP.memoryMaintenanceMinChangedLines, 0, Number.MAX_SAFE_INTEGER],
 } as const;
 
 export function wishLoopTunable(config: Config['wish_loop'], key: keyof typeof wishLoopTunableBounds) {
@@ -81,6 +85,12 @@ export interface Config {
     ds_format_retries?: number;
     summary_field_max_chars?: number;
     ds_timeout_ms?: number;
+    context_prep_enabled?: boolean;
+    context_prep_timeout_ms?: number;
+    context_prep_max_index_bytes?: number;
+    memory_maintenance_enabled?: boolean;
+    memory_maintenance_timeout_ms?: number;
+    memory_maintenance_min_changed_lines?: number;
     ds_model?: string;
     ds_base_url?: string;
     ds_reasoning_effort?: WishReasoningEffort;
@@ -110,7 +120,15 @@ export function defaultConfig(): Config {
     codexCommand: ['codex'],
     allowDangerousRunModes: false,
     loop_enabled: false,
-    wish_loop: { wake: { mode: 'last_dispatcher' } },
+    wish_loop: {
+      context_prep_enabled: DEFAULT_WISH_LOOP.contextPrepEnabled,
+      context_prep_timeout_ms: DEFAULT_WISH_LOOP.contextPrepTimeoutMs,
+      context_prep_max_index_bytes: DEFAULT_WISH_LOOP.contextPrepMaxIndexBytes,
+      memory_maintenance_enabled: DEFAULT_WISH_LOOP.memoryMaintenanceEnabled,
+      memory_maintenance_timeout_ms: DEFAULT_WISH_LOOP.memoryMaintenanceTimeoutMs,
+      memory_maintenance_min_changed_lines: DEFAULT_WISH_LOOP.memoryMaintenanceMinChangedLines,
+      wake: { mode: 'last_dispatcher' },
+    },
   };
 }
 

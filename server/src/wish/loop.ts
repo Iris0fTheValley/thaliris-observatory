@@ -81,6 +81,7 @@ export interface LoopHooks {
     prepare: () => Promise<boolean>, dispatched: () => void): Promise<'accepted' | 'failed' | 'skipped'>;
   audit(frame: LoopFrame, checkpointKey: string, valid: () => boolean, sentinelFailure: boolean): Promise<boolean>;
   notify(packet: WakePacket): void;
+  maintainMemory?(frame: LoopFrame, excerpt: string, valid: () => boolean): Promise<void>;
   error(): void;
 }
 
@@ -547,6 +548,7 @@ export class WishLoop {
       const reportOutcome = (this.config.wish_loop?.checkpoint_kinds ?? checkpointKinds).includes('outcome') ||
         rollup.milestone?.turn === frame.turnId && rollup.milestone.next_milestone;
       if (verdict === 'PASS') {
+        void this.hooks.maintainMemory?.(frame, excerpt, usable);
         if (!reportOutcome) return;
         const finish = rollup.milestone?.turn === frame.turnId ? rollup.milestone : undefined;
         const visual = visualAcceptance(frame.contract);

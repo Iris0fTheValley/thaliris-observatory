@@ -455,6 +455,39 @@ select.input { padding-right: 24px; }
 .matrix th { font-weight: 500; color: var(--ink-3); font-size: 11px; background: var(--panel); position: sticky; top: 0; }
 .matrix th.rowh, .matrix td.rowh { position: sticky; left: 0; background: var(--panel); z-index: 1; text-align: left; }
 .matrix th.rowh { z-index: 3; }
+
+.memory-popups {
+  position: fixed;
+  right: max(16px, env(safe-area-inset-right));
+  bottom: max(16px, env(safe-area-inset-bottom));
+  z-index: 60;
+  display: grid;
+  justify-items: end;
+  gap: 10px;
+  width: min(420px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.memory-toast, .memory-viewer {
+  max-width: 100%;
+  color: var(--ink);
+  background: var(--raised);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+}
+.memory-toast, .memory-viewer header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+}
+.memory-toast span, .memory-viewer header div { min-width: 0; overflow-wrap: anywhere; }
+.memory-toast button, .memory-viewer button { flex: none; }
+.memory-viewer { width: 100%; }
+.memory-viewer header { justify-content: space-between; border-bottom: 1px solid var(--line); }
+.memory-viewer small { display: block; color: var(--ink-2); }
+.memory-viewer pre, .memory-viewer p { margin: 0; padding: 12px; }
+.memory-viewer pre { max-height: min(45dvh, 360px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mcell { display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 6px; border-radius: 4px; font-size: 11px; }
 .out-satisfied { background: var(--good-wash); color: var(--good-ink); }
 .out-repair { background: var(--crit-wash); color: var(--crit-ink); }

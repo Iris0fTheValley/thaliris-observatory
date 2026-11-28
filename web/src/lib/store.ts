@@ -1,6 +1,6 @@
 // Tiny external stores: UI prefs (theme, privacy) and the live connection state.
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import type { IndexProgress, ServerEvent } from './api.ts';
+import type { IndexProgress, MemoryUpdatedEvent, ServerEvent } from './api.ts';
 import { queryClient } from './api.ts';
 
 function createStore<T>(initial: T) {
@@ -71,6 +71,9 @@ interface Live {
 }
 export const live = createStore<Live>({ connected: false, events: 0 });
 export const useLive = () => useSyncExternalStore(live.subscribe, live.get);
+const memoryNotices = createStore<{ items: MemoryUpdatedEvent[] }>({ items: [] });
+export const useMemoryNotices = () => useSyncExternalStore(memoryNotices.subscribe, memoryNotices.get).items;
+export const dismissMemoryNotice = (id: string) => memoryNotices.set(({ items }) => ({ items: items.filter(item => item.id !== id) }));
 
 /** Invalidation is batched: busy sessions emit many events. Detail/overview keys refetch at most every ~2.5 s, list
  *  keys (session tree, task list, linked-session slices) at most every ~5 s. TanStack only refetches *active* (mounted)
@@ -137,6 +140,9 @@ export function connectEvents(): () => void {
       const prevPhase = live.get().progress?.phase;
       live.set((s) => ({ ...s, connected: true, lastEventAt: Date.now(), events: s.events + 1, progress: ev.type === 'index_progress' ? ev.progress : s.progress }));
       switch (ev.type) {
+        case 'memory_updated':
+          memoryNotices.set(s => s.items.some(item => item.id === ev.id) ? s : { items: [...s.items, ev] });
+          break;
         case 'session_updated': {
           invalidate(['workbench']);
           invalidate(['relayHistory']);

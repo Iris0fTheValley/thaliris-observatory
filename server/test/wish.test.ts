@@ -72,10 +72,10 @@ class FakeNative extends NativeClient {
   }
 }
 const contract = { goal: 'Implement real target; preserve unknown bytes', context_pointers: ['src/x.ts:target'], acceptance: ['node --test'], autonomy: 'Continue through all acceptance' };
-function world() {
+function world(adapters?: ConstructorParameters<typeof WishBridge>[3]) {
   const w = buildWorld(); const runs = new RunManager(w.rt);
   const controller = new FakeNative(w.rt); const auditor = new FakeNative(w.rt, true);
-  const bridge = new WishBridge(w.rt, runs, { controller, auditor });
+  const bridge = new WishBridge(w.rt, runs, { controller, auditor }, adapters);
   return { w, runs, controller, auditor, bridge, a: { workspace: w.root }, cleanup: () => { bridge.close(); rmrf(w.root); } };
 }
 
@@ -195,6 +195,38 @@ test('wish: acknowledged same-contract handoff changes caller without a native r
     reopened = new WishBridge(x.w.rt, x.runs, { controller: x.controller, auditor: x.auditor });
     assert.deepEqual((await reopened.call('wish_status', { ...x.a, refresh: false })).last_dispatcher, second.last_dispatcher);
   } finally { reopened?.close(); x.cleanup(); }
+});
+
+test('wish context prep enriches native dispatch after caller-contract deduplication', async () => {
+  let calls = 0;
+  const extra = '.agent-memory/extra.md';
+  const pinned = '.agent-memory/pinned.md';
+  const x = world({ contextPrep: {
+    getKey: () => 'fixture-api-key',
+    fetcher: async () => {
+      calls++;
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ memory_paths: [pinned, extra, extra], identity_items: [] }) } }] });
+    },
+  } });
+  try {
+    fs.mkdirSync(path.join(x.a.workspace, '.agent-memory'));
+    fs.writeFileSync(path.join(x.a.workspace, '.agent-memory', 'INDEX.md'), '- [Extra](extra.md)\n');
+    for (const file of [extra, pinned]) fs.writeFileSync(path.join(x.a.workspace, file), 'Memory\n');
+    const callerContract = { ...contract, context_pointers: [...contract.context_pointers, pinned] };
+    await x.bridge.call('wish_bind', x.a);
+    await x.bridge.call('wish_send', { ...x.a, ...callerContract });
+    assert.equal(calls, 1);
+    const native = x.controller.calls.find(({ method }) => method === 'turn/start')!;
+    assert.deepEqual(JSON.parse(native.params.input[0].text), { ...callerContract, context_pointers: [...callerContract.context_pointers, extra] });
+    const binding = Object.values(x.bridge.bindings)[0];
+    assert.deepEqual(binding.contract, callerContract);
+    assert.equal(binding.receipts.find(r => r.kind === 'start')?.fingerprint, crypto.createHash('sha256')
+      .update(JSON.stringify({ name: 'wish_send', contract: contractOf(callerContract) })).digest('hex'));
+    assert.equal((await x.bridge.call('wish_send', { ...x.a, ...callerContract })).deduplicated, true);
+    assert.equal(calls, 1);
+    await x.bridge.call('wish_audit', { ...x.a, ...callerContract });
+    assert.equal(calls, 1);
+  } finally { x.cleanup(); }
 });
 
 test('wish: one persisted Controller across clients; resume failure preserves original binding', async () => {

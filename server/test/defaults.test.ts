@@ -36,6 +36,8 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
     maxPacketBytes: 24_576, statusCooldownMs: 15_000, frontendWishClients: ['antigravity', 'claude-code', 'claude-desktop'],
     dsReasonMaxBytes: 500, dsMementoItemMaxBytes: 140, dsMementoMaxItems: 3, dsFormatRetries: 1, summaryFieldMaxChars: 160,
     dsTimeoutMs: 5_000, dsMaxTokensDisabled: 384, dsMaxTokensReasoning: 2_048,
+    contextPrepEnabled: true, contextPrepTimeoutMs: 3_000, contextPrepMaxIndexBytes: 32 * 1024,
+    memoryMaintenanceEnabled: true, memoryMaintenanceTimeoutMs: 10_000, memoryMaintenanceMinChangedLines: 15,
     summaryMaxTokensDisabled: 1_536, wakeTimeoutMs: 5_000, relayTimeoutMs: 125_000, sidecarLockTtlMs: 240_000,
     rpcTimeoutMs: 45_000,
   });
@@ -43,6 +45,15 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
   assert.equal(completionEndpoint(undefined), `${DEFAULT_DEEPSEEK_BASE_URL}/chat/completions`);
   assert.equal(defaultConfig().port, DEFAULT_OBSERVATORY_PORT);
   assert.deepEqual(defaultConfig().thalirisWorkspaces, []);
+  assert.deepEqual(defaultConfig().wish_loop, {
+    context_prep_enabled: DEFAULT_WISH_LOOP.contextPrepEnabled,
+    context_prep_timeout_ms: DEFAULT_WISH_LOOP.contextPrepTimeoutMs,
+    context_prep_max_index_bytes: DEFAULT_WISH_LOOP.contextPrepMaxIndexBytes,
+    memory_maintenance_enabled: DEFAULT_WISH_LOOP.memoryMaintenanceEnabled,
+    memory_maintenance_timeout_ms: DEFAULT_WISH_LOOP.memoryMaintenanceTimeoutMs,
+    memory_maintenance_min_changed_lines: DEFAULT_WISH_LOOP.memoryMaintenanceMinChangedLines,
+    wake: { mode: 'last_dispatcher' },
+  });
 
   const root = tmpDir();
   const vars = ['OBSERVATORY_HOME', 'LOCALAPPDATA'] as const;

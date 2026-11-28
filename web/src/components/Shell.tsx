@@ -12,6 +12,7 @@ import { TooltipLayer } from './ui.tsx';
 import { Palette, usePaletteHotkey } from './Palette.tsx';
 import { IndexBanner } from './IndexBanner.tsx';
 import { RestartButton, RestartNotice } from './RestartControl.tsx';
+import { MemoryToast } from './MemoryToast.tsx';
 
 const MAIN = [
   { href: '/', label: '总览', icon: IconRadar },
@@ -109,6 +110,7 @@ export function Shell({ title, crumbs, actions, children, flush, sidebar, attent
       <div className={attention ? 'wb-content' : `content ${flush ? 'flush' : ''}`}>{children}</div>
     </main>
     <RestartNotice />
+    <MemoryToast />
     <TooltipLayer />
     {pal && <Palette nav={ALL} onClose={() => setPal(false)} />}
   </div>;

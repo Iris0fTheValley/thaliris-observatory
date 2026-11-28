@@ -133,7 +133,8 @@ function gitIn(root: string, ...argv: string[]) {
 }
 
 function world(initial: Evaluation = assessment('CONTINUE_SILENT'), git = false, route?: { config: WakeConfig; fetcher: typeof fetch },
-  relay?: { config: WakeConfig; driver: (kind: RelayKind) => RelayDriver | undefined; codexClient?: () => NativeClient }) {
+  relay?: { config: WakeConfig; driver: (kind: RelayKind) => RelayDriver | undefined; codexClient?: () => NativeClient },
+  memoryMaintenance?: NonNullable<ConstructorParameters<typeof WishBridge>[3]>['memoryMaintenance']) {
   const w = buildWorld();
   const workspace = path.join(w.root, 'project');
   fs.mkdirSync(workspace);
@@ -158,6 +159,7 @@ function world(initial: Evaluation = assessment('CONTINUE_SILENT'), git = false,
       evaluator: { evaluate: (input) => { inputs.push(structuredClone(input)); return output.next(input); } },
       relayDriver: relay?.driver,
       relayCodexClient: relay?.codexClient,
+      memoryMaintenance,
       wake: relay ? undefined : route ? new WishWake(route.config, (packet) => runs.wishNotice(packet), route.fetcher, () => 'fixture-secret') : { deliver: async (packet, force = false) => {
         delivered.push({ packet, force });
         return { mode: 'notify_only', result: 'notified' };
@@ -2393,6 +2395,62 @@ test('audit_pass relay fallback emits one local notification and requires no rec
     assert.deepEqual(x.bridge.pendingDesktopNotices(), []);
   } finally { x.cleanup(); }
 });
+
+for (const verdict of ['PASS', 'FAIL'] as const) {
+  test('memory maintenance follows a recorded fresh ' + verdict + ' without delaying the audit outcome', async () => {
+    let calls = 0;
+    let enter!: () => void;
+    let completeRequest!: (response: Response) => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const pending = new Promise<Response>(resolve => { completeRequest = resolve; });
+    let baseline: string | null | undefined;
+    const x = world(assessment('AUDIT'), true, undefined, undefined, {
+      getKey: () => 'fixture-api-key',
+      gitDiffStat: async (_, revision) => {
+        baseline = revision;
+        return 'app.ts | 16 ++++++++++++++++\n 1 file changed, 16 insertions(+)';
+      },
+      fetcher: async () => { calls++; enter(); return pending; },
+    });
+    const proposedPath = '.agent-memory/audit-lesson.md';
+    try {
+      await x.bind();
+      const run = await x.send();
+      const binding = Object.values(x.bridge.bindings)[0];
+      fs.appendFileSync(path.join(x.a.workspace, 'repair.ts'), '// Scope of the approved revision\n');
+      finish(x.controller, run, 'Implemented and verified the workspace revision.');
+      const audit = await until(() => x.status(true).catch(() => null), status => status?.status === 'running', 'independent audit');
+      const notice = verdict === 'PASS' ? once(x.bridge.runs, 'memoryUpdated', { signal: AbortSignal.timeout(15_000) }) : undefined;
+      void notice?.catch(() => {});
+      x.auditor.complete(audit.thread_id, audit.turn_id, verdict);
+      const outcome = await until(() => x.delivered.find(({ packet }) => packet.audit_verdict === verdict), Boolean, 'audit outcome delivery');
+      assert.equal(outcome?.packet.audit_verdict, verdict);
+      assert.equal(binding.loop?.trajectory_rollup?.acceptance?.state, verdict === 'PASS' ? 'audit_passed' : 'audit_failed');
+      assert.equal(fs.existsSync(path.join(x.a.workspace, proposedPath)), false);
+      if (verdict === 'FAIL') {
+        assert.equal(calls, 0);
+        assert.equal(baseline, undefined);
+        return;
+      }
+      await entered;
+      assert.equal(calls, 1);
+      assert.equal(baseline, binding.loop?.baseline?.snapshot.git_head);
+      const content = '# Stable integration lesson\n';
+      completeRequest(Response.json({ choices: [{ message: { content: JSON.stringify({
+        should_write: true, action: 'create', relative_path: proposedPath, content,
+        index_entry: '- [Stable integration lesson](audit-lesson.md)', title: 'Stable integration lesson',
+      }) } }] }));
+      const [update] = await notice!;
+      assert.equal(update.relativePath, proposedPath);
+      assert.equal(update.action, 'created');
+      assert.equal(fs.readFileSync(path.join(x.a.workspace, proposedPath), 'utf8'), content);
+      assert.match(fs.readFileSync(path.join(x.a.workspace, '.agent-memory', 'INDEX.md'), 'utf8'), /audit-lesson\.md/);
+    } finally {
+      completeRequest(new Response(null, { status: 503 }));
+      x.cleanup();
+    }
+  });
+}
 
 test('fresh audit FAIL records file positions without changing ledger items from reporting markers', async () => {
   for (const [kind, spec_conflict, in_scope, file, line] of [

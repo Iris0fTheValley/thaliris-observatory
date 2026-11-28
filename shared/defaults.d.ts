@@ -30,6 +30,12 @@ export const DEFAULT_WISH_LOOP: Readonly<{
   dsFormatRetries: number;
   summaryFieldMaxChars: number;
   dsTimeoutMs: number;
+  contextPrepEnabled: boolean;
+  contextPrepTimeoutMs: number;
+  contextPrepMaxIndexBytes: number;
+  memoryMaintenanceEnabled: boolean;
+  memoryMaintenanceTimeoutMs: number;
+  memoryMaintenanceMinChangedLines: number;
   dsMaxTokensDisabled: number;
   dsMaxTokensReasoning: number;
   summaryMaxTokensDisabled: number;

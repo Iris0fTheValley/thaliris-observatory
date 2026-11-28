@@ -516,10 +516,21 @@ export interface Health {
   home: string;
 }
 
+export interface MemoryUpdatedEvent {
+  type: 'memory_updated';
+  id: string;
+  workspace: string;
+  action: 'created' | 'updated';
+  relativePath: string;
+  title: string;
+  timestamp: string;
+}
+
 /** Server-sent events on GET /api/events. */
 export type ServerEvent =
   | { type: 'session_updated'; harness: Harness; id: string; status?: SessionStatus; parentId?: string; thalirisTaskId?: string /* (added) */ }
   | { type: 'quota' }
   | { type: 'run'; run: RunInfo }
   | { type: 'thaliris_task'; id: string }
-  | { type: 'index_progress'; progress: IndexProgress };
+  | { type: 'index_progress'; progress: IndexProgress }
+  | MemoryUpdatedEvent;
