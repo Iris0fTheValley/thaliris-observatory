@@ -757,14 +757,15 @@ test('wish: audit tool callback requires the exact client, audit thread, and tur
     await x.bridge.call('wish_bind', x.a);
     const controller = await x.bridge.call('wish_send', { ...x.a, ...contract });
     const audit = await x.bridge.call('wish_audit', { ...x.a, ...contract });
-    const invoke = (id: number, threadId: string, turnId: string, tool = 'wish_read') =>
+    const invoke = (id: number, threadId: string, turnId: string, tool = 'readonly_inspect') =>
       x.auditor.emit('callback', { id, method: 'item/tool/call', params: { threadId, turnId, tool, callId: `call-${id}`, namespace: null, arguments: { operation: 'native_facts' } } });
     invoke(1, controller.thread_id, controller.turn_id);
     invoke(2, audit.thread_id, 'another-turn');
     invoke(3, audit.thread_id, audit.turn_id, 'unknown-tool');
-    invoke(4, audit.thread_id, audit.turn_id);
-    assert.deepEqual(x.auditor.replies.map(({ result }) => result.success), [false, false, false, true]);
-    const facts = JSON.parse(x.auditor.replies[3].result.contentItems[0].text);
+    invoke(4, audit.thread_id, audit.turn_id, 'wish_read');
+    invoke(5, audit.thread_id, audit.turn_id);
+    assert.deepEqual(x.auditor.replies.map(({ result }) => result.success), [false, false, false, false, true]);
+    const facts = JSON.parse(x.auditor.replies[4].result.contentItems[0].text);
     assert.equal(facts.inspection_scope, x.w.root);
     assert.equal(facts.sandbox.type, 'readOnly');
     assert.match(facts.foreign_marker, /^AGENT_BRIDGE_DEPTH=1 /);

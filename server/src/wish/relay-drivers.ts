@@ -1,3 +1,7 @@
+import {
+  DEFAULT_LOOPBACK_HOST, DEFAULT_WISH_LOOP, DEFAULT_SIDECAR_PORT, DEFAULT_SIDECAR_URL,
+  defaultAntigravityExecutable, resolveObservatoryHome,
+} from '../../../shared/defaults.mjs';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
@@ -29,7 +33,7 @@ function claudeEnv() {
 
 export function relayTimeout(config: Config) {
   const fromEnv = process.env.WISH_RELAY_TIMEOUT_MS;
-  return bounded(fromEnv === undefined ? config.wish_relay?.timeout_ms : Number(fromEnv), 125_000, 1, 600_000);
+  return bounded(fromEnv === undefined ? config.wish_relay?.timeout_ms : Number(fromEnv), DEFAULT_WISH_LOOP.relayTimeoutMs, 1, 600_000);
 }
 
 /** Include the local task context and the attempt uncertainty in the one-turn input. */
@@ -39,6 +43,19 @@ export function relayPrompt(packet: RelayPacket) {
   const caveat = packet.fallback_from?.may_have_executed ?
     '\nA prior relay attempt may have executed. Inspect the current wish_status and existing actions before issuing or repeating any work.' : '';
   return `${relay.text}${caveat}\n\nWish event context:\n${JSON.stringify(context)}`;
+}
+
+export function nativeRelayPrompt(packet: RelayPacket) {
+  const caveat = packet.fallback_from?.may_have_executed ?
+    ' The earlier attempt may have executed. Check existing actions before repeating work.' : '';
+  if (packet.relay.sender === 'user') return caveat ? `${packet.relay.text}\n\n${caveat.trimStart()}` : packet.relay.text;
+
+  const terminal = packet.detail === 'completed' || packet.detail === 'failed' || packet.detail === 'interrupted' ? packet.detail : undefined;
+  const message = packet.audit_verdict === 'PASS' ? 'Independent review passed.' :
+    packet.audit_verdict === 'FAIL' ? 'Independent review failed.' :
+    terminal ? `The previous turn ${terminal}.` : 'The current task needs attention.';
+  const evidence = { workspace: packet.workspace, git_head: packet.git_head, context_pointers: packet.context_pointers };
+  return `${message}${caveat}\n\nReview the available evidence and determine the next action.\n${JSON.stringify(evidence)}`;
 }
 
 function failedClaude(stdout: string, stderr: string): RelayOutcome {
@@ -135,7 +152,7 @@ async function recoverSidecar(endpoint: string, packet: RelayPacket, manifestPat
   const script = fileURLToPath(new URL('../../../scripts/antigravity-wish-sidecar.mjs', import.meta.url));
   const trustedNodes = [process.execPath];
   if (process.platform === 'win32' && process.env.ProgramFiles) trustedNodes.push(path.join(process.env.ProgramFiles, 'nodejs', 'node.exe'));
-  if (url.protocol !== 'http:' || url.search || url.hostname !== '127.0.0.1' || url.pathname !== '/wish' || url.port !== String(env?.WISH_SIDECAR_PORT ?? 8123) ||
+  if (url.protocol !== 'http:' || url.search || url.hostname !== DEFAULT_LOOPBACK_HOST || url.pathname !== '/wish' || url.port !== String(env?.WISH_SIDECAR_PORT ?? DEFAULT_SIDECAR_PORT) ||
       !Array.isArray(manifest?.args) || manifest.args.length !== 1 || manifest.args[0] !== script ||
       typeof manifest.command !== 'string' || !path.isAbsolute(manifest.command) || !trustedNodes.some(node => path.relative(node, manifest.command) === '') || !/^node(?:\.exe)?$/i.test(path.basename(manifest.command)) ||
       !fs.statSync(manifest.command, { throwIfNoEntry: false })?.isFile()) return;
@@ -146,10 +163,9 @@ async function recoverSidecar(endpoint: string, packet: RelayPacket, manifestPat
       (workspaces !== undefined && (typeof workspaces !== 'string' || !workspaces.split(path.delimiter).every(existingAbsoluteDirectory))) ||
       (workspace === undefined && workspaces === undefined && !configuredHome) ||
       !existingAbsoluteDirectory(packet.workspace)) return;
-  const observatoryHome = configuredHome ?? path.join(os.homedir(), '.thaliris-observatory');
+  const observatoryHome = resolveObservatoryHome(configuredHome);
   const secret = resolveWebhookSecret(observatoryHome, manifestPath);
-  const installed = path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData/Local'),
-    'Programs/Antigravity/resources/bin/language_server.exe');
+  const installed = defaultAntigravityExecutable();
   const native = env?.WISH_SIDECAR_AGENTAPI_EXE;
   if (!secret || native && (typeof native !== 'string' || !path.isAbsolute(native) ||
       path.relative(installed, native) !== '' || !fs.lstatSync(native, { throwIfNoEntry: false })?.isFile())) return;
@@ -283,6 +299,6 @@ export function configuredRelayDriver(config: Config, kind: Exclude<RelayKind, '
   const legacy = config.wish_loop?.wake?.targets?.[kind];
   const url = (kind === 'antigravity' ? process.env.WISH_RELAY_ANTIGRAVITY_URL ?? config.wish_relay?.antigravity_url :
     process.env.WISH_RELAY_DSH_URL ?? config.wish_relay?.dsh_url) ?? (legacy?.mode === 'webhook' ? legacy.url : undefined) ??
-    (kind === 'antigravity' ? 'http://127.0.0.1:8123/wish' : undefined);
+    (kind === 'antigravity' ? DEFAULT_SIDECAR_URL : undefined);
   return url === undefined ? undefined : webhook(kind, url, timeout, adapters?.fetch ?? fetch, adapters?.home, adapters?.sidecarManifestPath, adapters?.ownSidecar);
 }

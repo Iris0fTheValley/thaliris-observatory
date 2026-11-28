@@ -1,3 +1,4 @@
+import { DEFAULT_LOOPBACK_HOST } from '../../../shared/defaults.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -17,21 +18,21 @@ import { priceTableInfo } from '../model/pricing.ts';
 import { checkRequest, newToken, tokenOk } from './security.ts';
 import type { SecurityOptions } from './security.ts';
 import { WishBridge } from '../wish/bridge.ts';
-import type { NativeClient } from '../wish/native.ts';
+import type { AuditTransport, NativeClient } from '../wish/native.ts';
 import { requiresDesktopAck } from '../wish/wake.ts';
 import type { WakePacket } from '../wish/wake.ts';
 import type { RelayBinding, RelayDriver, RelayEntry, RelayKind } from '../wish/relay.ts';
 import { sidecarProbe, systemStatus } from './system.ts';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-export const VERSION = '0.2.0';
+const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
+export const VERSION: string = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
 
 export interface AppOptions extends IndexerOptions {
   token?: string;
   webDist?: string;
   extraOrigins?: string[];
   relayDriver?: (kind: RelayKind) => RelayDriver | undefined;
-  wishClients?: { controller: NativeClient; auditor: NativeClient };
+  wishClients?: { controller: NativeClient; auditor: AuditTransport };
   restartMode?: RestartMode;
   onRestart?: () => void | Promise<void>;
 }
@@ -124,7 +125,7 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
   const runs = new RunManager(rt);
   const wish = new WishBridge(rt, runs, opts.wishClients, { relayDriver: opts.relayDriver,
     dispatcherSession: (workspace, kind, excluded) => Q.latestDispatcherSession(indexer, workspace, kind, excluded) });
-  const webDist = opts.webDist ?? path.resolve(here, '..', '..', '..', 'web', 'dist');
+  const webDist = opts.webDist ?? path.join(ROOT, 'web', 'dist');
   const startedAt = new Date().toISOString();
   const managedByElectron = opts.restartMode === 'electron-managed';
   const restartAvailable = () => !!opts.onRestart && (!managedByElectron || process.connected === true);
@@ -517,12 +518,12 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     listen: (port = rt.config.port) =>
       new Promise((resolve, reject) => {
         server.once('error', reject);
-        server.listen(port, '127.0.0.1', () => {
+        server.listen(port, DEFAULT_LOOPBACK_HOST, () => {
           server.off('error', reject);
           const a = server.address();
           boundPort = typeof a === 'object' && a ? a.port : port;
           try {
-            fs.writeFileSync(path.join(rt.home, 'wish-connection.json'), JSON.stringify({ url: `http://127.0.0.1:${boundPort}`, token }), { mode: 0o600 });
+            fs.writeFileSync(path.join(rt.home, 'wish-connection.json'), JSON.stringify({ url: `http://${DEFAULT_LOOPBACK_HOST}:${boundPort}`, token }), { mode: 0o600 });
             resolve(boundPort);
           } catch (error) {
             server.close(() => reject(error));

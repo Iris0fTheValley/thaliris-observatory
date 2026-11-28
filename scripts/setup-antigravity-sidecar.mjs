@@ -1,3 +1,7 @@
+import {
+  DEFAULT_ANTIGRAVITY_EXE_SEGMENTS, DEFAULT_LOOPBACK_HOST, DEFAULT_WISH_LOOP, DEFAULT_SIDECAR_PORT,
+  defaultAntigravityExecutable, resolveObservatoryHome,
+} from '../shared/defaults.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { applyEdits, modify, parse, parseTree } from 'jsonc-parser';
 
 const name = 'thaliris-wish-relay';
+const executableName = DEFAULT_ANTIGRAVITY_EXE_SEGMENTS.at(-1);
 const nodeEntrypoint = fileURLToPath(new URL('./antigravity-wish-sidecar.mjs', import.meta.url));
 const stopEntrypoint = fileURLToPath(new URL('./antigravity-wish-stop.mjs', import.meta.url));
 const regularObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -89,7 +94,7 @@ function run() {
   if (extra.length || !['--dry-run', '--apply'].includes(mode)) {
     throw new Error('Usage: node scripts/setup-antigravity-sidecar.mjs [--dry-run|--apply] [--workspace <directory>]');
   }
-  const rawPort = process.env.WISH_SIDECAR_PORT ?? '8123';
+  const rawPort = process.env.WISH_SIDECAR_PORT ?? String(DEFAULT_SIDECAR_PORT);
   const port = Number(rawPort);
   if (!/^\d{1,5}$/.test(rawPort) || port < 1 || port > 65535) throw new Error('WISH_SIDECAR_PORT must be a TCP port');
 
@@ -98,14 +103,12 @@ function run() {
   const dataDir = path.join(home, '.gemini', 'antigravity', 'sidecar_data', name, 'data');
   const file = path.join(antigravityDirectory, 'sidecars', name, 'sidecar.json');
   const env = { WISH_SIDECAR_PORT: String(port), WISH_SIDECAR_WORKSPACE: workspace,
-    WISH_SIDECAR_SECRETS_HOME: path.resolve(process.env.OBSERVATORY_HOME ?? path.join(home, '.thaliris-observatory')),
+    WISH_SIDECAR_SECRETS_HOME: resolveObservatoryHome(),
     WISH_SIDECAR_MANIFEST: file };
   if (process.platform === 'win32') {
-    const local = process.env.LOCALAPPDATA ?? path.join(home, 'AppData', 'Local');
-    const executable = process.env.WISH_SIDECAR_AGENTAPI_EXE ??
-      path.join(local, 'Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe');
-    if (!path.isAbsolute(executable) || path.basename(executable).toLowerCase() !== 'language_server.exe') {
-      throw new Error('WISH_SIDECAR_AGENTAPI_EXE must be an absolute language_server.exe path');
+    const executable = process.env.WISH_SIDECAR_AGENTAPI_EXE ?? defaultAntigravityExecutable();
+    if (!path.isAbsolute(executable) || path.basename(executable).toLowerCase() !== executableName) {
+      throw new Error('WISH_SIDECAR_AGENTAPI_EXE must be an absolute ' + executableName + ' path');
     }
     env.WISH_SIDECAR_AGENTAPI_EXE = executable;
   }
@@ -128,7 +131,7 @@ function run() {
     antigravity_config: { sidecars: { [name]: { enabled: true, projectId: '<Antigravity project ID>' } } },
     antigravity_hooks_file: path.join(antigravityDirectory, 'hooks.json'),
     antigravity_hooks: { [name]: { Stop: [{ type: 'command', command: hookCommand }] } },
-    observatory_config: { wish_relay: { antigravity_url: `http://127.0.0.1:${port}/wish`, timeout_ms: 125_000 } },
+    observatory_config: { wish_relay: { antigravity_url: `http://${DEFAULT_LOOPBACK_HOST}:${port}/wish`, timeout_ms: DEFAULT_WISH_LOOP.relayTimeoutMs } },
     shared_environment: ['WISH_WAKE_WEBHOOK_SECRET'],
   }, null, 2));
 }

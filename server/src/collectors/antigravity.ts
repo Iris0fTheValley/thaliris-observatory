@@ -1,3 +1,4 @@
+import { DEFAULT_SESSION_WINDOWS } from '../../../shared/defaults.mjs';
 import fs from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import os from 'node:os';
@@ -10,8 +11,6 @@ import { addUsage, emptyUsage } from '../model/usage.ts';
 import { readAppendedLines, safeJson } from '../util/jsonl.ts';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const LIVE_MS = 2 * 60e3;
-const IDLE_MS = 30 * 60e3;
 const RATE_LIMIT = /\b429\b|RESOURCE_EXHAUSTED|\brate[ _-]?limit|\bquota\b/i;
 
 export interface AntigravityFile { path: string; id: string }
@@ -174,11 +173,11 @@ export function antigravityStatus(summary: AntigravitySummary | undefined, prese
 { status: SessionStatus; source: string } {
   const recent = (at: number, window: number) => at > 0 && at <= now && now - at < window;
   if (summary?.killed) return { status: 'ended', source: 'Antigravity summary (killed)' };
-  if (summary?.running && recent(Math.max(activity, summary.modifiedAt ?? 0), LIVE_MS))
+  if (summary?.running && recent(Math.max(activity, summary.modifiedAt ?? 0), DEFAULT_SESSION_WINDOWS.liveMs))
     return { status: 'live', source: 'Antigravity summary (running)' };
-  if (present && recent(activity, LIVE_MS)) return { status: 'live', source: 'Antigravity presence and transcript activity' };
+  if (present && recent(activity, DEFAULT_SESSION_WINDOWS.liveMs)) return { status: 'live', source: 'Antigravity presence and transcript activity' };
   if (present) return { status: 'idle', source: 'Antigravity presence' };
-  if (recent(Math.max(activity, summary?.modifiedAt ?? 0), IDLE_MS))
+  if (recent(Math.max(activity, summary?.modifiedAt ?? 0), DEFAULT_SESSION_WINDOWS.idleMs))
     return { status: 'idle', source: summary?.status === 'IDLE' ? 'Antigravity summary (idle)' : 'Antigravity recent activity' };
   return { status: 'ended', source: 'Antigravity inactive' };
 }

@@ -1,3 +1,4 @@
+import { DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
 import { resolveWebhookSecret } from './webhook-secret.ts';
 import { readPrompt } from './prompts.ts';
 import { createHash, randomUUID } from 'node:crypto';
@@ -12,8 +13,8 @@ import type { TrajectoryState } from './trajectory.ts';
 import { isDispatcherWake, requiresDesktopAck, WishWake } from './wake.ts';
 import type { Delivery, WakePacket, WakeRecord, WakeType } from './wake.ts';
 import type { LastDispatcher } from './dispatcher.ts';
-import { classifyAuditFailure, criticalAcceptance, reportOrDecisionOnly, internalReview, visualAcceptance } from './review-policy.ts';
-import type { InternalReview, Rework } from './review-policy.ts';
+import { classifyAuditFailure, reportOrDecisionOnly, visualAcceptance } from './review-policy.ts';
+import type { Rework } from './review-policy.ts';
 
 export const checkpointKinds = ['scope', 'milestone', 'friction', 'outcome'] as const;
 export type CheckpointKind = typeof checkpointKinds[number];
@@ -63,9 +64,6 @@ type TurnSignals = {
   toolsWithoutProgress: number;
   testOutcomes: Map<string, boolean>;
   errors: Map<string, number>;
-  review?: InternalReview;
-  reviewChildren: Set<string>;
-  crossModule: boolean;
 };
 type Batch = { frame: LoopFrame; points: Checkpoint[]; signals: TurnSignals; timer: NodeJS.Timeout };
 type Guard = 'running' | 'exited' | 'blocked' | 'stale';
@@ -76,7 +74,6 @@ export interface LoopHooks {
   quietEpoch(frame: LoopFrame): number;
   lastDispatcher?(frame: LoopFrame): LastDispatcher | undefined;
   relay?(frame: LoopFrame, packet: WakePacket, canRoute: () => boolean): Promise<Delivery>;
-  verifyInternalReview(frame: LoopFrame, evidence: InternalReview): Promise<boolean>;
   rework(frame: LoopFrame, checkpointKey: string, correction: Rework, valid: () => boolean,
     prepare: () => Promise<boolean>, dispatched: () => void): Promise<'accepted' | 'failed' | 'skipped'>;
   audit(frame: LoopFrame, checkpointKey: string, valid: () => boolean, sentinelFailure: boolean): Promise<boolean>;
@@ -139,7 +136,7 @@ export class WishLoop {
   isStalled(state: LoopState | undefined, turn: string | undefined) {
     const observed = state && this.signals.get(state);
     return !!observed && observed.turn === turn &&
-      observed.signals.toolsWithoutProgress >= bounded(this.config.wish_loop?.stalled_tools, 12, 2, 10000);
+      observed.signals.toolsWithoutProgress >= bounded(this.config.wish_loop?.stalled_tools, DEFAULT_WISH_LOOP.stalledTools, 2, 10000);
   }
 
   setEnabled(enabled: boolean) {
@@ -176,8 +173,7 @@ export class WishLoop {
     if (stored?.turn !== frame.turnId) {
       stored = { turn: frame.turnId, signals: {
         messages: [], diff: '', diffKey: '', nativeEdit: false, tests: '', toolsWithoutProgress: 0,
-        testOutcomes: new Map(), errors: new Map(), reviewChildren: new Set(),
-        crossModule: frame.state.trajectory_rollup?.event_turn === frame.turnId && frame.state.trajectory_rollup.cross_module_seen === true,
+        testOutcomes: new Map(), errors: new Map(),
       } };
       this.signals.set(frame.state, stored);
     }
@@ -189,9 +185,6 @@ export class WishLoop {
   }
 
   rebase(frame: LoopFrame) {
-    const signals = this.forTurn(frame);
-    signals.review = undefined;
-    signals.reviewChildren.clear();
     for (const batch of this.batches.values()) {
       if (batch.frame.state === frame.state && batch.frame.turnId === frame.turnId) batch.frame = frame;
     }
@@ -210,7 +203,6 @@ export class WishLoop {
       delete rollup.compaction_alias;
       delete rollup.diff_file_digests;
       delete rollup.last_diff_digest;
-      delete rollup.cross_module_seen;
       if (rollup.acceptance?.state === 'audit_passed') rollup.acceptance = { state: 'in_progress' };
     }
     const events = rollup.seen_events ??= [];
@@ -273,7 +265,6 @@ export class WishLoop {
       if (digest !== rollup.last_diff_digest && !(typeof p.id === 'string' && seen('diff:' + p.id))) {
         rollup.last_diff_digest = digest;
         s.diffKey = digest;
-        s.review = undefined;
         const modules = new Set(files.map((f) => f.includes('/') ? f.split('/')[0] : '.'));
         const shareable = files.filter((file) => !file.split(/[\\/]/).some((part) => /^(?:\.env(?:\.|$)|auth\.json$|sessions$|archived_sessions$)|credentials/i.test(part)));
         s.diff = files.length + ' files, ' + modules.size + ' modules. ' + clip(shareable.slice(0, 12).join(', '), 1600);
@@ -284,12 +275,8 @@ export class WishLoop {
         }
         if (files.length || Object.keys(prior).length) { progresses(); advanced++; }
         rollup.diff_file_digests = Object.fromEntries(snapshot);
-        if (modules.size >= 2) {
-          s.crossModule = true;
-          rollup.cross_module_seen = true;
-          if (files.length >= bounded(this.config.wish_loop?.cross_module_files, 5, 2, 10000)) {
-            points.push({ kind: 'scope', key: 'cross-module', summary: 'Cross-module diff: ' + s.diff });
-          }
+        if (modules.size >= 2 && files.length >= bounded(this.config.wish_loop?.cross_module_files, DEFAULT_WISH_LOOP.crossModuleFiles, 2, 10000)) {
+          points.push({ kind: 'scope', key: 'cross-module', summary: 'Cross-module diff: ' + s.diff });
         }
       }
     } else if (raw.method === 'turn/plan/updated' && Array.isArray(p.plan)) {
@@ -309,13 +296,9 @@ export class WishLoop {
         if (s.messages.at(-1) !== message) s.messages = [...s.messages.slice(-2), message];
       } else if (completedEdit(item)) {
         s.nativeEdit = true;
-        s.review = undefined;
       } else if (item.type === 'userMessage' && Array.isArray(item.content)) {
         const message = item.content.flatMap((entry: any) => entry?.type === 'text' && typeof entry.text === 'string' ? [entry.text] : []).join(' ');
         if (message && s.messages.at(-1) !== message) s.messages = [...s.messages.slice(-2), clip(message, 3200)];
-      } else if (item.type === 'collabAgentToolCall' && item.tool === 'spawnAgent' && item.status === 'completed' &&
-          item.senderThreadId === frame.threadId && Array.isArray(item.receiverThreadIds)) {
-        for (const child of item.receiverThreadIds) if (typeof child === 'string' && child !== frame.threadId) s.reviewChildren.add(child);
       } else if (item.type === 'subAgentActivity' && item.kind === 'completed' ||
         item.type === 'collabAgentToolCall' && item.tool === 'wait' && item.status === 'completed') {
         const child = item.agentThreadId ?? item.receiverThreadIds?.join(',');
@@ -323,7 +306,6 @@ export class WishLoop {
           recordProgress(rollup, 'Subagent phase completed.');
           const role = typeof item.agentType === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(item.agentType) ? item.agentType : 'subagent';
           recordCount(rollup.work_counts ??= {}, role + ' completion', frame.turnId);
-          s.review = internalReview(item, frame.contract, s.reviewChildren) ?? s.review;
           progresses();
           advanced++;
         }
@@ -352,7 +334,7 @@ export class WishLoop {
           s.toolsWithoutProgress++;
           repeatedError(String(tool) + ':' + String(item.exitCode ?? item.error?.message ?? item.status));
         }
-        if (s.toolsWithoutProgress === bounded(this.config.wish_loop?.stalled_tools, 12, 2, 10000)) {
+        if (s.toolsWithoutProgress === bounded(this.config.wish_loop?.stalled_tools, DEFAULT_WISH_LOOP.stalledTools, 2, 10000)) {
           points.push({ kind: 'friction', key: 'stalled:' + s.diffKey, summary: s.toolsWithoutProgress + ' tool completions without verifiable progress', abnormal: true });
         }
         if (!failed) advanced++;
@@ -361,7 +343,7 @@ export class WishLoop {
     if (advanced) {
       const previous = rollup.steps ?? 0;
       const steps = rollup.steps = previous + advanced;
-      const cadence = bounded(this.config.wish_loop?.cadence_steps, 10, 1, 10000);
+      const cadence = bounded(this.config.wish_loop?.cadence_steps, DEFAULT_WISH_LOOP.cadenceSteps, 1, 10000);
       if (Math.floor(steps / cadence) > Math.floor(previous / cadence)) {
         points.push({ kind: 'milestone', key: 'cadence:' + steps, summary: 'Progress cadence at ' + steps + ' observed steps' });
       }
@@ -397,7 +379,7 @@ export class WishLoop {
       const timer = setTimeout(() => {
         this.batches.delete(key);
         this.queue(frame.bindingKey, () => this.process(batch.frame, selected, signals, epoch), frame.state);
-      }, bounded(this.config.wish_loop?.batch_ms, 8000, 1000, 30000));
+      }, bounded(this.config.wish_loop?.batch_ms, DEFAULT_WISH_LOOP.batchMs, 1000, 30000));
       timer.unref();
       const batch = { frame, points: selected, signals, timer };
       this.batches.set(key, batch);
@@ -498,7 +480,7 @@ export class WishLoop {
       if (!reportOutcome || !usable()) return;
       if (!rework) {
         await this.wakeWish(frame, { action: 'WAKE_WISH', category: 'tradeoff', reason: 'Audit FAIL requires a decision on scope, specification, direction or insufficient local evidence.' }, verdict, [auditPointer, ...locations]);
-      } else if (reworkCount(frame.state) >= bounded(this.config.wish_loop?.max_rework, 3, 0, 1000)) {
+      } else if (reworkCount(frame.state) >= bounded(this.config.wish_loop?.max_rework, DEFAULT_WISH_LOOP.maxRework, 0, 1000)) {
         await this.openCircuit(frame, 'rework_limit', verdict, [auditPointer, ...locations], snapshot.git_head);
       } else {
         const dispatched = () => { frame.state.rework_count = reworkCount(frame.state) + 1; this.hooks.save(); };
@@ -576,19 +558,7 @@ export class WishLoop {
         outcome = 'WAKE_WISH';
       } else if (audit) {
         outcome = 'AUDIT';
-        const canSkip = decision?.action === 'AUDIT' && this.config.wish_loop?.skip_cold_audit_on_internal_review === true &&
-          !signals.crossModule && !criticalAcceptance(frame.contract) && !visualAcceptance(frame.contract) && signals.review;
-        if (!canSkip || !await this.hooks.verifyInternalReview(frame, canSkip) ||
-            auditFreshness(canSkip.snapshot, await auditSnapshot(frame.workspace)) !== 'fresh') {
-          if (usable()) await this.hooks.audit(frame, hash(JSON.stringify(points.map((p) => p.key).sort())), () => usable(false), mandatoryAudit);
-        } else if (usable()) {
-          const rollup = this.trajectory(frame);
-          const reviewPointer = '/api/runs/' + frame.runId + '/events';
-          verifyAcceptance(rollup, syncAcceptance(rollup, frame.contract), reviewPointer);
-          rollup.acceptance = { state: 'audit_passed', evidence: reviewPointer };
-          recordProgress(rollup, 'Fresh independent internal review PASS.');
-          await this.emitAuditPass(frame, [canSkip.evidence, ...pointers]);
-        }
+        if (usable()) await this.hooks.audit(frame, hash(JSON.stringify(points.map((p) => p.key).sort())), () => usable(false), mandatoryAudit);
       } else if (decision?.action === 'WAKE_WISH' || fallback || terminal && fault) {
         const wake: Assessment = decision?.action === 'WAKE_WISH' ? decision : {
           action: 'WAKE_WISH', category: 'ambiguity', reason: fault ?
@@ -624,7 +594,7 @@ export class WishLoop {
   }
 
   private hasWakeBudget(frame: LoopFrame) {
-    return (frame.state.wake_count ?? 0) < bounded(this.config.wish_loop?.max_wakes, 3, 1, 1000);
+    return (frame.state.wake_count ?? 0) < bounded(this.config.wish_loop?.max_wakes, DEFAULT_WISH_LOOP.maxWakes, 1, 1000);
   }
 
   private async openCircuit(frame: LoopFrame, reason: string, verdict: 'PASS' | 'FAIL' | null, pointers: string[], head?: string | null) {

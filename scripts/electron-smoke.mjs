@@ -11,10 +11,11 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import electron from 'electron';
+import { DEFAULT_VITE_PORT, DEFAULT_OBSERVATORY_PORT } from '../shared/defaults.mjs';
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const evidence = fs.mkdtempSync(path.join(os.tmpdir(), 'observatory-electron-smoke-'));
-const ports = new Set([5173, 7842]);
+const ports = new Set([DEFAULT_VITE_PORT, DEFAULT_OBSERVATORY_PORT]);
 async function port() {
   const socket = net.createServer();
   socket.listen(0, '127.0.0.1');

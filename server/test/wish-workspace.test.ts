@@ -155,6 +155,7 @@ test('wish: Desktop registry accepts only the verified app-server user agents an
     for (const [label, userAgent] of [
       ['Codex Desktop boundary', 'Codex Desktop/0.171.0-alpha.13'],
       ['Codex Desktop tail', 'Codex Desktop/0.171.0-alpha.13 (Windows 10.0.26300; x86_64)'],
+      ['Observatory boundary', 'thaliris-observatory/0.171.0-alpha.13'],
       ['Observatory wish boundary', 'thaliris-observatory-wish/0.171.0-alpha.13'],
       ['Observatory wish tail', 'thaliris-observatory-wish/0.171.0-alpha.13 (Windows 10.0.26300; x86_64) unknown (thaliris-observatory-wish; 1.0.0)'],
     ]) {

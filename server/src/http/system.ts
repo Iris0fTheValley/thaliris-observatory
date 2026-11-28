@@ -1,3 +1,4 @@
+import { DEFAULT_SIDECAR_URL } from '../../../shared/defaults.mjs';
 import fs from 'node:fs';
 import type { Overview, OverviewSidecarStatus, OverviewSystemStatus } from '../../../shared/api.ts';
 import { antigravityProcessRunning, codexProcessRunning } from '../collectors/processes.ts';
@@ -16,7 +17,7 @@ export function sidecarProbe(config: Config) {
   return () => {
     const legacy = config.wish_loop?.wake?.targets?.antigravity;
     const raw = process.env.WISH_RELAY_ANTIGRAVITY_URL ?? config.wish_relay?.antigravity_url
-      ?? (legacy?.mode === 'webhook' ? legacy.url : 'http://127.0.0.1:8123/wish');
+      ?? (legacy?.mode === 'webhook' ? legacy.url : DEFAULT_SIDECAR_URL);
     if (raw !== endpoint) {
       endpoint = raw;
       probeAt = -Infinity;

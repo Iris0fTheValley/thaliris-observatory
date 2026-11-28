@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_ANTIGRAVITY_EXE_SEGMENTS, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL, DEFAULT_LOOPBACK_HOST,
+  DEFAULT_OBSERVATORY_DIRNAME, DEFAULT_OBSERVATORY_PORT, DEFAULT_SESSION_WINDOWS, DEFAULT_SIDECAR_PORT, DEFAULT_SIDECAR_URL,
+  DEFAULT_VITE_ORIGIN, DEFAULT_VITE_PORT, DEFAULT_WISH_LOOP, defaultAntigravityExecutable, resolveObservatoryHome,
+} from '../../shared/defaults.mjs';
+import { defaultConfig, loadRuntime } from '../src/config.ts';
+import { completionEndpoint, evaluationPacketBytes } from '../src/wish/evaluator.ts';
+import { rmrf, tmpDir } from './helpers.ts';
+
+test('shared defaults are identical through ESM and synchronous CommonJS and drive runtime fallbacks', t => {
+  const require = createRequire(import.meta.url);
+  const commonjs = require('../../shared/defaults.mjs');
+  assert.deepEqual(Object.keys(commonjs).sort(), [
+    'DEFAULT_ANTIGRAVITY_EXE_SEGMENTS', 'DEFAULT_DEEPSEEK_BASE_URL', 'DEFAULT_DEEPSEEK_MODEL', 'DEFAULT_LOOPBACK_HOST',
+    'DEFAULT_OBSERVATORY_DIRNAME', 'DEFAULT_OBSERVATORY_PORT', 'DEFAULT_SESSION_WINDOWS', 'DEFAULT_SIDECAR_PORT',
+    'DEFAULT_SIDECAR_URL', 'DEFAULT_VITE_ORIGIN', 'DEFAULT_VITE_PORT', 'DEFAULT_WISH_LOOP',
+    'defaultAntigravityExecutable', 'resolveObservatoryHome',
+  ]);
+  assert.equal(commonjs.DEFAULT_WISH_LOOP, DEFAULT_WISH_LOOP);
+  assert.deepEqual([DEFAULT_LOOPBACK_HOST, DEFAULT_OBSERVATORY_PORT, DEFAULT_SIDECAR_PORT, DEFAULT_VITE_PORT], ['127.0.0.1', 7842, 8123, 5173]);
+  assert.equal(DEFAULT_SIDECAR_URL, `http://${DEFAULT_LOOPBACK_HOST}:${DEFAULT_SIDECAR_PORT}/wish`);
+  assert.equal(DEFAULT_VITE_ORIGIN, `http://${DEFAULT_LOOPBACK_HOST}:${DEFAULT_VITE_PORT}`);
+  assert.equal(DEFAULT_OBSERVATORY_DIRNAME, '.thaliris-observatory');
+  assert.equal(DEFAULT_DEEPSEEK_BASE_URL, 'https://api.deepseek.com');
+  assert.equal(DEFAULT_DEEPSEEK_MODEL, 'deepseek-flash');
+  assert.deepEqual(DEFAULT_SESSION_WINDOWS, { liveMs: 120_000, idleMs: 1_800_000 });
+  assert.deepEqual(DEFAULT_WISH_LOOP, {
+    batchMs: 8_000, cadenceSteps: 10, crossModuleFiles: 5, stalledTools: 12, maxRework: 3, maxWakes: 3,
+    maxPacketBytes: 24_576, dsTimeoutMs: 5_000, dsMaxTokensDisabled: 384, dsMaxTokensReasoning: 2_048,
+    summaryMaxTokensDisabled: 1_536, wakeTimeoutMs: 5_000, relayTimeoutMs: 125_000, sidecarLockTtlMs: 240_000,
+    rpcTimeoutMs: 45_000,
+  });
+  assert.equal(evaluationPacketBytes, DEFAULT_WISH_LOOP.maxPacketBytes);
+  assert.equal(completionEndpoint(undefined), `${DEFAULT_DEEPSEEK_BASE_URL}/chat/completions`);
+  assert.equal(defaultConfig().port, DEFAULT_OBSERVATORY_PORT);
+  assert.deepEqual(defaultConfig().thalirisWorkspaces, []);
+
+  const root = tmpDir();
+  const vars = ['OBSERVATORY_HOME', 'LOCALAPPDATA'] as const;
+  const prior = vars.map(name => process.env[name]);
+  t.after(() => {
+    for (const [i, name] of vars.entries()) {
+      if (prior[i] === undefined) delete process.env[name];
+      else process.env[name] = prior[i];
+    }
+    rmrf(root);
+  });
+  delete process.env.OBSERVATORY_HOME;
+  delete process.env.LOCALAPPDATA;
+  assert.equal(resolveObservatoryHome(), path.join(os.homedir(), DEFAULT_OBSERVATORY_DIRNAME));
+  assert.equal(resolveObservatoryHome('~'), os.homedir());
+  assert.equal(resolveObservatoryHome('~/portable'), path.join(os.homedir(), 'portable'));
+  assert.equal(resolveObservatoryHome('~\\portable'), path.join(os.homedir(), 'portable'));
+  assert.deepEqual(DEFAULT_ANTIGRAVITY_EXE_SEGMENTS, ['Programs', 'Antigravity', 'resources', 'bin', 'language_server.exe']);
+  assert.equal(defaultAntigravityExecutable(), path.join(os.homedir(), 'AppData', 'Local', ...DEFAULT_ANTIGRAVITY_EXE_SEGMENTS));
+  process.env.LOCALAPPDATA = path.join(root, 'local');
+  assert.equal(defaultAntigravityExecutable(), path.join(root, 'local', ...DEFAULT_ANTIGRAVITY_EXE_SEGMENTS));
+  process.env.OBSERVATORY_HOME = path.join(root, 'env');
+  assert.equal(resolveObservatoryHome(), process.env.OBSERVATORY_HOME);
+  const override = path.join(root, 'override');
+  assert.equal(loadRuntime({}, override).home, override);
+});
+
+test('server version reads root package metadata at module initialization', async t => {
+  const packageFile = fileURLToPath(new URL('../../package.json', import.meta.url));
+  const originalRead = fs.readFileSync;
+  let packageReads = 0;
+  t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof originalRead>) => {
+    if (typeof args[0] === 'string' && path.resolve(args[0]) === packageFile) {
+      packageReads++;
+      return '{"version":"91.12.34-fixture"}';
+    }
+    return originalRead(...args);
+  });
+  const server = await import(new URL('../src/http/server.ts?version-fixture', import.meta.url).href);
+  assert.equal(server.VERSION, '91.12.34-fixture');
+  assert.equal(packageReads, 1);
+});

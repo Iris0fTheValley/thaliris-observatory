@@ -1,3 +1,4 @@
+import { DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
@@ -11,7 +12,7 @@ import { observeDesktopProjects, readDesktopProjects } from './desktop.ts';
 import type { DesktopProject } from './desktop.ts';
 
 const exec = promisify(execFile);
-const auditDisabledFeatures = ['apps', 'plugins', 'skill_mcp_dependency_install', 'agent_message_board_mcp', 'multi_agent', 'multi_agent_v2'];
+export const auditDisabledFeatures = ['apps', 'plugins', 'skill_mcp_dependency_install', 'agent_message_board_mcp', 'multi_agent', 'multi_agent_v2'];
 
 export function auditMcpOverride(inventory: unknown) {
   if (!Array.isArray(inventory) || inventory.some((row) => typeof row?.name !== 'string')) {
@@ -28,6 +29,10 @@ export class NativeError extends Error {
   uncertain: boolean;
   constructor(message: string, uncertain = false) { super(message); this.uncertain = uncertain; }
 }
+
+export type AuditTransport = Pick<NativeClient, 'connect' | 'reconnect' | 'assertAuditConfig' | 'request' | 'reply' | 'close' | 'facts'> & {
+  on(event: string, listener: (...args: any[]) => void): unknown;
+};
 
 export function recoveryReason(error: unknown) {
   const message = error instanceof Error ? error.message : '';
@@ -120,7 +125,7 @@ export class NativeClient extends EventEmitter {
         path.basename(packageRoot).toLowerCase() !== supported.toLowerCase() ||
         path.relative(packageRoot, cmd).toLowerCase() !== path.join('app', 'resources', 'codex.exe') ||
         !fs.existsSync(path.join(packageRoot, 'app', 'ChatGPT.exe')) ||
-        typeof userAgent !== 'string' || !/^(?:Codex Desktop|thaliris-observatory-wish)\/0\.171\.0-alpha\.13(?:\s|$)/.test(userAgent) ||
+        typeof userAgent !== 'string' || !/^(?:Codex Desktop|thaliris-observatory(?:-wish)?)\/0\.171\.0-alpha\.13(?:\s|$)/.test(userAgent) ||
         typeof home !== 'string') {
       throw new NativeError('Codex Desktop project registration is unavailable for this installation. The verified registry requires the Windows Desktop MSIX 26.1117.4957.0.');
     }
@@ -208,7 +213,7 @@ export class NativeClient extends EventEmitter {
       this.pending.clear(); this.ready = undefined; this.emit('transportError', 'Native transport ended; execution outcome UNKNOWN');
     };
     child.once('error', lost); child.once('exit', lost);
-    const init = await this.rpc('initialize', { clientInfo: { name: 'thaliris-observatory-wish', version: '1.0.0' }, capabilities: { experimentalApi: true } });
+    const init = await this.rpc('initialize', { clientInfo: { name: 'thaliris-observatory', version: '1.0.0' }, capabilities: { experimentalApi: true } });
     if (typeof init.codexHome !== 'string' || path.resolve(init.codexHome).toLowerCase() !== path.resolve(desktopHome).toLowerCase()) {
       this.close(); throw new NativeError('Native initialize did not corroborate desktop CODEX_HOME');
     }
@@ -228,7 +233,7 @@ export class NativeClient extends EventEmitter {
     return this.restarting;
   }
 
-  async request(method: string, params: unknown, timeoutMs = 45_000): Promise<any> {
+  async request(method: string, params: unknown, timeoutMs = DEFAULT_WISH_LOOP.rpcTimeoutMs): Promise<any> {
     const generation = this.child;
     try { return await this.rpc(method, params, timeoutMs); }
     catch (error) {
@@ -239,7 +244,7 @@ export class NativeClient extends EventEmitter {
     }
   }
 
-  private rpc(method: string, params: unknown, timeoutMs = 45_000): Promise<any> {
+  private rpc(method: string, params: unknown, timeoutMs = DEFAULT_WISH_LOOP.rpcTimeoutMs): Promise<any> {
     if (!this.child || this.child.exitCode !== null) return Promise.reject(new NativeError('Native transport unavailable'));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {

@@ -1,3 +1,4 @@
+import { DEFAULT_LOOPBACK_HOST } from '../../../shared/defaults.mjs';
 import crypto from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 
@@ -9,7 +10,7 @@ export interface SecurityOptions {
 }
 
 export function allowedHosts(port: number): Set<string> {
-  return new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+  return new Set([`${DEFAULT_LOOPBACK_HOST}:${port}`, `localhost:${port}`]);
 }
 
 /** DNS-rebinding guard: the Host header must name our loopback origin. Applied to every request. */
@@ -23,7 +24,7 @@ export function originOk(req: IncomingMessage, o: SecurityOptions): boolean {
   const origin = req.headers.origin;
   if (origin === undefined) return true;
   const p = o.port();
-  const ok = new Set([`http://127.0.0.1:${p}`, `http://localhost:${p}`, ...o.extraOrigins]);
+  const ok = new Set([`http://${DEFAULT_LOOPBACK_HOST}:${p}`, `http://localhost:${p}`, ...o.extraOrigins]);
   return ok.has(String(origin).toLowerCase());
 }
 

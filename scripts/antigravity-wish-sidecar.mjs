@@ -1,15 +1,18 @@
+import {
+  DEFAULT_ANTIGRAVITY_EXE_SEGMENTS, DEFAULT_LOOPBACK_HOST, DEFAULT_WISH_LOOP, DEFAULT_SIDECAR_PORT,
+  resolveObservatoryHome,
+} from '../shared/defaults.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { resolveWebhookSecret } from '../server/src/wish/webhook-secret.ts';
 import { digestPrompt, stopDirectory } from './antigravity-wish-stop.mjs';
 
-const defaultPort = 8123;
+const executableName = DEFAULT_ANTIGRAVITY_EXE_SEGMENTS.at(-1);
 const nativeTimeoutMs = 120_000;
 const maxBodyBytes = 1024 * 1024;
 const maxNativeOutputBytes = 16 * 1024 * 1024;
@@ -423,7 +426,7 @@ export function createWishSidecar({ secret, dataDir, workspace, allowedWorkspace
     return Array.isArray(configured) && configured.some(entry => workspaceIdentity(entry) === identity);
   }
 
-  const ttl = Number(process.env.WISH_SIDECAR_LOCK_TTL_MS ?? 240000);
+  const ttl = Number(process.env.WISH_SIDECAR_LOCK_TTL_MS ?? DEFAULT_WISH_LOOP.sidecarLockTtlMs);
   if (!Number.isSafeInteger(ttl) || ttl <= 0) throw new Error('WISH_SIDECAR_LOCK_TTL_MS must be a positive integer');
   const state = openState(dataDir);
   const activeEvents = new Map();
@@ -627,16 +630,16 @@ export function createWishSidecar({ secret, dataDir, workspace, allowedWorkspace
 }
 
 function run() {
-  const port = process.env.WISH_SIDECAR_PORT ?? String(defaultPort);
+  const port = process.env.WISH_SIDECAR_PORT ?? String(DEFAULT_SIDECAR_PORT);
   if (!/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
     throw new Error('WISH_SIDECAR_PORT must be a TCP port');
   }
   const dataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
   const nativeExecutable = process.env.WISH_SIDECAR_AGENTAPI_EXE;
-  if (nativeExecutable && (!path.isAbsolute(nativeExecutable) || path.basename(nativeExecutable).toLowerCase() !== 'language_server.exe')) {
-    throw new Error('WISH_SIDECAR_AGENTAPI_EXE must be an absolute language_server.exe path');
+  if (nativeExecutable && (!path.isAbsolute(nativeExecutable) || path.basename(nativeExecutable).toLowerCase() !== executableName)) {
+    throw new Error('WISH_SIDECAR_AGENTAPI_EXE must be an absolute ' + executableName + ' path');
   }
-  const observatoryHome = process.env.WISH_SIDECAR_SECRETS_HOME ?? process.env.OBSERVATORY_HOME ?? path.join(os.homedir(), '.thaliris-observatory');
+  const observatoryHome = resolveObservatoryHome(process.env.WISH_SIDECAR_SECRETS_HOME);
   const server = createWishSidecar({
     secret: () => resolveWebhookSecret(observatoryHome, process.env.WISH_SIDECAR_MANIFEST),
     dataDir,
@@ -650,7 +653,7 @@ function run() {
     process.exitCode = 1;
     server.close();
   });
-  server.listen(Number(port), '127.0.0.1');
+  server.listen(Number(port), DEFAULT_LOOPBACK_HOST);
   process.once('SIGINT', () => server.close());
   process.once('SIGTERM', () => server.close());
 }

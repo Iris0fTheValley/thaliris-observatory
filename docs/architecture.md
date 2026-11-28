@@ -217,7 +217,7 @@ default `claude` / `codex`), `allowDangerousRunModes` (default `false`). Environ
 
 * Read the token from `document.querySelector('meta[name="observatory-token"]').content` and send it
   as `X-Observatory-Token` on POSTs with `Content-Type: application/json`.
-* In `npm run dev` the server allows `http://localhost:5173` and gets a fixed token from
+* In `npm run dev` the default Vite origin is `http://127.0.0.1:5173`. The API server also allows `http://localhost:5173` and gets a fixed token from
   `OBSERVATORY_TOKEN`; the same value is exported as `VITE_OBSERVATORY_TOKEN` for the dev server.
   Proxy `/api` to `http://127.0.0.1:7842` **with the Host header rewritten** (`changeOrigin: true`),
   otherwise the Host check refuses the request.

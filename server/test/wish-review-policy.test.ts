@@ -10,7 +10,7 @@ test('local rework accepts supported documentation, configuration and scripts at
   t.after(() => rmrf(workspace));
   const finding = (file: string, line = 2) => ({ file, line, issue: 'Fix the incorrect value.' });
   const classify = (findings: ReturnType<typeof finding>[], policy = {}) =>
-    classifyAuditFailure(workspace, 'WISH_REWORK ' + JSON.stringify({ kind: 'code', in_scope: true, spec_conflict: false, findings, ...policy }));
+    classifyAuditFailure(workspace, 'REWORK_FINDINGS ' + JSON.stringify({ kind: 'code', in_scope: true, spec_conflict: false, findings, ...policy }));
   for (const ext of ['md', 'json', 'jsonc', 'toml', 'yaml', 'yml', 'cmd', 'bat', 'vbs', 'txt']) {
     const file = 'example.' + ext;
     fs.writeFileSync(path.join(workspace, file), 'Title\nIncorrect value');
@@ -24,4 +24,8 @@ test('local rework accepts supported documentation, configuration and scripts at
   }
   assert.equal((await classify([valid], { in_scope: false })).rework, undefined);
   assert.equal((await classify([valid], { spec_conflict: true })).rework, undefined);
+  const legacy = await classifyAuditFailure(workspace, 'FAIL example.md:2\nWISH_REWORK ' + JSON.stringify({
+    kind: 'code', in_scope: true, spec_conflict: false, findings: [valid],
+  }));
+  assert.deepEqual(legacy, { locations: ['example.md:2'] });
 });

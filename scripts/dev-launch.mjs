@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // Hot-reload developer launcher: starts scripts/dev.mjs without building web/dist,
 // waits for Vite HMR, then opens the development origin.
+import { DEFAULT_LOOPBACK_HOST, DEFAULT_VITE_ORIGIN } from '../shared/defaults.mjs';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const origin = process.env.OBSERVATORY_DEV_ORIGIN ?? 'http://localhost:5173';
+const vitePort = process.env.OBSERVATORY_VITE_PORT;
+const origin = process.env.OBSERVATORY_DEV_ORIGIN ?? (vitePort ? `http://${DEFAULT_LOOPBACK_HOST}:${vitePort}` : DEFAULT_VITE_ORIGIN);
 const healthUrl = new URL(origin);
 const child = spawn(process.execPath, [path.join(root, 'scripts', 'dev.mjs')], {
   cwd: root,

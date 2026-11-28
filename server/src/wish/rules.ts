@@ -1,5 +1,5 @@
+import { resolveObservatoryHome } from '../../../shared/defaults.mjs';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 export const defaultWishRules = `# 许愿层
@@ -28,5 +28,5 @@ export function readPromptOverride(home: string | undefined, key: string): strin
   }
 }
 
-const home = process.env.OBSERVATORY_HOME ?? path.join(os.homedir(), '.thaliris-observatory');
+const home = resolveObservatoryHome();
 export const wishRules = readPromptOverride(home, 'wishRules') ?? defaultWishRules;

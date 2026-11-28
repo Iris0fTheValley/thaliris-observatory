@@ -11,9 +11,9 @@
 // - Prints a statusline: either the output of $OBSERVATORY_STATUSLINE_CHAIN (your previous statusline
 //   command, fed the same stdin) or a compact default.
 // - Never fails the statusline: every error is swallowed.
+import { resolveObservatoryHome } from '../shared/defaults.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 const chunks = [];
@@ -39,7 +39,7 @@ function capture(input) {
   if (!rl || typeof rl !== 'object') return;
   const pick = (w) => (w && typeof w === 'object' ? { used_percentage: w.used_percentage, resets_at: w.resets_at } : null);
   const rate_limits = { five_hour: pick(rl.five_hour), seven_day: pick(rl.seven_day) };
-  const home = process.env.OBSERVATORY_HOME || path.join(os.homedir(), '.thaliris-observatory');
+  const home = resolveObservatoryHome(process.env.OBSERVATORY_HOME || undefined);
   const dir = path.join(home, 'quota');
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, 'claude-statusline.jsonl');

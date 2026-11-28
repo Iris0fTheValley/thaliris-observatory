@@ -30,6 +30,7 @@ import type { RelayDriver, RelayKind, RelayPacket } from '../src/wish/relay.ts';
 import { independentCodexRelay } from '../src/wish/relay-codex.ts';
 
 const contract = { goal: 'A single authorized milestone', acceptance: ['npm test'], autonomy: 'Continue within existing authority', context_pointers: ['server/src/x.ts:7'] };
+const wishProtocolLeak = /\b(?:WISH_[A-Z_]+|WAKE_WISH|wish_[a-z_]+)\b|许愿|\bWish\b/i;
 const acceptanceMarker = (scope: typeof contract, index: number, state: string) => 'WISH_ACCEPTANCE ' + JSON.stringify({
   contract_sha256: createHash('sha256').update(JSON.stringify([scope.goal, scope.acceptance, scope.autonomy])).digest('hex'), index, state,
 });
@@ -194,7 +195,7 @@ function emitFriction(controller: LoopNative, run: any, reason: string) {
 function finish(controller: LoopNative, run: any, text = 'Milestone completed.') {
   controller.complete(run.thread_id, run.turn_id, text);
 }
-const localFailure = 'FAIL repair.ts:1 requires correction.\nWISH_REWORK ' + JSON.stringify({ kind: 'code', spec_conflict: false, in_scope: true, findings: [{ file: 'repair.ts', line: 1, issue: 'A locally reproducible mismatch needs the smallest source correction.' }] });
+const localFailure = 'FAIL repair.ts:1 requires correction.\nREWORK_FINDINGS ' + JSON.stringify({ kind: 'code', spec_conflict: false, in_scope: true, findings: [{ file: 'repair.ts', line: 1, issue: 'A locally reproducible mismatch needs the smallest source correction.' }] });
 const steerCalls = (n: LoopNative) => n.calls.filter((c) => c.method === 'turn/steer');
 
 test('loop filters ordinary and unchanged events, batches important native shapes, and claims the tuple across restart', async () => {
@@ -434,8 +435,12 @@ test('Codex user relay captures full native output and releases without self-eva
   const x = world(assessment('WAKE_WISH'), false, undefined, { config: { mode: 'relay' }, driver: () => undefined });
   try {
     const bound = await x.bindExisting();
-    const sent = x.bridge.relaySend({ ...x.a, text: 'User text sent to the bound Codex', switch_to: 'codex-desktop' });
+    const text = 'User text sent to the bound Codex';
+    const sent = x.bridge.relaySend({ ...x.a, text, switch_to: 'codex-desktop' });
     const turn = await until(() => x.controller.threads.get(bound.thread_id)?.turns.at(-1), (t) => t?.status === 'inProgress', 'Codex relay begin');
+    const { params } = x.controller.calls.findLast(({ method }) => method === 'turn/start')!;
+    assert.deepEqual(params.input, [{ type: 'text', text, text_elements: [] }]);
+    assert.doesNotMatch(JSON.stringify(params), wishProtocolLeak);
     const reply = 'Native complete text🪴\n'.repeat(3600);
     x.controller.event(bound.thread_id, turn.id, 'item/completed', { item: { id: 'phase-1', type: 'agentMessage', text: 'Progress retained' } });
     x.controller.complete(bound.thread_id, turn.id, reply);
@@ -586,8 +591,10 @@ test('system Codex relay resumes only an independently verified Desktop Wish pee
   const driver = independentCodexRelay(() => peer, () => 3000, (id) => id === 'owned-controller');
   const packet: RelayPacket = { event_id: '4afaacf8-9d4d-4446-b617-3a18c6c0a8b5', type: 'WAKE_WISH', workspace: x.a.workspace, session: 'main',
     wish_session_key: wishSessionKey(x.a.workspace, 'main'), thread_id: 'owned-controller', turn_id: 'controller-turn', git_head: null,
-    ds_assessment: null, audit_verdict: null, last_3_messages: [], context_pointers: [], rework_count: 0, wake_count: 1,
+    ds_assessment: { action: 'WAKE_WISH', category: 'next_milestone', reason: 'Use wish_status to inspect the report' },
+    audit_verdict: 'PASS', last_3_messages: ['WISH_INTERNAL_REVIEW private context'], context_pointers: ['src/peer.ts:42'], rework_count: 0, wake_count: 1,
     relay: { sender: 'system', text: 'Look at the work from the Wish level' }, target_session_id: 'owned-controller',
+    fallback_from: { client_kind: 'claude-code', reason: 'timeout', may_have_executed: true },
   };
   try {
     assert.deepEqual(await driver.send(packet, () => true), { status: 'failed', reason: 'independent_codex_peer_unconfirmed' });
@@ -595,6 +602,12 @@ test('system Codex relay resumes only an independently verified Desktop Wish pee
     const result = driver.send({ ...packet, target_session_id: 'wish-peer' }, () => true);
     const turn = await until<{ id: string } | undefined>(() => peer.threads.get('wish-peer').turns.at(-1), Boolean, 'independent Codex peer started');
     assert.ok(turn);
+    const start = peer.calls.findLast(({ method }) => method === 'turn/start')!.params.input[0].text as string;
+    assert.match(start, /Independent review passed\..*earlier attempt may have executed/);
+    assert.deepEqual(JSON.parse(start.slice(start.lastIndexOf('\n') + 1)), {
+      workspace: x.a.workspace, git_head: null, context_pointers: ['src/peer.ts:42'],
+    });
+    assert.doesNotMatch(start, wishProtocolLeak);
     peer.complete('wish-peer', turn.id, 'Independent Wish reply');
     assert.deepEqual(await result, { status: 'completed', session_id: 'wish-peer', result: 'Independent Wish reply', desktop_visibility: 'openable' });
     assert.ok(peer.calls.filter((call) => call.params.threadId !== undefined).every((call) => call.params.threadId === 'wish-peer'));
@@ -769,7 +782,7 @@ test('a lost steer ACK waits for exact same-turn native input and preserves a la
   } finally { release.resolve(); x.cleanup(); }
 });
 
-test('start, steer, automatic rework and audit prompts omit Controller reporting markers', async () => {
+test('native start, steer, rework and audit requests contain no Wish protocol metadata', async () => {
   const x = world(assessment('AUDIT'), true);
   try {
     await x.bind();
@@ -783,7 +796,11 @@ test('start, steer, automatic rework and audit prompts omit Controller reporting
     finish(x.controller, initial);
     const audit = await until(() => x.status(true).catch(() => null), (s) => s?.status === 'running', 'independent audit starts');
     const auditPrompt = x.auditor.calls.findLast(({ method }) => method === 'turn/start')!.params.input[0].text;
-    assert.match(auditPrompt, /WISH_REWORK \{/);
+    const auditThread = x.auditor.calls.findLast(({ method }) => method === 'thread/start')!.params;
+    assert.equal(auditThread.sandbox, 'read-only');
+    assert.equal(auditThread.approvalPolicy, 'never');
+    assert.deepEqual(auditThread.dynamicTools.map((tool: { name: string }) => tool.name), ['readonly_inspect']);
+    assert.match(auditPrompt, /REWORK_FINDINGS \{/);
     assert.deepEqual(JSON.parse(auditPrompt.slice(auditPrompt.indexOf('\n{') + 1)), correction);
     x.auditor.complete(audit.thread_id, audit.turn_id, localFailure);
     await until(x.status, (s) => s.status === 'running' && s.turn_id !== initial.turn_id, 'automatic rework starts');
@@ -792,9 +809,11 @@ test('start, steer, automatic rework and audit prompts omit Controller reporting
     assert.match(rework.slice(0, boundary), /新鲜独立审查提交了以下局部发现/);
     assert.deepEqual(JSON.parse(rework.slice(boundary + 1)), {
       contract: correction,
-      audit_findings: { kind: 'code', findings: JSON.parse(localFailure.split('WISH_REWORK ')[1]).findings },
+      audit_findings: { kind: 'code', findings: JSON.parse(localFailure.split('REWORK_FINDINGS ')[1]).findings },
     });
-    for (const prompt of [start, steer, auditPrompt, rework]) assert.doesNotMatch(prompt, /WISH_ACCEPTANCE|WISH_MILESTONE_COMPLETE/);
+    for (const { method, params } of [...x.controller.calls, ...x.auditor.calls]) {
+      if (['thread/start', 'turn/start', 'turn/steer'].includes(method)) assert.doesNotMatch(JSON.stringify(params), wishProtocolLeak);
+    }
   } finally { x.cleanup(); }
 });
 
@@ -1780,8 +1799,9 @@ test('last-dispatcher failure persists attempts and replays notification to Elec
       once() {}
       show() { shows++; }
     } };
-    const require = createRequire(import.meta.url);
-    const source = fs.readFileSync(new URL('../../electron/main.cjs', import.meta.url), 'utf8');
+    const main = new URL('../../electron/main.cjs', import.meta.url);
+    const require = createRequire(main);
+    const source = fs.readFileSync(main, 'utf8');
     const adapter = runInNewContext(source + '\n({ start: watchWishNotifications, disconnect: () => notificationRequest.destroy() })', {
       require: (name: string) => name === 'electron' ? electron : require(name),
       process: { env: { OBSERVATORY_HOME: w.appHome, OBSERVATORY_PORT: String(reopenedPort) } }, URL, AbortSignal, setTimeout, clearTimeout,
@@ -2109,7 +2129,7 @@ test('automatic cold audit waits for other owned work ending in a decision reque
   } finally { x.cleanup(); }
 });
 
-test('only fresh native-attributed readonly independent PASS skips routine audit and sentinel errors force it despite a circuit', async () => {
+test('legacy internal review markers never replace independent audit, even when the old setting is enabled', async () => {
   for (const variant of ['routine', 'stale', 'unattributed', 'writable', 'wrong-role', 'critical', 'cross-module', 'sentinel-error']) {
     const x = world(variant === 'sentinel-error' ? sentinelFault('http_5xx') : assessment('AUDIT'), true);
     try {
@@ -2147,26 +2167,17 @@ test('only fresh native-attributed readonly independent PASS skips routine audit
       x.controller.event(run.thread_id, run.turn_id, 'item/completed', { item });
       if (variant === 'stale') fs.appendFileSync(path.join(x.a.workspace, 'repair.ts'), 'change');
       finish(x.controller, run, variant === 'sentinel-error' ? 'Which option should we implement?' : undefined);
-      if (variant === 'routine') {
-        const result = await until(() => x.delivered[0], Boolean, 'fresh internal PASS routes in the default mode');
-        assert.equal(result.packet.type, 'audit_pass');
-        assert.equal(result.force, false);
-        assert.match(result.packet.report ?? '', /Independent audit PASS; ready to verify or advance\./);
-        assert.ok(result.packet.context_pointers.includes('repair.ts:1'));
-        assert.ok(result.packet.report?.includes('repair.ts:1'));
-        assert.ok(result.packet.trajectory_rollup!.acceptance.items.every(({ state }) => state === 'verified'));
-        assert.equal(x.auditor.calls.length, 0);
-      } else {
-        const audit = await until(() => x.status(true).catch(() => null), (s) => s?.status === 'running', 'cold audit remains required: ' + variant);
-        if (variant === 'cross-module') assert.doesNotMatch(x.inputs[0].checkpoint, /scope/);
-        if (variant === 'sentinel-error') {
-          assert.equal(x.inputs[0].diff, 'Native changes observed in this turn.');
-          assert.notEqual(audit.thread_id, run.thread_id);
-          assert.equal(x.auditor.calls.find(({ method }) => method === 'thread/start')?.params.sandbox, 'read-only');
-          assert.equal((await x.status()).loop.circuit_open, 'rework_limit');
-          assert.equal(x.controller.calls.some(({ method, params }) => method === 'thread/read' && params.threadId === child), false);
-          assert.equal(x.delivered.length, 0);
-        }
+      const audit = await until(() => x.status(true).catch(() => null), (s) => s?.status === 'running', 'cold audit remains required: ' + variant);
+      assert.notEqual(audit.thread_id, run.thread_id);
+      assert.equal(x.auditor.calls.find(({ method }) => method === 'thread/start')?.params.sandbox, 'read-only');
+      assert.equal(x.controller.calls.some(({ method, params }) => method === 'thread/read' && params.threadId === child), false);
+      assert.equal(x.delivered.length, 0);
+      const rollup = Object.values(x.bridge.bindings)[0].loop!.trajectory_rollup!;
+      assert.ok(rollup.acceptance_ledger!.items.every(({ state }) => state !== 'verified'));
+      if (variant === 'cross-module') assert.doesNotMatch(x.inputs[0].checkpoint, /scope/);
+      if (variant === 'sentinel-error') {
+        assert.equal(x.inputs[0].diff, 'Native changes observed in this turn.');
+        assert.equal((await x.status()).loop.circuit_open, 'rework_limit');
       }
     } finally { x.cleanup(); }
   }
@@ -2288,7 +2299,7 @@ test('fresh audit FAIL records file positions without changing ledger items from
       const run = await x.bridge.call('wish_send', { ...x.a, ...scoped });
       finish(x.controller, run);
       const audit = await until(() => x.status(true).catch(() => null), (s) => s?.status === 'running', 'independent audit');
-      x.auditor.complete(audit.thread_id, audit.turn_id, 'FAIL repair.ts:1\nWISH_REWORK ' + JSON.stringify({
+      x.auditor.complete(audit.thread_id, audit.turn_id, 'FAIL repair.ts:1\nREWORK_FINDINGS ' + JSON.stringify({
         kind, spec_conflict, in_scope, findings: [{ file, line, issue: 'Out of scope or unsupported decision.' }],
       }) + (kind === 'test' ? '\n' + acceptanceMarker(scoped, 1, 'failed') : ''));
       const result = await until(() => x.delivered[0], Boolean, 'FAIL escalates');
