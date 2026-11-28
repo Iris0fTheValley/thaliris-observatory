@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
@@ -15,11 +16,20 @@ const maxNativeOutputBytes = 16 * 1024 * 1024;
 const safeId = (id) => typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(id);
 
 function workspaceIdentity(workspace) {
-  if (typeof workspace !== 'string' || !path.isAbsolute(workspace)) return;
+  if (typeof workspace !== 'string' || !path.isAbsolute(workspace) ||
+      (process.platform === 'win32' && path.parse(workspace).root.length === 1)) return;
   try {
     const actual = realpathSync.native(workspace);
     if (statSync(actual).isDirectory()) return process.platform === 'win32' ? actual.toLowerCase() : actual;
   } catch { /* An unresolvable workspace cannot use this Sidecar. */ }
+}
+
+function readWorkspaceRegistry(file) {
+  try {
+    if (!lstatSync(file).isFile()) return;
+    const registry = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    if (registry && typeof registry === 'object' && !Array.isArray(registry)) return registry;
+  } catch { /* An unreadable registry grants no workspace access. */ }
 }
 
 class NativeFailure extends Error {
@@ -152,7 +162,7 @@ function singleHeader(request, name) {
   return values?.length === 1 ? values[0] : undefined;
 }
 
-async function readPacket(request, secret, workspace, unlock) {
+async function readPacket(request, secret, isWorkspaceAllowed, unlock, implicitUnlockWorkspace) {
   const signature = singleHeader(request, 'x-wish-signature');
   if (!signature || !/^sha256=[a-f0-9]{64}$/.test(signature)) {
     request.resume();
@@ -184,7 +194,8 @@ async function readPacket(request, secret, workspace, unlock) {
         !/^[a-f0-9]{64}$/.test(packet.wish_session_key) || (packet.blocking_event_id !== undefined && !safeId(packet.blocking_event_id))) {
       return failure(400, 'invalid_unlock');
     }
-    if (packet.workspace !== undefined && workspaceIdentity(packet.workspace) !== workspace) return failure(403, 'workspace_mismatch');
+    const workspace = packet.workspace === undefined ? implicitUnlockWorkspace : packet.workspace;
+    if (!isWorkspaceAllowed(workspace)) return failure(403, 'workspace_mismatch', safeId(packet.event_id) ? packet.event_id : undefined);
     if (packet.event_id === undefined && singleHeader(request, 'x-wish-event-id') === undefined) return { packet };
   }
   if (!safeId(packet?.event_id) || singleHeader(request, 'x-wish-event-id') !== packet.event_id) {
@@ -199,7 +210,7 @@ async function readPacket(request, secret, workspace, unlock) {
       typeof packet.relay?.text !== 'string' || !packet.relay.text.trim()) {
     return failure(400, 'invalid_packet', packet.event_id);
   }
-  if (workspaceIdentity(packet.workspace) !== workspace) return failure(403, 'workspace_mismatch', packet.event_id);
+  if (!isWorkspaceAllowed(packet.workspace)) return failure(403, 'workspace_mismatch', packet.event_id);
   return { packet, hash: createHash('sha256').update(body).digest('hex') };
 }
 
@@ -388,14 +399,30 @@ function isNewTurnWake(packet, previousTurn) {
     Boolean(packet.turn_id && packet.turn_id !== previousTurn);
 }
 
-export function createWishSidecar({ secret, dataDir, workspace, driver }) {
+export function createWishSidecar({ secret, dataDir, workspace, allowedWorkspaces = [], observatoryHome, driver }) {
   const signingKey = typeof secret === 'function' ? secret : () => secret;
   if (!signingKey()?.trim()) throw new Error('WISH_WAKE_WEBHOOK_SECRET is required');
   if (typeof dataDir !== 'string' || !path.isAbsolute(dataDir)) {
     throw new Error('ANTIGRAVITY_EXECUTABLE_DATA_DIR must be an absolute path');
   }
   const boundWorkspace = workspaceIdentity(workspace);
-  if (!boundWorkspace) throw new Error('WISH_SIDECAR_WORKSPACE must be an absolute directory');
+  if (workspace !== undefined && !boundWorkspace) throw new Error('WISH_SIDECAR_WORKSPACE must be an absolute directory');
+  const allowed = new Set(allowedWorkspaces.map(workspaceIdentity).filter(Boolean));
+  if (!boundWorkspace && !allowed.size && !observatoryHome) throw new Error('A Sidecar workspace or Observatory home is required');
+  const implicitUnlockWorkspace = !observatoryHome && !allowed.size ? workspace : undefined;
+
+  function isWorkspaceAllowed(input) {
+    const identity = workspaceIdentity(input);
+    if (!identity) return false;
+    if (identity === boundWorkspace || allowed.has(identity)) return true;
+    if (!observatoryHome) return false;
+    const bindings = readWorkspaceRegistry(path.join(observatoryHome, 'wish-bindings.json'))?.bindings;
+    if (bindings && typeof bindings === 'object' && !Array.isArray(bindings) &&
+        Object.values(bindings).some(binding => workspaceIdentity(binding?.workspace) === identity)) return true;
+    const configured = readWorkspaceRegistry(path.join(observatoryHome, 'config.json'))?.thalirisWorkspaces;
+    return Array.isArray(configured) && configured.some(entry => workspaceIdentity(entry) === identity);
+  }
+
   const ttl = Number(process.env.WISH_SIDECAR_LOCK_TTL_MS ?? 240000);
   if (!Number.isSafeInteger(ttl) || ttl <= 0) throw new Error('WISH_SIDECAR_LOCK_TTL_MS must be a positive integer');
   const state = openState(dataDir);
@@ -577,7 +604,7 @@ export function createWishSidecar({ secret, dataDir, workspace, driver }) {
           return;
         }
         const isUnlock = request.url === '/wish/unlock';
-        const input = await readPacket(request, key, boundWorkspace, isUnlock);
+        const input = await readPacket(request, key, isWorkspaceAllowed, isUnlock, implicitUnlockWorkspace);
         if (isUnlock && input.packet) {
           const { wish_session_key, event_id, blocking_event_id } = input.packet;
           const cleared = unlock(wish_session_key, blocking_event_id);
@@ -609,10 +636,13 @@ function run() {
   if (nativeExecutable && (!path.isAbsolute(nativeExecutable) || path.basename(nativeExecutable).toLowerCase() !== 'language_server.exe')) {
     throw new Error('WISH_SIDECAR_AGENTAPI_EXE must be an absolute language_server.exe path');
   }
+  const observatoryHome = process.env.WISH_SIDECAR_SECRETS_HOME ?? process.env.OBSERVATORY_HOME ?? path.join(os.homedir(), '.thaliris-observatory');
   const server = createWishSidecar({
-    secret: () => resolveWebhookSecret(process.env.WISH_SIDECAR_SECRETS_HOME, process.env.WISH_SIDECAR_MANIFEST),
+    secret: () => resolveWebhookSecret(observatoryHome, process.env.WISH_SIDECAR_MANIFEST),
     dataDir,
     workspace: process.env.WISH_SIDECAR_WORKSPACE,
+    allowedWorkspaces: process.env.WISH_SIDECAR_WORKSPACES?.split(path.delimiter).filter(Boolean),
+    observatoryHome,
     driver: createAgentApiDriver(nativeExecutable ? { dataDir, executable: nativeExecutable, argvPrefix: ['agentapi'] } : { dataDir }),
   });
   server.on('error', (error) => {

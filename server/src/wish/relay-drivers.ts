@@ -121,6 +121,13 @@ function claude(executable: string, timeout: number, launch: ClaudeSpawn, comman
   };
 }
 
+function existingAbsoluteDirectory(workspace: unknown): workspace is string {
+  if (typeof workspace !== 'string' || !path.isAbsolute(workspace) ||
+      (process.platform === 'win32' && path.parse(workspace).root.length === 1)) return false;
+  try { return fs.statSync(workspace, { throwIfNoEntry: false })?.isDirectory() === true; }
+  catch { return false; }
+}
+
 async function recoverSidecar(endpoint: string, packet: RelayPacket, manifestPath: string, home: string | undefined, canSend: () => boolean, own?: (child: ChildProcess) => void) {
   const url = trustedLoopback(endpoint);
   const manifest = readLocalObject(manifestPath);
@@ -131,13 +138,19 @@ async function recoverSidecar(endpoint: string, packet: RelayPacket, manifestPat
   if (url.protocol !== 'http:' || url.search || url.hostname !== '127.0.0.1' || url.pathname !== '/wish' || url.port !== String(env?.WISH_SIDECAR_PORT ?? 8123) ||
       !Array.isArray(manifest?.args) || manifest.args.length !== 1 || manifest.args[0] !== script ||
       typeof manifest.command !== 'string' || !path.isAbsolute(manifest.command) || !trustedNodes.some(node => path.relative(node, manifest.command) === '') || !/^node(?:\.exe)?$/i.test(path.basename(manifest.command)) ||
-      !fs.statSync(manifest.command, { throwIfNoEntry: false })?.isFile() ||
-      typeof env?.WISH_SIDECAR_WORKSPACE !== 'string' || !path.isAbsolute(env.WISH_SIDECAR_WORKSPACE) ||
-      path.relative(env.WISH_SIDECAR_WORKSPACE, packet.workspace) !== '') return;
-  const secret = resolveWebhookSecret(home, manifestPath);
+      !fs.statSync(manifest.command, { throwIfNoEntry: false })?.isFile()) return;
+  const workspace = env?.WISH_SIDECAR_WORKSPACE;
+  const workspaces = env?.WISH_SIDECAR_WORKSPACES;
+  const configuredHome = home ?? process.env.OBSERVATORY_HOME;
+  if ((workspace !== undefined && !existingAbsoluteDirectory(workspace)) ||
+      (workspaces !== undefined && (typeof workspaces !== 'string' || !workspaces.split(path.delimiter).every(existingAbsoluteDirectory))) ||
+      (workspace === undefined && workspaces === undefined && !configuredHome) ||
+      !existingAbsoluteDirectory(packet.workspace)) return;
+  const observatoryHome = configuredHome ?? path.join(os.homedir(), '.thaliris-observatory');
+  const secret = resolveWebhookSecret(observatoryHome, manifestPath);
   const installed = path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData/Local'),
     'Programs/Antigravity/resources/bin/language_server.exe');
-  const native = env.WISH_SIDECAR_AGENTAPI_EXE;
+  const native = env?.WISH_SIDECAR_AGENTAPI_EXE;
   if (!secret || native && (typeof native !== 'string' || !path.isAbsolute(native) ||
       path.relative(installed, native) !== '' || !fs.lstatSync(native, { throwIfNoEntry: false })?.isFile())) return;
   const allowed = new Set(['SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
@@ -150,8 +163,10 @@ async function recoverSidecar(endpoint: string, packet: RelayPacket, manifestPat
   };
   if (await probe() || !canSend()) return;
   const child = spawn(manifest.command, [script], { windowsHide: true, stdio: 'ignore', shell: false,
-    env: { ...inherited, WISH_SIDECAR_WORKSPACE: packet.workspace, WISH_SIDECAR_PORT: url.port,
-      WISH_SIDECAR_SECRETS_HOME: home ?? process.env.OBSERVATORY_HOME ?? path.join(os.homedir(), '.thaliris-observatory'),
+    env: { ...inherited, WISH_SIDECAR_PORT: url.port,
+      ...(workspace !== undefined && { WISH_SIDECAR_WORKSPACE: workspace }),
+      ...(workspaces !== undefined && { WISH_SIDECAR_WORKSPACES: workspaces }),
+      WISH_SIDECAR_SECRETS_HOME: observatoryHome, OBSERVATORY_HOME: observatoryHome,
       WISH_SIDECAR_MANIFEST: manifestPath,
       ...(process.env.WISH_WAKE_WEBHOOK_SECRET?.trim() && { WISH_WAKE_WEBHOOK_SECRET: process.env.WISH_WAKE_WEBHOOK_SECRET }),
       ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(os.homedir(), '.gemini/antigravity/sidecar_data/thaliris-wish-relay/data'),

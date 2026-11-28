@@ -24,7 +24,7 @@ import type { RelayBinding, RelayDriver, RelayEntry, RelayKind } from '../wish/r
 import { sidecarProbe, systemStatus } from './system.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 
 export interface AppOptions extends IndexerOptions {
   token?: string;

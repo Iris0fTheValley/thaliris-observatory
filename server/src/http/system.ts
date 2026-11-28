@@ -5,7 +5,6 @@ import type { Config } from '../config.ts';
 import type { Indexer } from '../index/indexer.ts';
 import type { WishBridge } from '../wish/bridge.ts';
 import { reworkCount, sentinelState } from '../wish/loop.ts';
-import { classifyRelayFailure } from '../wish/relay.ts';
 import { trustedLoopback } from '../wish/wake.ts';
 
 /** Cached, background-only health probe. Resolve only the numeric loopback origin and never read response data. */
@@ -88,8 +87,7 @@ export function systemStatus(ix: Indexer, wish: WishBridge, overview: Overview, 
       workspace: b.workspace, session: b.session, status, taskStage: stageByThread.get(b.threadId) ?? null,
       loopEnabled: wish.loop.enabled, circuitOpen, reworkCount: reworkCount(b.loop), wakeCount: b.loop?.wake_count ?? 0,
       sentinelStatus: observed.status, lastAuditVerdict: b.audits.findLast(t => t.auditSnapshot?.result)?.auditSnapshot?.result?.verdict ?? null,
-      ...(failure && { relayFailed: true, relayError: classifyRelayFailure({ status: failure.status as 'failed' | 'unknown',
-        reason: failure.terminal_code ?? failure.reason ?? '', http_status: failure.http_status }) }),
+      ...(failure && { relayFailed: true, relayError: failure.terminal_code || failure.reason || 'unclassified' }),
     };
   });
   return {

@@ -80,6 +80,11 @@ function post(port: number, input: ReturnType<typeof packet>, requestHeaders = {
   });
 }
 
+function unlock(port: number, workspace: string | undefined, signature?: string) {
+  const body = JSON.stringify({ workspace, wish_session_key: key });
+  return request(port, 'POST', '/wish/unlock', body, { 'X-Wish-Signature': signature ?? sign(body) });
+}
+
 async function stop(child: ChildProcess) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   const exited = once(child, 'exit');
@@ -87,7 +92,7 @@ async function stop(child: ChildProcess) {
   await exited;
 }
 
-function fixture(t: TestContext, useStop = false) {
+function fixture(t: TestContext, useStop = false, registration?: { allowedWorkspaces: string[]; observatoryHome: string }) {
   const directory = tempDir();
   const children: ChildProcess[] = [];
   t.after(async () => {
@@ -117,6 +122,7 @@ function fixture(t: TestContext, useStop = false) {
       secret: process.env.WISH_WAKE_WEBHOOK_SECRET,
       dataDir: process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR,
       workspace: ${JSON.stringify(workspace)},
+      ...${JSON.stringify(registration ?? {})},
       driver,
     });
     server.listen(0, '127.0.0.1', () => console.log(server.address().port));
@@ -181,6 +187,8 @@ test('signs original bytes and matches the event header before sending safe argv
   assert.equal((await post(port, packet('unsafe-id', { caller_session_id: '--workspace' }))).status, 400);
   assert.equal((await post(port, packet('wrong-host', { wake_target: { client_kind: 'dsh' } }))).status, 400);
   assert.equal((await post(port, packet('wrong-project', { workspace: fixtureState.dataDir }))).status, 403);
+  assert.equal((await unlock(port, fixtureState.dataDir)).body.code, 'workspace_mismatch');
+  assert.equal((await unlock(port, undefined)).status, 200);
   assert.deepEqual(fixtureState.calls(), []);
 
   const { status, body } = await post(port, input, {}, raw);
@@ -203,6 +211,79 @@ test('signs original bytes and matches the event header before sending safe argv
   assert.ok(!stderr().includes(secret));
   const alias = `${workspace}${path.sep}scripts${path.sep}..`;
   assert.equal((await post(port, packet('workspace-alias', { workspace: alias }))).status, 200);
+});
+
+test('signed Sidecar routes authorize normalized registered workspaces and reread registrations', async (t) => {
+  const home = tempDir();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const bindings = path.join(home, 'wish-bindings.json');
+  const config = path.join(home, 'config.json');
+  const [explicit, registered, configured, unregistered] = ['explicit', 'registered', 'configured', 'unregistered'].map(name => path.join(home, name));
+  for (const cwd of [explicit, registered, configured, unregistered]) fs.mkdirSync(path.join(cwd, 'child'), { recursive: true });
+  const missing = path.join(home, 'missing');
+  const relative = path.relative(process.cwd(), workspace) || '.';
+  const file = path.join(home, 'file');
+  fs.writeFileSync(file, 'fixture');
+  const state = fixture(t, false, { allowedWorkspaces: [explicit, file, missing, relative], observatoryHome: home });
+  const { port } = await state.start();
+  let event = 0;
+  const send = (cwd: string | undefined) => post(port, packet(`workspace-${++event}`, { workspace: cwd }));
+  const rejected = async (cwd: string | undefined) => {
+    for (const result of [await send(cwd), await unlock(port, cwd)]) {
+      assert.equal(result.status, 403);
+      assert.equal(result.body.code, 'workspace_mismatch');
+    }
+  };
+  await rejected(registered);
+  await rejected(configured);
+  assert.equal(state.calls().length, 0);
+  fs.writeFileSync(bindings, JSON.stringify({ bindings: { main: { workspace: registered }, malformed: null, invalid: { workspace: file } },
+    retiredBindings: { old: { workspace: unregistered, history: 'x'.repeat(1024 * 1024) } } }));
+  fs.writeFileSync(config, JSON.stringify({ thalirisWorkspaces: [configured, file, missing, relative, 42] }));
+  for (const cwd of [workspace, `${explicit}${path.sep}child${path.sep}..`, registered, configured]) {
+    assert.equal((await send(cwd)).status, 200);
+    assert.equal((await unlock(port, cwd)).status, 200);
+  }
+  for (const cwd of [unregistered, file, missing, relative, undefined]) await rejected(cwd);
+  assert.equal((await unlock(port, registered, sign('tampered'))).status, 401);
+  assert.equal((await post(port, packet('registered-bad-signature', { workspace: registered }), { 'X-Wish-Signature': sign('tampered') })).status, 401);
+  fs.writeFileSync(bindings, '{broken');
+  await rejected(registered);
+  assert.equal((await send(configured)).status, 200);
+  fs.writeFileSync(config, JSON.stringify({ thalirisWorkspaces: [] }));
+  await rejected(configured);
+  assert.equal(state.calls().length, 5);
+});
+
+test('Sidecar CLI accepts a path-delimited allowlist without a bound workspace', async (t) => {
+  const home = tempDir();
+  const roots = ['first workspace', 'second workspace'].map(name => path.join(home, name));
+  const configured = path.join(home, 'configured');
+  for (const root of [...roots, configured]) fs.mkdirSync(root);
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ thalirisWorkspaces: [configured] }));
+  fs.writeFileSync(path.join(home, 'wish-secrets.json'), JSON.stringify({ wish_wake_webhook_secret: secret }));
+  const reservation = net.createServer();
+  reservation.listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const port = (reservation.address() as net.AddressInfo).port;
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, OBSERVATORY_HOME: home,
+    WISH_SIDECAR_WORKSPACES: roots.join(path.delimiter), WISH_SIDECAR_PORT: String(port),
+    ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(home, 'data') };
+  for (const name of ['WISH_WAKE_WEBHOOK_SECRET', 'WISH_SIDECAR_WORKSPACE', 'WISH_SIDECAR_AGENTAPI_EXE', 'WISH_SIDECAR_SECRETS_HOME', 'WISH_SIDECAR_MANIFEST']) {
+    delete env[name];
+  }
+  const child = spawn(process.execPath, [fileURLToPath(sidecar)], { windowsHide: true, stdio: 'ignore', env });
+  t.after(async () => { await stop(child); fs.rmSync(home, { recursive: true, force: true }); });
+  const deadline = Date.now() + 5000;
+  while ((await request(port, 'GET', '/health').catch(() => undefined))?.status !== 200) {
+    assert.ok(child.exitCode === null && Date.now() < deadline, 'local Sidecar failed to start');
+    await delay(20);
+  }
+  for (const root of [...roots, configured]) assert.equal((await unlock(port, root)).status, 200);
+  const rejected = await unlock(port, home);
+  assert.equal(rejected.status, 403);
+  assert.equal(rejected.body.code, 'workspace_mismatch');
 });
 
 test('deduplicates raw payloads across concurrent requests and restarts and serializes one Wish key', async (t) => {
@@ -677,7 +758,7 @@ test('production Sidecar CLI acknowledges without Stop, fences audit_pass new-tu
     const saved = db.prepare('SELECT response FROM events WHERE id=?').get(reply.body.event_id);
     assert.deepEqual(JSON.parse(String(saved?.response)), reply.body);
   }
-  const body = JSON.stringify({ wish_session_key: key });
+  const body = JSON.stringify({ workspace: project, wish_session_key: key });
   assert.equal((await request(port, 'POST', '/wish/unlock', body)).status, 401);
   assert.equal(locks().length, 1);
   assert.equal((await request(port, 'POST', '/wish/unlock', body, { 'X-Wish-Signature': sign(body) })).status, 200);
@@ -686,7 +767,7 @@ test('production Sidecar CLI acknowledges without Stop, fences audit_pass new-tu
   const count = calls();
   const old = send('slow-generation', 't3');
   await until(() => calls() === count + 1);
-  const oldUnlock = JSON.stringify({ wish_session_key: key, blocking_event_id: 'old-event' });
+  const oldUnlock = JSON.stringify({ workspace: project, wish_session_key: key, blocking_event_id: 'old-event' });
   const staleUnlock = await request(port, 'POST', '/wish/unlock', oldUnlock, { 'X-Wish-Signature': sign(oldUnlock) });
   assert.equal(staleUnlock.body.cleared, false);
   assert.equal(locks()[0].event_id, 'slow-generation');

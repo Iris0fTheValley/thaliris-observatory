@@ -8,8 +8,9 @@ import { createServer } from 'node:net';
 import type { ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import type { Overview } from '../../shared/api.ts';
 import { createApp } from '../src/http/server.ts';
 import { configuredRelayDriver } from '../src/wish/relay-drivers.ts';
 import { WishRelay } from '../src/wish/relay.ts';
@@ -376,61 +377,169 @@ test('fallback records quota, exhausted recovery and human blocks distinctly', a
   }
 });
 
-test('only the pinned local sidecar can be started; it serves health before retry', async () => {
+async function sidecarRecoveryFixture(t: TestContext) {
   const w = buildWorld();
-  const envNames = ['USERPROFILE', 'HOME', 'WISH_RELAY_ANTIGRAVITY_URL', 'WISH_WAKE_WEBHOOK_SECRET', 'NODE_OPTIONS'];
+  const envNames = ['USERPROFILE', 'HOME', 'LOCALAPPDATA', 'OBSERVATORY_HOME', 'WISH_RELAY_ANTIGRAVITY_URL', 'WISH_WAKE_WEBHOOK_SECRET', 'NODE_OPTIONS'];
   const old = new Map(envNames.map(k => [k, process.env[k]]));
   let owned: ChildProcess | undefined;
   const portProbe = createServer();
-  try {
-    process.env.USERPROFILE = process.env.HOME = w.root;
-    delete process.env.WISH_WAKE_WEBHOOK_SECRET;
-    portProbe.listen(0, '127.0.0.1');
-    await once(portProbe, 'listening');
-    const address = portProbe.address();
-    assert.ok(address && typeof address === 'object');
-    const port = String(address.port);
-    await new Promise<void>(resolve => portProbe.close(() => resolve()));
-    const endpoint = process.env.WISH_RELAY_ANTIGRAVITY_URL = 'http://127.0.0.1:' + port + '/wish';
-    const manifest = path.join(w.root, 'sidecar.json');
-    const validScript = fileURLToPath(new URL('../../scripts/antigravity-wish-sidecar.mjs', import.meta.url));
-    const write = (script: string) => fs.writeFileSync(manifest, JSON.stringify({ command: process.execPath, args: [script], env: {
-      WISH_SIDECAR_PORT: port, WISH_SIDECAR_WORKSPACE: w.workspace, WISH_WAKE_WEBHOOK_SECRET: 'sidecar-test',
-    } }));
-    const driver = configuredRelayDriver(w.rt.config, 'antigravity', { home: w.appHome, sidecarManifestPath: manifest, ownSidecar: child => { owned = child; } })!;
-    const packet = { workspace: w.workspace } as RelayPacket;
-    const failure = { status: 'unknown', reason: 'webhook_connection_failed' } as const;
-    write(path.join(w.root, 'untrusted.mjs'));
-    await driver.recover!(packet, failure, () => true);
-    assert.equal(!!owned, false);
-    write(validScript);
-    const altered = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-    altered.env.WISH_SIDECAR_AGENTAPI_EXE = path.join(w.root, 'language_server.exe');
-    fs.writeFileSync(manifest, JSON.stringify(altered));
-    await driver.recover!(packet, failure, () => true);
-    assert.equal(!!owned, false);
-    write(validScript);
-    process.env.NODE_OPTIONS = '--invalid-sidecar-inheritance-test';
-    await driver.recover!(packet, failure, () => true);
-    assert.ok(owned);
-    const health = await fetch(new URL('/health', endpoint));
-    assert.equal(health.status, 200);
-    await health.text();
-    const rejectsMalformedSignedPacket = async (key: string) => (await fetch(endpoint, { method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Wish-Event-Id': 'fixture',
-        'X-Wish-Signature': 'sha256=' + createHmac('sha256', key).update('{}').digest('hex') }, body: '{}' })).status;
-    assert.equal(await rejectsMalformedSignedPacket('sidecar-test'), 400);
-    fs.writeFileSync(path.join(w.appHome, 'wish-secrets.json'), JSON.stringify({ wish_wake_webhook_secret: 'new-sidecar-key' }));
-    assert.equal(await rejectsMalformedSignedPacket('sidecar-test'), 401);
-    assert.equal(await rejectsMalformedSignedPacket('new-sidecar-key'), 400);
-  } finally {
-    if (owned && owned.exitCode === null) {
+  t.after(async () => {
+    if (portProbe.listening) await new Promise<void>(resolve => portProbe.close(() => resolve()));
+    if (owned && owned.exitCode === null && owned.signalCode === null) {
       const closed = once(owned, 'close');
       owned.kill(); await closed;
     }
     for (const [k, v] of old) if (v === undefined) delete process.env[k]; else process.env[k] = v;
     rmrf(w.root);
+  });
+  process.env.USERPROFILE = process.env.HOME = w.root;
+  process.env.LOCALAPPDATA = path.join(w.root, 'AppData', 'Local');
+  delete process.env.OBSERVATORY_HOME;
+  delete process.env.WISH_WAKE_WEBHOOK_SECRET;
+  portProbe.listen(0, '127.0.0.1');
+  await once(portProbe, 'listening');
+  const address = portProbe.address();
+  assert.ok(address && typeof address === 'object');
+  const port = String(address.port);
+  await new Promise<void>(resolve => portProbe.close(() => resolve()));
+  const endpoint = process.env.WISH_RELAY_ANTIGRAVITY_URL = 'http://127.0.0.1:' + port + '/wish';
+  const manifest = path.join(w.root, 'sidecar.json');
+  const validScript = fileURLToPath(new URL('../../scripts/antigravity-wish-sidecar.mjs', import.meta.url));
+  const workspaceB = fs.mkdirSync(path.join(w.root, 'second-workspace'), { recursive: true })!;
+  const unknown = fs.mkdirSync(path.join(w.root, 'unknown-workspace'), { recursive: true })!;
+  const writeManifest = (env: Record<string, unknown> = {}, script = validScript) =>
+    fs.writeFileSync(manifest, JSON.stringify({ command: process.execPath, args: [script],
+      env: { WISH_SIDECAR_PORT: port, WISH_WAKE_WEBHOOK_SECRET: 'sidecar-test', ...env } }));
+  const recovery = (home?: string) => {
+    const driver = configuredRelayDriver(w.rt.config, 'antigravity', { home, sidecarManifestPath: manifest, ownSidecar: child => { owned = child; } })!;
+    const failure = { status: 'unknown', reason: 'webhook_connection_failed' } as const;
+    return (workspace = workspaceB) => driver.recover!({ workspace } as RelayPacket, failure, () => true);
+  };
+  const unlock = async (workspace: string) => {
+    const body = JSON.stringify({ workspace, wish_session_key: wishSessionKey(workspace, 'main') });
+    const response = await fetch(new URL('/wish/unlock', endpoint), { method: 'POST', body,
+      headers: { 'X-Wish-Signature': 'sha256=' + createHmac('sha256', 'sidecar-test').update(body).digest('hex') } });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  const assertHealthy = async () => {
+    assert.ok(owned, 'the recovery driver spawned the Sidecar CLI');
+    const health = await fetch(new URL('/health', endpoint));
+    assert.equal(health.status, 200);
+    await health.text();
+  };
+  return { w, endpoint, manifest, workspaceB, unknown, writeManifest, recovery, unlock, assertHealthy, owned: () => owned };
+}
+
+const workspaceMismatch = { status: 403, body: { status: 'failed', code: 'workspace_mismatch' } };
+
+test('recovery starts only the pinned Sidecar and preserves its manifest workspace for a second registered workspace', async (t) => {
+  const { w, endpoint, manifest, workspaceB, unknown, writeManifest, recovery, unlock, assertHealthy, owned } = await sidecarRecoveryFixture(t);
+  process.env.OBSERVATORY_HOME = path.join(w.root, 'unrelated-app-home');
+  const recover = recovery(w.appHome);
+  const bound = { WISH_SIDECAR_WORKSPACE: w.workspace };
+  writeManifest(bound, path.join(w.root, 'untrusted.mjs'));
+  await recover();
+  assert.equal(owned(), undefined);
+  writeManifest({ ...bound, WISH_SIDECAR_AGENTAPI_EXE: path.join(w.root, 'language_server.exe') });
+  await recover();
+  assert.equal(owned(), undefined);
+  writeManifest({ WISH_SIDECAR_WORKSPACE: manifest });
+  await recover();
+  assert.equal(owned(), undefined);
+  writeManifest(bound);
+  for (const workspace of [manifest, path.join(w.root, 'missing-workspace'), '.']) {
+    await recover(workspace);
+    assert.equal(owned(), undefined);
   }
+  process.env.NODE_OPTIONS = '--invalid-sidecar-inheritance-test';
+  await recover();
+  await assertHealthy();
+  assert.equal((await unlock(w.workspace)).status, 200);
+  assert.deepEqual(await unlock(workspaceB), workspaceMismatch);
+  fs.writeFileSync(path.join(w.appHome, 'wish-bindings.json'), JSON.stringify({ bindings: { second: { workspace: workspaceB } } }));
+  assert.equal((await unlock(workspaceB)).status, 200);
+  assert.deepEqual(await unlock(unknown), workspaceMismatch);
+  const rejectsMalformedSignedPacket = async (key: string) => (await fetch(endpoint, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Wish-Event-Id': 'fixture',
+      'X-Wish-Signature': 'sha256=' + createHmac('sha256', key).update('{}').digest('hex') }, body: '{}' })).status;
+  assert.equal(await rejectsMalformedSignedPacket('sidecar-test'), 400);
+  fs.writeFileSync(path.join(w.appHome, 'wish-secrets.json'), JSON.stringify({ wish_wake_webhook_secret: 'new-sidecar-key' }));
+  assert.equal(await rejectsMalformedSignedPacket('sidecar-test'), 401);
+  assert.equal(await rejectsMalformedSignedPacket('new-sidecar-key'), 400);
+});
+
+test('recovery starts no Sidecar when either optional workspace setting is malformed', async (t) => {
+  const { w, manifest, workspaceB, writeManifest, recovery, owned } = await sidecarRecoveryFixture(t);
+  const recover = recovery();
+  const list = [w.workspace, workspaceB].join(path.delimiter);
+  const invalid = ['', 42, path.join(w.root, 'missing-workspace'), manifest, '.'];
+  for (const value of invalid) {
+    writeManifest({ WISH_SIDECAR_WORKSPACE: value, WISH_SIDECAR_WORKSPACES: list });
+    await recover();
+    assert.equal(owned(), undefined, 'invalid bound workspace: ' + JSON.stringify(value));
+  }
+  for (const value of [...invalid, [w.workspace, '', workspaceB].join(path.delimiter), [w.workspace, '.'].join(path.delimiter)]) {
+    writeManifest({ WISH_SIDECAR_WORKSPACE: w.workspace, WISH_SIDECAR_WORKSPACES: value });
+    await recover();
+    assert.equal(owned(), undefined, 'invalid workspace allowlist: ' + JSON.stringify(value));
+  }
+});
+
+test('recovery starts the real Sidecar with only a workspace allowlist', async (t) => {
+  const { w, workspaceB, unknown, writeManifest, recovery, unlock, assertHealthy } = await sidecarRecoveryFixture(t);
+  const defaultHome = path.join(w.root, '.thaliris-observatory');
+  fs.mkdirSync(defaultHome);
+  fs.writeFileSync(path.join(defaultHome, 'wish-secrets.json'), JSON.stringify({ wish_wake_webhook_secret: 'sidecar-test' }));
+  writeManifest({ WISH_SIDECAR_WORKSPACES: [w.workspace, workspaceB].join(path.delimiter), WISH_WAKE_WEBHOOK_SECRET: undefined });
+  const recover = recovery();
+  await recover();
+  await assertHealthy();
+  assert.equal((await unlock(w.workspace)).status, 200);
+  assert.equal((await unlock(workspaceB)).status, 200);
+  assert.deepEqual(await unlock(unknown), workspaceMismatch);
+});
+
+test('recovery starts the real Sidecar with only an explicitly configured workspace registry', async (t) => {
+  const { w, workspaceB, unknown, writeManifest, recovery, unlock, assertHealthy, owned } = await sidecarRecoveryFixture(t);
+  writeManifest();
+  const recover = recovery();
+  await recover();
+  assert.equal(owned(), undefined, 'the implicit secrets home alone does not enable recovery');
+  process.env.OBSERVATORY_HOME = w.appHome;
+  fs.writeFileSync(path.join(w.appHome, 'config.json'), JSON.stringify({ thalirisWorkspaces: [w.workspace] }));
+  fs.writeFileSync(path.join(w.appHome, 'wish-bindings.json'), JSON.stringify({ bindings: { second: { workspace: workspaceB } } }));
+  await recover();
+  await assertHealthy();
+  assert.equal((await unlock(w.workspace)).status, 200);
+  assert.equal((await unlock(workspaceB)).status, 200);
+  assert.deepEqual(await unlock(unknown), workspaceMismatch);
+});
+
+test('overview reports the exact structured failure code and reason for the latest relay', async (t) => {
+  const w = buildWorld({ wish_relay: { antigravity_url: '' } });
+  const token = 'test-overview-token';
+  let outcome: RelayOutcome = { status: 'failed', reason: 'http_403', terminal_code: 'workspace_mismatch', http_status: 403 };
+  const app = createApp(w.rt, { passive: true, noProcesses: true, token,
+    relayDriver: () => ({ async send() { return outcome; } }) });
+  t.after(async () => { await app.close(); rmrf(w.root); });
+  const binding = app.wish.bindings.main = { workspace: w.workspace, session: 'main', threadId: 'controller', receipts: [], audits: [] };
+  const base = 'http://127.0.0.1:' + await app.listen(0);
+  const status = async () => {
+    const response = await fetch(base + '/api/overview', { headers: { 'X-Observatory-Token': token } });
+    assert.equal(response.status, 200);
+    return (await response.json() as Overview).system?.loop.bindings.find(row => row.session === binding.session);
+  };
+  const send = () => app.wish.relay.send(binding, { sender: 'user', text: 'test overview relay', switch_to: 'antigravity' });
+  assert.equal((await status())?.relayFailed, undefined);
+  assert.equal((await send()).status, 'failed');
+  assert.equal((await status())?.relayFailed, true);
+  assert.equal((await status())?.relayError, 'workspace_mismatch');
+  outcome = { status: 'unknown', reason: 'agentapi_timeout' };
+  assert.equal((await send()).status, 'unknown');
+  assert.equal((await status())?.relayError, 'agentapi_timeout');
+  outcome = complete('peer', 'done');
+  assert.equal((await send()).status, 'completed');
+  assert.equal((await status())?.relayFailed, undefined);
 });
 
 test('a webhook with an uncertain first POST never hands its event to another endpoint', async () => {
