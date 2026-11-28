@@ -18,6 +18,11 @@ test('local rework accepts supported documentation, configuration and scripts at
   }
   fs.writeFileSync(path.join(workspace, 'example.bin'), 'Title\nIncorrect value');
   const valid = finding('example.md');
+  const extraFindings = Array.from({ length: 6 }, (_, index) => ({
+    ...valid, issue: String(index) + '长'.repeat(600), diagnostic: null,
+  }));
+  const relaxed = await classify(extraFindings, { annotation: null });
+  assert.deepEqual(relaxed.rework, { kind: 'code', findings: extraFindings.map(({ file, line, issue }) => ({ file, line, issue: issue.slice(0, 500) })) });
   for (const invalid of [finding(path.join(workspace, valid.file)), finding('../example.md'), finding('example.bin'),
     finding('missing.yml'), finding(valid.file, 3)]) {
     assert.equal((await classify([valid, invalid])).rework, undefined);

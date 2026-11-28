@@ -43,6 +43,9 @@ test('HTTP config protects every section, validates before touching bytes, prese
     const initial = fs.readdirSync(rt.home);
     for (const [key, body] of [['provider', { apiKey: 'fixture-secret', ds_reasoning_effort: 'surprise' }],
       ['provider', { ds_base_url: 'https://127.0.0.1/' }], ['loop', { max_packet_bytes: 4095 }],
+      ['loop', { ds_format_retries: -1 }], ['loop', { ds_format_retries: 2 }], ['loop', { status_cooldown_ms: -1 }],
+      ['loop', { idle_wait_softlock_ms: -1 }], ['loop', { idle_wait_softlock_ms: 2_147_483_648 }],
+      ['loop', { ds_memento_max_items: 0 }], ['loop', { summary_field_max_chars: 0 }], ['loop', { frontend_wish_clients: ['unknown'] }],
       ['wakeRelay', { antigravity_url: 'http://example.com' }], ['prompts', { dsSentinel: ' ', wakeReport: 'hello' }],
       ['environment', {}], ['harnessRoles', { claude: {} }]] as const) assert.equal((await section(key, body)).status, 400);
     assert.deepEqual(fs.readdirSync(rt.home), initial);
@@ -67,7 +70,13 @@ test('HTTP config protects every section, validates before touching bytes, prese
     assert.ok(!text.includes('fixture-secret'));
     const secretFile = path.join(rt.home, 'wish-secrets.json');
     assert.equal(JSON.parse(fs.readFileSync(secretFile, 'utf8')).deepseek_api_key, 'fixture-secret');
-    assert.equal((await section('loop', { loop_enabled: true, checkpoint_kinds: ['scope', 'outcome'], max_packet_bytes: 4096 })).status, 200);
+    const initialLoop = JSON.parse(publicView).loop;
+    assert.deepEqual(initialLoop.frontend_wish_clients, ['antigravity', 'claude-code', 'claude-desktop']);
+    assert.equal(initialLoop.status_cooldown_ms, 15_000);
+    assert.equal(initialLoop.idle_wait_softlock_ms, 30_000);
+    const tunables = { status_cooldown_ms: 40, idle_wait_softlock_ms: 0, frontend_wish_clients: ['gemini-cli'], ds_reason_max_bytes: 17,
+      ds_memento_item_max_bytes: 16, ds_memento_max_items: 2, ds_format_retries: 0, summary_field_max_chars: 34 };
+    assert.equal((await section('loop', { loop_enabled: true, checkpoint_kinds: ['scope', 'outcome'], max_packet_bytes: 4096, ...tunables })).status, 200);
     assert.equal(app.wish.loop.enabled, true);
     assert.equal(rt.config.wish_loop?.max_packet_bytes, 4096);
     const oversized = await app.wish.loop.evaluator.evaluate({
@@ -87,6 +96,10 @@ test('HTTP config protects every section, validates before touching bytes, prese
     assert.ok(!JSON.stringify(snapshot).includes('fixture-secret'));
     assert.equal(snapshot.provider.ds_model, 'new-model');
     assert.equal(snapshot.loop.loop_enabled, true);
+    for (const [key, value] of Object.entries(tunables)) {
+      assert.deepEqual(snapshot.loop[key], value);
+      assert.deepEqual(JSON.parse(fs.readFileSync(rt.configPath, 'utf8').replace(/^\uFEFF/, '')).wish_loop[key], value);
+    }
     assert.equal(snapshot.environment.managedFiles.find((row: any) => row.key === 'config').backups.length, 3);
     const stream = await fetch(base + '/api/wish/notifications', {
       headers: { 'X-Observatory-Token': app.token }, signal: AbortSignal.timeout(5000),

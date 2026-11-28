@@ -158,7 +158,8 @@ async function recoverSidecar(endpoint: string, packet: RelayPacket, manifestPat
       !fs.statSync(manifest.command, { throwIfNoEntry: false })?.isFile()) return;
   const workspace = env?.WISH_SIDECAR_WORKSPACE;
   const workspaces = env?.WISH_SIDECAR_WORKSPACES;
-  const configuredHome = home ?? process.env.OBSERVATORY_HOME;
+  const configuredHome = [home, process.env.OBSERVATORY_HOME, process.env.WISH_SIDECAR_SECRETS_HOME,
+    env?.OBSERVATORY_HOME, env?.WISH_SIDECAR_SECRETS_HOME].find(value => typeof value === 'string' && value.trim());
   if ((workspace !== undefined && !existingAbsoluteDirectory(workspace)) ||
       (workspaces !== undefined && (typeof workspaces !== 'string' || !workspaces.split(path.delimiter).every(existingAbsoluteDirectory))) ||
       (workspace === undefined && workspaces === undefined && !configuredHome) ||

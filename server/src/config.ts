@@ -1,11 +1,38 @@
-import { DEFAULT_OBSERVATORY_PORT, resolveObservatoryHome } from '../../shared/defaults.mjs';
+import { DEFAULT_OBSERVATORY_PORT, DEFAULT_WISH_LOOP, resolveObservatoryHome } from '../../shared/defaults.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expandHome } from './util/misc.ts';
 import type { CheckpointKind } from './wish/loop.ts';
 import type { WakeConfig } from './wish/wake.ts';
+import { clientKinds } from './wish/dispatcher.ts';
+import type { ClientKind } from './wish/dispatcher.ts';
 
 export type WishReasoningEffort = 'disabled' | 'low' | 'medium' | 'high';
+export type FrontendWishClient = Exclude<ClientKind, 'unknown'>;
+export const frontendWishClientKinds = clientKinds.filter(kind => kind !== 'unknown');
+
+export const wishLoopTunableBounds = {
+  status_cooldown_ms: [DEFAULT_WISH_LOOP.statusCooldownMs, 0, Number.MAX_SAFE_INTEGER],
+  idle_wait_softlock_ms: [DEFAULT_WISH_LOOP.idleWaitSoftlockMs, 0, 2_147_483_647],
+  ds_reason_max_bytes: [DEFAULT_WISH_LOOP.dsReasonMaxBytes, 1, Number.MAX_SAFE_INTEGER],
+  ds_memento_item_max_bytes: [DEFAULT_WISH_LOOP.dsMementoItemMaxBytes, 1, Number.MAX_SAFE_INTEGER],
+  ds_memento_max_items: [DEFAULT_WISH_LOOP.dsMementoMaxItems, 1, Number.MAX_SAFE_INTEGER],
+  ds_format_retries: [DEFAULT_WISH_LOOP.dsFormatRetries, 0, DEFAULT_WISH_LOOP.dsFormatRetries],
+  summary_field_max_chars: [DEFAULT_WISH_LOOP.summaryFieldMaxChars, 1, Number.MAX_SAFE_INTEGER],
+} as const;
+
+export function wishLoopTunable(config: Config['wish_loop'], key: keyof typeof wishLoopTunableBounds) {
+  const [fallback, min, max] = wishLoopTunableBounds[key];
+  const value = config?.[key];
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : fallback;
+}
+
+export function frontendWishClients(config: Config['wish_loop']): readonly FrontendWishClient[] {
+  const clients = config?.frontend_wish_clients;
+  return Array.isArray(clients) && clients.length === new Set(clients).size && clients.every(kind => frontendWishClientKinds.includes(kind)) ?
+    clients : DEFAULT_WISH_LOOP.frontendWishClients;
+}
+
 export interface WishRelayConfig {
   timeout_ms?: number;
   claude_executable?: string;
@@ -42,9 +69,17 @@ export interface Config {
     skip_cold_audit_on_internal_review?: boolean;
     cross_module_files?: number;
     stalled_tools?: number;
+    idle_wait_softlock_ms?: number;
     max_rework?: number;
     max_wakes?: number;
     max_packet_bytes?: number;
+    status_cooldown_ms?: number;
+    frontend_wish_clients?: FrontendWishClient[];
+    ds_reason_max_bytes?: number;
+    ds_memento_item_max_bytes?: number;
+    ds_memento_max_items?: number;
+    ds_format_retries?: number;
+    summary_field_max_chars?: number;
     ds_timeout_ms?: number;
     ds_model?: string;
     ds_base_url?: string;

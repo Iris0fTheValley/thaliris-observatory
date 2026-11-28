@@ -40,10 +40,10 @@ export async function classifyAuditFailure(workspace: string, excerpt: string): 
   }
   const findings: Rework['findings'] = [];
   if (!data || !['code', 'test'].includes(data.kind) || data.spec_conflict !== false || data.in_scope !== true ||
-      !Array.isArray(data.findings) || !data.findings.length || data.findings.length > 5) return { locations: [...locations] };
+      !Array.isArray(data.findings) || !data.findings.length) return { locations: [...locations] };
   let allValid = true;
   for (const { file, line, issue } of data.findings.map((f: any) => f ?? {})) {
-    if (!eligibleLocation(file, line) || typeof issue !== 'string' || !issue.trim() || issue.length > 500) {
+    if (!eligibleLocation(file, line) || typeof issue !== 'string' || !issue.trim()) {
       allValid = false;
       continue;
     }
@@ -57,7 +57,7 @@ export async function classifyAuditFailure(workspace: string, excerpt: string): 
         allValid = false;
         continue;
       }
-      findings.push({ file: normalized, line, issue });
+      findings.push({ file: normalized, line, issue: issue.slice(0, 500).toWellFormed() });
     } catch { allValid = false; }
   }
   return { ...(allValid && { rework: { kind: data.kind, findings } }), locations: [...locations] };

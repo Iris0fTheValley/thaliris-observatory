@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import { readPrompt } from './prompts.ts';
 import { isIP } from 'node:net';
 import path from 'node:path';
+import { wishLoopTunable } from '../config.ts';
 import type { Config } from '../config.ts';
 import type { WishContract } from './bridge.ts';
-import { parseTree } from 'jsonc-parser';
 import { clip, trajectoryPacket } from './trajectory.ts';
 import type { TrajectoryRollup } from './trajectory.ts';
 
@@ -69,27 +69,98 @@ export function inlineAndSpill(input: EvaluationInput, body: (packet: string) =>
   throw new EvaluationPacketOverflow(`DS packet exceeds ${maxBytes} UTF-8 bytes with full goal, acceptance and required checkpoint context`);
 }
 
-export function parseAssessment(json: string): Assessment {
-  if (Buffer.byteLength(json) > 4096) throw new Error('DS response exceeds action limit');
-  const value = JSON.parse(json);
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('DS response must be an action object');
-  const { action, reason, category } = value;
-  const fields = Object.keys(value).sort().join(',');
-  if (parseTree(json)?.children?.length !== Object.keys(value).length) throw new Error('Duplicate DS action fields');
-  if (typeof reason !== 'string' || !reason.trim() || Buffer.byteLength(reason) > 500) throw new Error('Invalid DS reason');
-  if ((action === 'CONTINUE_SILENT' || action === 'AUDIT') && fields === 'action,reason') return { action, reason };
-  if (action === 'WAKE_WISH' && wakeReasons.includes(category)) {
-    if (category !== 'new_session' && fields === 'action,category,reason') return { action, reason, category };
-    if (category === 'new_session' && fields === 'action,category,memento,reason,session_mode' && value.session_mode === 'new') {
-      const memento = value.memento;
-      if (memento && typeof memento === 'object' && Object.keys(memento).sort().join(',') === 'attempted,baseline_pointers,pitfalls' &&
-          Object.values(memento).every((items) => Array.isArray(items) && items.length <= 3 &&
-            items.every((item) => typeof item === 'string' && item.trim() && Buffer.byteLength(item) <= 140))) {
-        return { action, reason, category, session_mode: 'new', memento };
+function responseObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+class ResponseFormatError extends Error {}
+
+// JSON.parse diagnostics may quote provider output. Keep the actual parser
+// failure and its location without returning any of the input.
+function jsonFailure(error: unknown) {
+  const message = error instanceof SyntaxError ? error.message : '';
+  const detail = /^(?:Unexpected end of JSON input|Unexpected non-whitespace character|Unexpected token|Expected property name or '}'|Expected double-quoted property name|Expected ',' or '}'|Expected ':'|Expected ',' or ']'|Unterminated string|Bad control character|Bad escaped character|Bad Unicode escape|No number after minus sign|Unterminated fractional number|Exponent part is missing a number)/.exec(message)?.[0];
+  const position = / at position \d+(?: \(line \d+ column \d+\))?$/.exec(message)?.[0] ?? '';
+  return new ResponseFormatError(detail ? detail + position : 'Malformed JSON response');
+}
+
+export function parseResponseObject(content: string): Record<string, unknown> {
+  let failure: ResponseFormatError;
+  try {
+    const value: unknown = JSON.parse(content);
+    if (!responseObject(value)) throw new ResponseFormatError('Expected a JSON object');
+    return value;
+  } catch (error) {
+    if (error instanceof ResponseFormatError) throw error;
+    failure = jsonFailure(error);
+  }
+  let start = -1;
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  const nextNonWhitespace = /\S/g;
+  for (let index = 0; index < content.length; index++) {
+    const char = content[index];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '{') {
+      if (depth === 0) {
+        // Ignore braces in prose that cannot start a JSON object.
+        nextNonWhitespace.lastIndex = index + 1;
+        if (!/^[}"']$/.test(nextNonWhitespace.exec(content)?.[0] ?? '')) continue;
+        start = index;
       }
+      depth++;
+    } else if (depth && char === '"') {
+      quoted = true;
+    } else if (depth && char === '}' && --depth === 0) {
+      try { return JSON.parse(content.slice(start, index + 1)); }
+      catch (error) { failure = jsonFailure(error); }
     }
   }
-  throw new Error('Invalid DS action envelope');
+  throw failure;
+}
+
+function clipUtf8(value: string, budget: number) {
+  let bytes = 0;
+  let end = 0;
+  for (const char of value) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > budget) break;
+    end += char.length;
+  }
+  return value.slice(0, end).toWellFormed() || '.';
+}
+
+export function parseAssessment(json: string, config?: Config['wish_loop']): Assessment {
+  return assessmentOf(parseResponseObject(json), config);
+}
+
+function assessmentOf(value: Record<string, unknown>, config: Config['wish_loop']): Assessment {
+  const { action, reason, category } = value;
+  if (typeof reason !== 'string' || !reason.trim()) throw new ResponseFormatError('DS reason must be a nonempty string');
+  const clippedReason = clipUtf8(reason.trim(), wishLoopTunable(config, 'ds_reason_max_bytes'));
+  if (action === 'CONTINUE_SILENT' || action === 'AUDIT') return { action, reason: clippedReason };
+  if (action !== 'WAKE_WISH') throw new ResponseFormatError('Unsupported DS action');
+  const wakeReason = wakeReasons.find(kind => kind === category);
+  if (!wakeReason) throw new ResponseFormatError('Unsupported DS wake category');
+  if (wakeReason !== 'new_session') return { action, reason: clippedReason, category: wakeReason };
+
+  const { memento } = value;
+  if (!responseObject(memento)) throw new ResponseFormatError('DS new_session requires a Memento object');
+  const maxItems = wishLoopTunable(config, 'ds_memento_max_items');
+  const itemBytes = wishLoopTunable(config, 'ds_memento_item_max_bytes');
+  const items = (key: keyof Memento) => {
+    const values = memento[key];
+    if (!Array.isArray(values) || values.some(item => typeof item !== 'string' || !item.trim())) {
+      throw new ResponseFormatError(`DS Memento ${key} must contain only nonempty strings`);
+    }
+    return values.slice(0, maxItems).map(item => clipUtf8(item.trim(), itemBytes));
+  };
+  return { action, reason: clippedReason, category: wakeReason, session_mode: 'new',
+    memento: { attempted: items('attempted'), pitfalls: items('pitfalls'), baseline_pointers: items('baseline_pointers') } };
 }
 
 export type SentinelErrorCode = 'timeout' | 'http_4xx' | 'http_5xx' | 'invalid_json' | 'incomplete_stop' |
@@ -99,9 +170,9 @@ export type SentinelFailure = { sentinel_error: true; code: SentinelErrorCode; m
 );
 export type Evaluation = { assessment: Assessment } | SentinelFailure;
 
-function unavailable(code: SentinelErrorCode, reason: string = code): SentinelFailure {
+function unavailable(code: SentinelErrorCode, reason: string = code, message?: string): SentinelFailure {
   if (code === 'keyless') return { unavailable: 'keyless', sentinel_error: true, code };
-  return { unavailable: code === 'timeout' ? 'timeout' : 'failed', reason, sentinel_error: true, code };
+  return { unavailable: code === 'timeout' ? 'timeout' : 'failed', reason, sentinel_error: true, code, ...(message && { message }) };
 }
 
 export function completionEndpoint(base: unknown): string | undefined {
@@ -149,34 +220,38 @@ export class WishEvaluator {
   updateConfig(config: Config['wish_loop']) { this.config = config; }
 
   async evaluate(input: EvaluationInput): Promise<Evaluation> {
-    const timeout = AbortSignal.timeout(bounded(this.config?.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000));
+    const config = this.config;
+    const timeout = AbortSignal.timeout(bounded(config?.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000));
     let phase: SentinelErrorCode = 'invalid_config';
     try {
-      const endpoint = completionEndpoint(this.config?.ds_base_url);
-      const effort = this.config?.ds_reasoning_effort === undefined ? 'disabled' : this.config.ds_reasoning_effort;
+      const endpoint = completionEndpoint(config?.ds_base_url);
+      const effort = config?.ds_reasoning_effort === undefined ? 'disabled' : config.ds_reasoning_effort;
       if (!endpoint || (effort !== 'disabled' && effort !== 'low' && effort !== 'medium' && effort !== 'high')) {
         return unavailable('invalid_config');
       }
       const reasoning = effort === 'disabled' ? { thinking: { type: 'disabled' } } : { reasoning_effort: effort };
-      const maxTokens = bounded(this.config?.ds_max_tokens, effort === 'disabled' ? DEFAULT_WISH_LOOP.dsMaxTokensDisabled : DEFAULT_WISH_LOOP.dsMaxTokensReasoning, 1, 8192);
+      const maxTokens = bounded(config?.ds_max_tokens, effort === 'disabled' ? DEFAULT_WISH_LOOP.dsMaxTokensDisabled : DEFAULT_WISH_LOOP.dsMaxTokensReasoning, 1, 8192);
       const instruction = readPrompt(this.home, 'dsSentinel') + (input.terminal ?
         '\nThis Controller turn is complete. Choose AUDIT or WAKE_WISH from the goal, acceptance, final reply and observed work.' : '');
       const body = (packet: string) => JSON.stringify({
-        model: this.config?.ds_model ?? DEFAULT_DEEPSEEK_MODEL,
+        model: config?.ds_model ?? DEFAULT_DEEPSEEK_MODEL,
         ...reasoning, max_tokens: maxTokens, response_format: { type: 'json_object' },
         messages: [{ role: 'system', content: instruction }, { role: 'user', content: packet }],
       });
-      const packet = inlineAndSpill(input, body, bounded(this.config?.max_packet_bytes, evaluationPacketBytes, 4096, 65536));
+      const packet = inlineAndSpill(input, body, bounded(config?.max_packet_bytes, evaluationPacketBytes, 4096, 65536));
       const rawKey = this.key();
       const key = typeof rawKey === 'string' ? rawKey.trim() : '';
       if (!/^[A-Za-z0-9._~+/-]+=*$/.test(key)) return unavailable('keyless');
+      const requestBody = body(packet);
       const request = async (): Promise<Evaluation> => {
+        timeout.throwIfAborted();
         phase = 'connection_failed';
         const response = await this.fetcher(endpoint, {
           method: 'POST', redirect: 'error', signal: timeout,
           headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-          body: body(packet),
+          body: requestBody,
         });
+        timeout.throwIfAborted();
         if (!response.ok) {
           const family = Math.floor(response.status / 100);
           const code = family === 4 ? 'http_4xx' : family === 5 ? 'http_5xx' : 'unknown';
@@ -185,16 +260,31 @@ export class WishEvaluator {
         phase = 'invalid_json';
         const responseBody = await response.text().catch(() => undefined);
         if (responseBody === undefined) return timeout.aborted ? unavailable('timeout') : unavailable('connection_failed', 'invalid_json');
-        const payload = JSON.parse(responseBody) as { choices?: { finish_reason?: string; message?: { content?: string } }[] };
-        const message = payload.choices?.[0];
-        if (message?.finish_reason !== 'stop' || typeof message.message?.content !== 'string') return unavailable('incomplete_stop');
-        const content = message.message.content.trim();
-        const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(content);
-        const assessment = parseAssessment(fenced?.[1] ?? content);
-        if (JSON.stringify(assessment).includes(key)) return unavailable('credential_leak', 'invalid_json');
-        return { assessment };
+        timeout.throwIfAborted();
+        try {
+          let payload: unknown;
+          try { payload = JSON.parse(responseBody); } catch (error) { throw jsonFailure(error); }
+          if (!responseObject(payload)) throw new ResponseFormatError('Expected a JSON response envelope');
+          const choice = Array.isArray(payload.choices) ? payload.choices[0] : undefined;
+          if (choice?.finish_reason !== 'stop' || typeof choice.message?.content !== 'string') return unavailable('incomplete_stop');
+          const value = parseResponseObject(choice.message.content);
+          const assessment = assessmentOf(value, config);
+          if (JSON.stringify(value).includes(key) || JSON.stringify(assessment).includes(key)) return unavailable('credential_leak', 'invalid_json');
+          return { assessment };
+        } catch (error) {
+          if (!(error instanceof ResponseFormatError)) throw error;
+          const message = error.message.includes(key) ? undefined : error.message;
+          return unavailable('invalid_json', 'invalid_json', message);
+        }
       };
-      return await Promise.race([request(), new Promise<never>((_, reject) => {
+      const withFormatRetries = async () => {
+        const retries = wishLoopTunable(config, 'ds_format_retries');
+        for (let attempt = 0; ; attempt++) {
+          const result = await request();
+          if ('assessment' in result || result.code !== 'invalid_json' || attempt >= retries) return result;
+        }
+      };
+      return await Promise.race([withFormatRetries(), new Promise<never>((_, reject) => {
         timeout.addEventListener('abort', () => reject(timeout.reason), { once: true });
       })]);
     } catch (error) {

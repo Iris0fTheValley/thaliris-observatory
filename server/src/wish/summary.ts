@@ -1,7 +1,8 @@
 import { DEFAULT_DEEPSEEK_MODEL, DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
 import { createHash } from 'node:crypto';
+import { wishLoopTunable } from '../config.ts';
 import type { WishBridge } from './bridge.ts';
-import { bounded, completionEndpoint, localKey } from './evaluator.ts';
+import { bounded, completionEndpoint, localKey, parseResponseObject } from './evaluator.ts';
 import { readPrompt } from './prompts.ts';
 import { clip } from './trajectory.ts';
 import { workbenchBinding } from './workbench.ts';
@@ -12,10 +13,10 @@ type Summary = Available | { available: false; reason: 'keyless' | 'timeout' | '
 const failed = { available: false, reason: 'failed' } as const;
 
 function sentence(value: unknown): value is string {
-  return typeof value === 'string' && !!value.trim() && [...value.trim()].length <= 160 && !/[\u0000-\u001f\u007f]/u.test(value);
+  return typeof value === 'string' && !!value.trim() && !/[\u0000-\u001f\u007f]/u.test(value);
 }
 
-async function requestSummary(fetcher: typeof fetch, endpoint: string, key: string, body: string, timeoutMs: number): Promise<Summary> {
+async function requestSummary(fetcher: typeof fetch, endpoint: string, key: string, body: string, timeoutMs: number, fieldChars: number): Promise<Summary> {
   const signal = AbortSignal.timeout(timeoutMs);
   const read = async (): Promise<Summary> => {
     const response = await fetcher(endpoint, { method: 'POST', redirect: 'error', signal,
@@ -24,11 +25,11 @@ async function requestSummary(fetcher: typeof fetch, endpoint: string, key: stri
     const envelope = await response.json() as { choices?: { finish_reason?: string; message?: { content?: string } }[] };
     const choice = envelope.choices?.[0];
     const content = choice?.message?.content;
-    if (choice?.finish_reason !== 'stop' || typeof content !== 'string' || Buffer.byteLength(content) > 4096) return failed;
-    const value = JSON.parse(content);
-    if (!value || Object.keys(value).length !== 2 || !sentence(value.doing) || !sentence(value.next_or_blocker) ||
-        value.doing.includes(key) || value.next_or_blocker.includes(key)) return failed;
-    return { available: true, doing: value.doing.trim(), next_or_blocker: value.next_or_blocker.trim() };
+    if (choice?.finish_reason !== 'stop' || typeof content !== 'string') return failed;
+    const { doing, next_or_blocker } = parseResponseObject(content);
+    if (!sentence(doing) || !sentence(next_or_blocker) || doing.includes(key) || next_or_blocker.includes(key)) return failed;
+    const clipField = (field: string) => [...field.trim()].slice(0, fieldChars).join('');
+    return { available: true, doing: clipField(doing), next_or_blocker: clipField(next_or_blocker) };
   };
   try {
     return await Promise.race([read(), new Promise<Summary>(resolve => signal.addEventListener('abort',
@@ -73,7 +74,8 @@ export class WishSummary {
         max_tokens: bounded(config?.ds_max_tokens, effort === 'disabled' ? DEFAULT_WISH_LOOP.summaryMaxTokensDisabled : DEFAULT_WISH_LOOP.dsMaxTokensReasoning, 1, 8192), response_format: { type: 'json_object' },
         messages: [{ role: 'system', content: readPrompt(rt.home, 'coldSummary') }, { role: 'user', content: JSON.stringify(packet) }] });
       if (body.includes(key)) return failed;
-      const cacheKey = createHash('sha256').update(JSON.stringify([endpoint, key, workspace, session, binding.threadId, binding.runId, body])).digest('hex');
+      const fieldChars = wishLoopTunable(config, 'summary_field_max_chars');
+      const cacheKey = createHash('sha256').update(JSON.stringify([endpoint, key, workspace, session, binding.threadId, binding.runId, body, fieldChars])).digest('hex');
       const cached = this.completed.get(cacheKey);
       if (cached) {
         this.completed.delete(cacheKey);
@@ -82,7 +84,7 @@ export class WishSummary {
       }
       const inFlight = this.pending.get(cacheKey);
       if (inFlight) return await inFlight;
-      const pending = requestSummary(this.fetcher, endpoint, key, body, bounded(config?.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000));
+      const pending = requestSummary(this.fetcher, endpoint, key, body, bounded(config?.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000), fieldChars);
       this.pending.set(cacheKey, pending);
       try {
         const result = await pending;

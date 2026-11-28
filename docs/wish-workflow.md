@@ -7,7 +7,7 @@ Claude Code / Desktop 与 Antigravity 使用相同的 `codex` MCP 配置入口�
 <!-- thaliris-wish:begin -->
 # 许愿层
 
-许愿层不直接修改业务代码。代码调查与跨文件核实复用客户端原生探索能力（隔离探索拿路径/覆盖范围 → 关键代码亲读一手原文），不自造黑盒 MCP 取证工具；审美、布局、交互与架构品味由当前许愿层定稿，提供视觉锚点（参考或截图）、布局和交互约束与验收。
+许愿层不直接修改业务代码。探索边界：已知确切路径且 ≤2 个文件才直接局部 read_file；跨文件寻路、查引用链、翻日志必须先派原生只读探索返回 file:line 坐标清单，主会话按坐标直读一手原文（禁止二手压缩摘要），不自造黑盒 MCP 取证工具；审美、布局、交互与架构品味由当前许愿层定稿，提供视觉锚点（参考或截图）、布局和交互约束与验收。
 明确窄修直接派单；模糊或高影响需求用 3–5 行确认，最多两个选项，每次只派一个里程碑。
 对外文案、文档正文与 UI 文字按 Gemini → Claude → GPT/Codex，只有不可用或失败才降级，逐次如实记录原因，禁止静默越级。定稿文本随 goal 或 context_pointers 交 Codex 原样集成，禁止改写或即兴补写。
 项目绝对路径 wish_bind，Claude 与 Antigravity 共用 main；追问和纠偏用 resume，独立新目标用 session_mode=new 准备切换，下一条 wish_send 直接以真实任务首回合新建并归档旧会话。
@@ -15,7 +15,7 @@ wish_send 任务包统一采用 6 段纯工程结构（Goal / Scope & Non-Goals 
 成功提交后立即答复或短暂确认一次；同一用户回合禁止循环调用 wish_status 或用 wait_ms 盯盘。
 UNKNOWN 保留原派单；输入、批准、Desktop 信任和认证交给用户。空闲可用 wish_release 交回 Desktop。
 不要轻信口头完成。工程、算法与详规前端交 Codex Controller，按已定规格实现。代码审查用独立只读 wish_audit 核对目标、验收、diff 与证据，证据不足判 FAIL，返工到 file:line，只按新鲜审查结果纠偏；前端验收须经原生浏览器按真实交互路径走查并留截图，禁止以编译通过或无报错充当验收。
-多次 compaction、连续返工或独立新目标，先整理 Memento（已试策略、踩坑、基线指针），经用户确认以 session_mode=new 换代。
+换代分工：下游 Codex 在独立新目标、多次 compaction 或连续返工时先整理 Memento（已试策略、踩坑、基线指针），经用户确认以 session_mode=new 换代；上游许愿层在里程碑闭环后再按需换代，二者不混用。
 Controller 负责 Thaliris 任务权威、bootstrap、task-start、检查和内部调度；遵守 AGENTS.md、角色和安全边界。
 <!-- thaliris-wish:end -->
 
@@ -23,10 +23,10 @@ Controller 负责 Thaliris 任务权威、bootstrap、task-start、检查和内�
 
 1. 前端用当前工作区绝对路径调用 `wish_bind`，只负责调度和审查，不直接修改业务代码。桥接按真实路径和 Git 工作树复用已有 Codex Desktop App 项目及 Observatory 工作区。Desktop App 项目以 App 持久化项目登记为准；原生 `project/list` 只用于核对该 App 项目映射的原生项目 ID 和路径，单独列出原生项目不代表 App 已登记或用户已同意访问。缺少 App 登记时，桥接调用官方 `codex app <路径>` 打开登记流程；如出现文件夹访问或信任提示，由用户在 Codex Desktop 中完成。App UUID、对应原生 ID 和实际路径未全部核对前，`wish_bind` 保持待处理，不写 Observatory 工作区配置或绑定，也不创建 Controller 线程。API 默认 `session_mode=resume`，适用于继续、切换前端、后续追问和纠偏。独立业务新目标优先显式用 `session_mode=new`，在同一项目和逻辑会话下启动无旧聊天的原生 Controller。新线程不再发送仅回复 READY 的握手 turn：`wish_bind(session_mode="new")` 仅准备新逻辑会话切换，紧接着的 `wish_send` 直接以真实四要素目标作为第一条消息调用 `thread/start` + `turn/start`；仅在首条真实派单获原生确认后落盘新 `threadId` 并归档旧会话，失败时无损保留原绑定。
 2. `wish_send` 提交 `goal`、`context_pointers`、`acceptance`、`autonomy`，任务包统一采用 6 段纯工程结构（Goal / Scope & Non-Goals / Context Pointers 精确到 `file:line` / 可机检 Acceptance Criteria / 原生工程 Evidence Required / Autonomy & Stop Conditions），不夹带许愿层内部术语。运行中的纠偏用原生 `turn/steer`。每次由人或许愿层发起新的非自动 `wish_send` 里程碑时自动重置当前绑定的 `wake_count` 预算；在 `last_dispatcher` / `relay` 闭环模式下，独立只读 `wish_audit` 返回 `PASS` 同样自动路由唤醒最后派单方以推进下一里程碑。成功派单后立即答复用户，或只短暂确认一次 `wish_status` 后答复；同一用户回合禁止循环查看状态或用 `wait_ms` 盯盘。Controller 在后台自主推进，用户下次询问或收到闭环唤醒后再收取进展和证据。
-3. `wish_status` 返回真实运行、回调、终态或 UNKNOWN、模型摘要和实际事件位置。底层执行者和 CLI 可用最长 25 秒的 `wait_ms` 等待有意义事件。模型声明需要实际证据。
+3. `wish_status` 返回真实运行、回调、终态或 UNKNOWN、模型摘要和实际事件位置。配置中的前端忽略 `wait_ms`，同一来源查询同一绑定和审查对象时，冷却期内无状态变化则收到 `UNCHANGED`，应结束本回合，等待后台唤醒或下一次用户询问。状态变化或冷却期届满时返回完整状态。底层执行者和 CLI 可用最长 25 秒的 `wait_ms` 等待有意义事件。模型声明需要实际证据。
 4. 关键改动调用 `wish_audit`，用相同四要素给出目标、diff 和已有验证位置；不要轻信口头完成，审查证据不足判 `FAIL`。独立审查默认通过后台无落盘 CLI（`codex exec --ephemeral --sandbox read-only --json`）执行，不向 Codex Desktop 写入持久会话，不 fork、不继承主线程聊天历史，强制 `read-only` 沙箱与 `approval_policy="never"`，注入 `AGENT_BRIDGE_DEPTH=1` 通用 foreign 标记，禁用用户配置中的全部外部 MCP 服务并仅挂载临时只读 `readonly_inspect` stdio MCP。本机 `THALIRIS_FOREIGN_CHILD=1` 属于需要精确 handoff 的专用 XHost 路径，不混用。审查只读工具 `readonly_inspect` 的 `read` / `list` 支持本地绝对路径、工作区相对路径及跨目录链接，可检查工作区外的临时报告、Antigravity brain 规格和 Observatory acceptance 证据。`read` 返回行号和文件 SHA-256，每文件最多 10 MiB，每页最多 128000 个源字符，可按 `next_offset` 续读。工作区内的 `git_diff` 提供已跟踪变更，`git_status` 同时列出未跟踪文件。凭据、私钥、主聊天历史（含配置的 Claude profile 下的 `projects` 和 Observatory 的 `relay_transcript`）与 `.git` 内部路径在请求和链接解析时均受限，目录和 Git 输出过滤受限路径。工具只提供固定只读操作，任务状态和记录由 pinned runner 的 task-status/task-get 提供。`native_facts` 提供实际只读启动策略回执，`bootstrap_receipt` 仅定向选取现有原生 bootstrap 命令结果并验证 END 完整性，不读取聊天。`wish_status(audit=true)` 回收 PASS/FAIL 与最小 file:line 返工单，返工送回原 Controller。
 5. `wish_events` 按游标取事件。完整事件留在 Observatory 的 `/runs/<run_id>`、原有 SSE 与 run 文件中。`wish_interrupt` 只申请中断，收到原生 terminal 事件后才报告已停止。输入/批准请求上浮给人；`wish_reply` 仅转交真实用户选择，不处理身份认证令牌。
-6. 许愿层代码调查与跨文件核实优先复用客户端原生探索能力（隔离探索拿路径与覆盖范围 → 关键代码亲读一手原文），不自造新的黑盒 MCP 取证工具。前端改动验收必须经原生浏览器按真实交互路径走查并保留改造前后截图与回读证据，禁止以「编译通过」或「无 console 报错」充当验收。
+6. 仅在已知确切路径且涉及不超过两个文件时直接局部读取。跨文件查找、引用链和日志由原生只读探索返回 `file:line` 坐标，再由主会话读取原文。前端改动验收必须经原生浏览器按真实交互路径走查并保留改造前后截图与回读证据，禁止以「编译通过」或「无 console 报错」充当验收。
 
 Controller 的 Thaliris bootstrap、任务入场、内部角色调度、检查、证据和最终判断沿用现有机制。桥接不创建竞争任务账本，不修改 `AGENTS.md` 或角色 profiles。
 
@@ -43,7 +43,7 @@ Controller 的 Thaliris bootstrap、任务入场、内部角色调度、检查�
 - `~/.thaliris-observatory/wish-bindings.json` 保存逻辑工作区、原生线程、审查链接、turn/run ID、游标和传输回执。`session_mode=new` 在首条真实 `wish_send` 获原生确认后落盘新 `threadId`，并将旧会话连同真实派单、审查及证据归档。`archived_sessions` 提供旧 run 的 Observatory 路径；仍在运行的旧任务继续记录事件，可从对应 run 停止。恢复失败保留绑定。相同四要素在当前会话内自动去重。
 - `wish-connection.json` 是本机 stdio 客户端连接凭据，勿分享。沿用 Observatory 的 loopback、Origin/Host 校验及请求令牌。
 
-客户端可能缓存旧 MCP 配置；重新连接 MCP 或开启新会话后核对 8 个 `wish_*` 工具，其中 `wish_release` 是新工具。客户端权限询问、登录失败、配额问题都应如实呈现，不能当成任务已完成。本机旧 PATH CLI 为 0.170.0，实际桌面 MSIX 为 0.171.0-alpha.13，安装脚本优先核对并选择实际 MSIX 可执行文件。Windows sandbox provisioning 当前不支持独立命令启动，审查使用原生只读读取工具，保持原生 readOnly 策略；不切换到全权限以规避限制。Claude Code 实际推理返回账号侧 403；用户明确接受保留该说明，以双端 MCP 接通及真实 Codex/Gemini 闭环验收。
+客户端可能缓存旧 MCP 配置；重新连接 MCP 或开启新会话后核对 8 个 `wish_*` 工具，其中 `wish_release` 是新工具。客户端权限询问、登录失败、配额问题都应如实呈现，不能当成任务已完成。安装脚本优先选择已安装的 Codex MSIX 可执行文件，应用仍需核对实际初始化的可执行文件和桌面用户 `CODEX_HOME`。Windows sandbox provisioning 当前不支持独立命令启动，审查使用原生只读读取工具，保持原生 readOnly 策略；不切换到全权限以规避限制。Claude Code 实际推理返回账号侧 403；用户明确接受保留该说明，以双端 MCP 接通及真实 Codex/Gemini 闭环验收。
 
 ## 配置中心、热更新与桌面入口
 
@@ -56,6 +56,8 @@ Controller 的 Thaliris bootstrap、任务入场、内部角色调度、检查�
 - **默认唤醒与跨端接力策略**：默认唤醒模式为 `last_dispatcher`（优先续接最后派单方，而非默认跨端切换）。若最后派单方仅发生普通断连、进程退出、瞬态超时或本地 Sidecar 离线，Observatory 先自动重读本地密钥、重连或重启受管原端进程继续工作；只有当当前最后派单方明确**无可用额度**（quota / 429）、经合规自愈与重连后仍**彻底失败**，或由人显式发起 `switch` 换端时，才按 `fallback_order` 触发跨端接力保底。
 
 在 Observatory `config.json` 设 `"loop_enabled": true` 启用。DeepSeek（DS）只读评估，响应仅接受 `CONTINUE_SILENT`、`AUDIT` 和 `WAKE_WISH`。DS 无权派单、纠偏或切换会话。人类显式调用 `wish_send` 时，桥接仍使用原生 `turn/start` 或活动 turn 的 `turn/steer`。
+
+哨兵与状态摘要可识别围栏或说明文字包裹的 JSON 对象，提取所需字段，并按配置截断输出。哨兵的 `WAKE_WISH` 仍要求有效类别，`new_session` 还要求有效的 Memento 数组。
 
 - 单个 turn 的 diff 同时达到 `cross_module_files` 和至少两个顶层模块时，最多触发一次范围评估。普通编辑、绿灯测试和一般 handoff 进入本地轨迹。每积累 `cadence_steps` 次有效工具完成或子阶段推进才触发巡检。重放的同一事件不累计，空闲期间不产生巡检。
 - 非终态节点按绑定和 turn 批处理。Compaction、重复同类错误或连续工具完成但没有可验证推进会立即提交。终态会立即处理待提交节点。
@@ -79,6 +81,8 @@ Controller 的 Thaliris bootstrap、任务入场、内部角色调度、检查�
 | `stalled_tools` | 12 次工具完成且没有可验证推进。 |
 | `skip_cold_audit_on_internal_review` | 为兼容历史配置保留，已停用。 |
 | `max_rework` / `max_wakes` | 分别为 3 次本地返工 / 3 次许愿层唤醒。 |
+| `status_cooldown_ms` | 默认 15000 毫秒，设为 0 时始终返回完整状态。 |
+| `frontend_wish_clients` | 默认 `antigravity`、`claude-code`、`claude-desktop`，按 MCP 来源识别。 |
 
 | `wish_loop` 字段 | 评估行为 |
 | --- | --- |
@@ -87,6 +91,10 @@ Controller 的 Thaliris bootstrap、任务入场、内部角色调度、检查�
 | `ds_reasoning_effort` | 默认 `disabled`，请求发送 `thinking.type=disabled`；`low`、`medium`、`high` 发送相应的 `reasoning_effort`。无效值使评估失败。 |
 | `ds_max_tokens` | 接受 1–8192 的整数。缺失或越界时，`disabled` 使用 384，其他推理级别使用 2048。 |
 | `ds_timeout_ms` | 默认 5000 毫秒，接受 1–30000 的整数。 |
+| `ds_reason_max_bytes` | 哨兵理由截断到 500 个 UTF-8 字节。 |
+| `ds_memento_item_max_bytes` / `ds_memento_max_items` | 每个 Memento 条目默认截断到 140 个 UTF-8 字节，每个数组默认保留 3 条。 |
+| `ds_format_retries` | 默认 1 次，仅重试格式无效的完整响应，复用原超时时间。设为 0 可关闭。 |
+| `summary_field_max_chars` | 状态摘要的两个字段默认各截断到 160 个 Unicode 字符。 |
 
 CommandCode 配置示例使用 `{"loop_enabled":true,"wish_loop":{"ds_base_url":"https://api.commandcode.ai/provider/v1","ds_model":"deepseek/deepseek-v4.1-flash-fast","ds_reasoning_effort":"medium","ds_max_tokens":2048,"ds_timeout_ms":15000,"wake":{"mode":"notify_only"}}}`。磁盘配置由服务在启动时加载。
 
@@ -105,7 +113,7 @@ CommandCode 配置示例使用 `{"loop_enabled":true,"wish_loop":{"ds_base_url":
 
 ### 最后派单来源
 
-stdio 桥用 MCP initialize 的 `clientInfo` 和可选环境变量 `WISH_CLIENT_KIND`、`WISH_CLIENT_NAME`、`WISH_CALLER_SESSION_ID`、`WISH_CALLER_CWD` 生成内部来源元数据。8 个 MCP 工具的参数维持原样。成功的 `wish_send` 将 `last_dispatcher` 随绑定保存，可通过 `wish_status` 查看。未提供 session 时，索引只从同一实际工作区、同一已识别客户端的活跃顶层会话中取最近一条，排除 Wish 管理的 Controller 和审查线程。没有可信匹配时留空。Claude Desktop 不使用 Claude Code 的索引。来源只参与投递路由。
+stdio 桥用 MCP initialize 的 `clientInfo` 和可选环境变量 `WISH_CLIENT_KIND`、`WISH_CLIENT_NAME`、`WISH_CALLER_SESSION_ID`、`WISH_CALLER_CWD` 生成内部来源元数据。8 个 MCP 工具的参数维持原样。成功的 `wish_send` 将 `last_dispatcher` 随绑定保存，可通过 `wish_status` 查看。未提供 session 时，索引只从同一实际工作区、同一已识别客户端的活跃顶层会话中取最近一条，排除 Wish 管理的 Controller 和审查线程。没有可信匹配时留空。Claude Desktop 不使用 Claude Code 的索引。来源用于投递路由和前端状态冷却。
 
 另一已知来源可以重放仍是当前约定的已确认 `wish_send` 来接棒。返回的 `deduplicated: true` 表示复用原生回执，`dispatcher_adopted: true` 表示来源已切换。`dispatcher_adopted: false` 会附 `dispatcher_adoption_reason`，用来区分历史回执、未确认回执、未知来源以及同源重放。原生启动或纠偏未获精确确认时，保留已确认来源，暂缓自动续接。内部自动返工沿用原派单来源。
 

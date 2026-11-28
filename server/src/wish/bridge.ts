@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { frontendWishClients, wishLoopTunable } from '../config.ts';
 import type { RunInfo, RunStreamEvent } from '../../../shared/api.ts';
 import type { Runtime } from '../config.ts';
 import { RunManager } from '../runs/launcher.ts';
@@ -31,20 +32,24 @@ import { independentCodexRelay, nativeRelayMessages, publicNativeRelayEvent, pub
 export interface WishContract { goal: string; context_pointers: string[]; acceptance: string[]; autonomy: string }
 interface Receipt { fingerprint: string; state: 'sending' | 'acknowledged' | 'unknown' | 'rejected'; kind?: 'start' | 'steer'; turnId?: string; beforeTurnId?: string; runId: string; waitingForHuman?: boolean; relay_event_id?: string; dispatched?: { sequence: number; source: LastDispatcher; contract: WishContract; steer_input_sha256?: string } }
 interface AuditRecord { start: AuditSnapshot; sourceTurn?: string; sourceRun?: string; sourceContract?: string; result?: { end: AuditSnapshot; status: 'fresh' | 'stale' | 'unknown'; verdict: 'PASS' | 'FAIL' | null } }
-interface Target { threadId: string; runId?: string; turnId?: string; eventCursor?: number; bindingReady?: boolean; externalHistory?: boolean; nativePolicy?: any; receipts: Receipt[]; auditSnapshot?: AuditRecord }
+interface Target { threadId: string; runId?: string; turnId?: string; eventCursor?: number; bindingReady?: boolean; externalHistory?: boolean; nativePolicy?: any; receipts: Receipt[]; auditSnapshot?: AuditRecord; auditPid?: number }
 interface Binding extends Target, RelayBinding { authRecoveredAt?: string; audits: Target[]; contract?: WishContract; loop?: LoopState; dispatch_sequence?: number; contract_receipt_index?: number; humanBlock?: { turnId?: string; created_at?: string; type: 'authentication' | 'desktop_trust' }; release?: { state: 'unsubscribed' | 'released'; turnId?: string; manual: boolean } }
 interface RetiredBinding extends Binding { retiredAt: string; binding_key?: string; replacement_reason?: string; retirement_kind?: 'new-session' | 'failed-new-session' | 'failed-empty' }
 interface NewSession { workspace: string; session: string; projectId: string; replacementReason?: string }
 interface ThreadStatus { type: string; activeFlags?: string[] }
 
 function required(value: unknown, name: string): string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${name} must be a nonempty string`);
+  return value;
+}
+function boundedInput(value: unknown, name: string): string {
   if (typeof value !== 'string' || !value.trim() || value.length > 20000) throw new Error(`${name} must be a nonempty string (max 20000)`);
   return value;
 }
 export function contractOf(input: any): WishContract {
   const out: WishContract = { goal: required(input.goal, 'goal'), autonomy: required(input.autonomy, 'autonomy'), context_pointers: [], acceptance: [] };
   for (const k of ['context_pointers', 'acceptance'] as const) {
-    if (!Array.isArray(input[k]) || input[k].length > 64 || (k === 'acceptance' && !input[k].length)) throw new Error(`${k} must be a bounded array${k === 'acceptance' ? ' with acceptance criteria' : ''}`);
+    if (!Array.isArray(input[k]) || (k === 'acceptance' && !input[k].length)) throw new Error(`${k} must be an array${k === 'acceptance' ? ' with acceptance criteria' : ''}`);
     out[k] = input[k].map((v: unknown) => required(v, k));
   }
   return out;
@@ -58,6 +63,7 @@ export function guidanceIntegrity(content: string, digest: string, bytes: number
   return { end: end?.[0].trim() ?? null, body_bytes: Buffer.byteLength(body), integrity: !!end && end[1] === digest && Number(end[2]) === bytes && Buffer.byteLength(body) === bytes && crypto.createHash('sha256').update(body).digest('hex') === digest };
 }
 const active = (s?: string) => ['starting', 'running', 'waiting_input', 'waiting_approval', 'unknown'].includes(s ?? '');
+const confirmedCliAuditExitMessage = 'Ephemeral audit process exit confirmed without a terminal turn';
 const waitingForHuman = (status?: string) => status === 'waiting_approval' || status === 'waiting_input';
 const approvalRequest = (method: string) => /approval|requestPermissions/i.test(method);
 const bindingKey = (workspace: string, session: string) => crypto.createHash('sha256').update(`${pathIdentity(workspace)}\n${session}`).digest('hex');
@@ -98,6 +104,7 @@ export class WishBridge {
   readonly loop: WishLoop;
   readonly relay: WishRelay;
   private operations = new Map<string, Promise<void>>();
+  private frontendStatusResponses = new Map<string, { digest: string; returnedAt: number }>();
   private releaseTasks = new Map<Binding, string | undefined>();
   private auditsCollecting = new WeakSet<Target>();
   private auditFinalItems = new WeakMap<Target, { turnId: string; item: any }>();
@@ -320,8 +327,8 @@ export class WishBridge {
     fs.renameSync(temp, this.file);
   }
   private key(a: any) {
-    const identity = identifyWorkspace(required(a.workspace, 'workspace'));
-    const session = a.session === undefined ? 'main' : required(a.session, 'session');
+    const identity = identifyWorkspace(boundedInput(a.workspace, 'workspace'));
+    const session = a.session === undefined ? 'main' : boundedInput(a.session, 'session');
     const canonical = bindingKey(identity.gitRoot ?? identity.cwd, session);
     const equivalent = Object.entries(this.bindings).filter(([key, b]) => key === canonical || (b.session === session && matchingWorkspace(identity, [b.workspace])));
     if (equivalent.length > 1) throw new Error('Multiple prior bindings match this project and logical session; original IDs preserved');
@@ -352,7 +359,7 @@ export class WishBridge {
 
   relaySend(a: any) {
     const b = this.relayBinding(a);
-    const text = required(a.text, 'text');
+    const text = boundedInput(a.text, 'text');
     const switch_to = a.switch_to === undefined ? undefined : relayKind(a.switch_to);
     if (a.switch_to !== undefined && !switch_to) throw new Error('Unknown relay peer kind');
     const event_id = a.event_id === undefined ? crypto.randomUUID() : relayEventId(a.event_id);
@@ -623,7 +630,12 @@ export class WishBridge {
       await this.call('wish_audit', { workspace: b.workspace, session: b.session, ...frame.contract }, undefined, request);
       return true;
     } catch (error) {
-      if (valid() && this.autoReady(frame, sentinelFailure)) this.notifyBlock(frame.bindingKey, b, interactionError(error) ?? 'loop_error', `audit-start:${key}`);
+      const current = () => valid() && this.autoReady(frame, sentinelFailure) && this.loopGuard(frame) === 'exited';
+      if (current()) {
+        const interaction = interactionError(error);
+        if (interaction) this.notifyBlock(frame.bindingKey, b, interaction, `audit-start:${key}`);
+        else await this.loop.auditStartFailed(frame, key, current);
+      }
       return false;
     }
   }
@@ -631,8 +643,13 @@ export class WishBridge {
     const workspace = this.workspaceKey(cwd);
     const isAudit = name === 'wish_audit';
     if (isAudit && this.writeDispatches.has(workspace)) throw new Error('A workspace Controller dispatch is still active; collect its receipt before auditing');
+    const unknownCliAudit = !this.loop.enabled && !isAudit && this.auditor instanceof CliAuditClient &&
+      [...this.ownedBindings()].some(([, b]) => this.workspaceKey(b.workspace) === workspace &&
+        b.audits.some((t) => this.runs.get(t.runId ?? '')?.status === 'unknown'));
+    if (unknownCliAudit || this.loop.enabled && this.workspaceQuiet(workspace, !!automatic)) {
+      throw new Error('A linked workspace audit is still active/UNKNOWN; collect or interrupt it before dispatch');
+    }
     if (this.loop.enabled) {
-      if (this.workspaceQuiet(workspace, !!automatic)) throw new Error('A linked workspace audit is still active/UNKNOWN; collect or interrupt it before dispatch');
       if (this.automaticWrites.has(workspace)) throw new Error('A bounded workspace rework dispatch is still active; collect its receipt before dispatch');
       if (automatic && this.workspaceWriting(workspace)) throw new Error('Workspace Controller is still active/UNKNOWN');
     }
@@ -815,6 +832,7 @@ export class WishBridge {
     await this.reconcile(t, b, client, result.thread);
   }
   private async refreshTarget(t: Target, b: Binding, client: AuditTransport, force = false) {
+    if (this.reconcileCliAuditProcess(t, b, client)) return;
     if (t === b && b.release) {
       if (force) {
         await client.connect();
@@ -833,6 +851,37 @@ export class WishBridge {
       const r = await client.request('thread/read', { threadId: t.threadId, includeTurns: true });
       await this.reconcile(t, b, client, r.thread);
     }
+  }
+  private failDeadCliAudit(t: Target, b: Binding, client: CliAuditClient) {
+    if (!t.runId || this.runs.get(t.runId)?.status !== 'unknown' || client.hasLiveProcess(t.threadId) ||
+        !(client.hasObservedExit(t.threadId) || client.pidIsAbsent(t.auditPid))) return false;
+    const message = confirmedCliAuditExitMessage;
+    client.recordConfirmedExitFailure(t.threadId, message);
+    for (const receipt of t.receipts) {
+      if (receipt.runId === t.runId && receipt.state === 'unknown') receipt.state = 'rejected';
+    }
+    this.runs.nativeEvent(t.runId, { kind: 'error', text: message }, { status: 'failed', error: message, endedAt: new Date().toISOString() });
+    delete t.auditPid;
+    this.save();
+    this.resumeAudits(this.workspaceKey(b.workspace));
+    return true;
+  }
+  private hasConfirmedCliAuditFailure(t: Target) {
+    const run = this.runs.get(t.runId ?? '');
+    return run?.status === 'failed' && run.error === confirmedCliAuditExitMessage;
+  }
+  private reconcileCliAuditProcess(t: Target, b: Binding, client: AuditTransport) {
+    if (!(client instanceof CliAuditClient) || t === b) return false;
+    if (this.hasConfirmedCliAuditFailure(t)) return true;
+    const missingHistory = !client.hasHistory(t.threadId);
+    if (missingHistory && t.runId) {
+      const status = this.runs.get(t.runId)?.status;
+      if (active(status) && status !== 'unknown') {
+        const message = new AuditHistoryUnavailable().message;
+        this.runs.nativeEvent(t.runId, { kind: 'error', text: message }, { status: 'unknown', error: message });
+      }
+    }
+    return this.failDeadCliAudit(t, b, client) || missingHistory;
   }
   private pending(t: Target, client: AuditTransport) {
     return [...this.callbacks].filter(([, c]) => c.client === client && (c.target === t || !c.target));
@@ -857,6 +906,7 @@ export class WishBridge {
   }
   private async reconcile(t: Target, b: Binding, client: AuditTransport, thread: any, observeOnly = false) {
     if (thread?.id !== t.threadId) throw new Error('Native thread identity mismatch; binding preserved');
+    if (t !== b && client instanceof CliAuditClient && this.hasConfirmedCliAuditFailure(t)) return;
     let turn = thread.turns?.at(-1);
     const threadIsActive = thread.status ? thread.status.type === 'active' : turn?.status === 'inProgress';
     if (thread.status) this.nativeStatus.set(t, thread.status);
@@ -946,6 +996,20 @@ export class WishBridge {
     const link = this.locate(client, p.threadId ?? p.thread?.id);
     if (!link) return;
     const { b, t, key } = link;
+    if (client === this.auditor && client instanceof CliAuditClient) {
+      if (m.method === 'audit/processSpawned') {
+        t.auditPid = p.pid;
+        this.save();
+        return;
+      }
+      if (m.method === 'audit/processClosed') {
+        if (t.auditPid === p.pid && !this.failDeadCliAudit(t, b, client) && !active(this.runs.get(t.runId ?? '')?.status)) {
+          delete t.auditPid;
+          this.save();
+        }
+        return;
+      }
+    }
     if (t === b && b.release && (m.method === 'thread/closed' || p.status?.type === 'notLoaded')) {
       b.release.state = 'released';
       this.save();
@@ -1057,6 +1121,7 @@ export class WishBridge {
   private completed(b: Binding, t: Target, turn: any) {
     const key = [...this.ownedBindings()].find(([, entry]) => entry === b)?.[0] ?? bindingKey(b.workspace, b.session);
     if (t === b) {
+      this.loop.turnEnded(b.loop, turn.id);
       const frame = this.loopFrame(key, b);
       const receipt = b.receipts.findLast((entry) => entry.kind === 'start' && entry.runId === b.runId && entry.turnId === turn.id);
       if (frame && !receipt?.waitingForHuman && !this.pending(t, this.controller).length) {
@@ -1198,6 +1263,38 @@ export class WishBridge {
       })),
     };
   }
+  private frontendStatus(key: string, b: Binding, audit: boolean, state: ReturnType<WishBridge['sessionSummary']>, caller: CallMetadata) {
+    const cooldown = wishLoopTunable(this.rt.config.wish_loop, 'status_cooldown_ms');
+    const now = Date.now();
+    for (const [entry, { returnedAt }] of this.frontendStatusResponses) {
+      if (now - returnedAt >= cooldown) this.frontendStatusResponses.delete(entry);
+    }
+    if (!cooldown) return state;
+
+    const controllerStatus = this.runs.get(b.runId ?? '')?.status ?? 'idle';
+    const cacheKey = JSON.stringify([key, audit, audit ? state.thread_id : null, caller.client_kind, caller.client_name,
+      caller.caller_session_id, caller.caller_cwd && pathIdentity(caller.caller_cwd)]);
+    // Reconciliation can add native events or update observation timestamps
+    // without changing the information the frontend needs to act on.
+    const semantic = {
+      ...state,
+      controller_status: controllerStatus,
+      evidence: { ...state.evidence, event_count: undefined },
+      last_dispatcher: state.last_dispatcher && { ...state.last_dispatcher, dispatched_at: undefined },
+      active_wish_peer: state.active_wish_peer && { ...state.active_wish_peer, updated_at: undefined },
+      loop: { ...state.loop, sentinel: { ...state.loop.sentinel, last_at: undefined } },
+      archived_sessions: state.archived_sessions.map(({ retired_at, ...session }) => session),
+    };
+    const digest = inputDigest(JSON.stringify(semantic));
+    const previous = this.frontendStatusResponses.get(cacheKey);
+    if (previous?.digest === digest) {
+      return { status: 'UNCHANGED', unchanged: true, workspace: state.workspace, session: state.session, thread_id: state.thread_id,
+        controller_status: controllerStatus, cooldown_remaining_ms: cooldown - (now - previous.returnedAt),
+        message: 'UNCHANGED: 状态自上次查询以来无变化，请立即结束本回合，等待后台自动唤醒或用户下一次询问，勿继续轮询 wish_status。' };
+    }
+    this.frontendStatusResponses.set(cacheKey, { digest, returnedAt: now });
+    return state;
+  }
   private async startSession(intent: NewSession): Promise<Binding> {
     await this.controller.connect();
     const { thread } = await this.controller.request('thread/start', { cwd: intent.workspace, projectId: intent.projectId,
@@ -1218,7 +1315,7 @@ export class WishBridge {
       return this.exclusive(key, async () => {
         let b: Binding | undefined = this.bindings[key];
         const pending = this.pendingBindings[key];
-        const threadId = a.thread_id === undefined ? undefined : required(a.thread_id, 'thread_id');
+        const threadId = a.thread_id === undefined ? undefined : boundedInput(a.thread_id, 'thread_id');
         if (threadId && b && threadId !== b.threadId) throw new Error('Binding already exists; cannot replace/fork its native identity');
         if (pending && (a.replace_failed_empty_thread_id !== undefined || threadId && !b)) throw new Error('First dispatch is unresolved; inspect wish_status');
         let replacementReason;
@@ -1227,7 +1324,7 @@ export class WishBridge {
           if (!b || a.replace_failed_empty_thread_id !== b.threadId || b.externalHistory ||
               (b.bindingReady === true && !b.receipts.length) ||
               b.receipts.some((r) => r.fingerprint !== 'binding-handshake')) throw new Error('Explicit replacement is only for the exact empty Controller binding');
-          replacementReason = required(a.replacement_reason, 'replacement_reason');
+          replacementReason = boundedInput(a.replacement_reason, 'replacement_reason');
           let failed = false; try { this.attached.delete(b.threadId); await this.attach(b, b, this.controller); } catch { failed = true; }
           if (!failed) throw new Error('Original binding resumes successfully; replacement refused');
         }
@@ -1264,6 +1361,8 @@ export class WishBridge {
     let { key, b, target, client } = this.find(a, name === 'wish_send' || name === 'wish_status');
     if (name === 'wish_release') return this.exclusive(key, () => this.releaseNative(b, true));
     if (name === 'wish_status') {
+      const caller = normalizeCallMetadata(callMetadata);
+      const frontend = frontendWishClients(this.rt.config.wish_loop).some(kind => kind === caller.client_kind);
       let pendingError: string | undefined;
       if (a.refresh !== false && !this.busy.has(key)) {
         await this.exclusive(key, async () => {
@@ -1289,10 +1388,13 @@ export class WishBridge {
           const archived = [...this.ownedBindings()].filter(([owner, session]) => owner === key && session !== b && 'retiredAt' in session);
           await Promise.allSettled(archived.flatMap(([, session]) => [session, ...session.audits].filter((t) =>
             !this.attached.has(t.threadId) && active(this.runs.get(t.runId ?? '')?.status)
-          ).map((t) => this.attach(t, session, t === session ? this.controller : this.auditor))));
+          ).map(async (t) => {
+            const transport = t === session ? this.controller : this.auditor;
+            if (!this.reconcileCliAuditProcess(t, session, transport)) await this.attach(t, session, transport);
+          })));
         });
       }
-      const wait = Math.min(25000, Math.max(0, Number(a.wait_ms ?? 0)));
+      const wait = frontend ? 0 : Math.min(25000, Math.max(0, Number(a.wait_ms ?? 0)));
       const waiting = a.audit ? target : this.pendingBindings[key] ?? target;
       if (wait && waiting.runId && active(this.runs.get(waiting.runId)?.status) && !this.pending(waiting, client).length) {
         await new Promise<void>((resolve) => {
@@ -1304,7 +1406,7 @@ export class WishBridge {
       if (!a.audit) b = target = this.bindings[key] ?? this.pendingBindings[key] ?? b;
       const state = this.sessionSummary(key, b, target);
       if (pendingError) state.risks.push(pendingError);
-      return state;
+      return frontend ? this.frontendStatus(key, b, a.audit === true, state, caller) : state;
     }
     if (name === 'wish_events') {
       const after = Number(a.after ?? target.eventCursor ?? 0); const limit = Math.min(200, Math.max(1, Number(a.limit ?? 30)));
@@ -1451,6 +1553,7 @@ export class WishBridge {
             if (active(began) && receipt.state !== 'acknowledged') {
               this.runs.nativeEvent(receipt.runId, { kind: 'error', text: String(e) }, { status: receipt.state === 'unknown' ? 'unknown' : steering ? began : 'failed', error: String(e) });
             }
+            if (receipt.state === 'rejected' && transport instanceof CliAuditClient && transport.hasObservedExit(t.threadId)) delete t.auditPid;
             const blocked = interactionError(e);
             if (blocked) this.notifyBlock(key, b, blocked, 'dispatch');
             if (intent) this.finishPending(b);
@@ -1460,15 +1563,19 @@ export class WishBridge {
           this.save(); return this.summary(b, t);
         });
       }
-      await this.attach(target, b, client);
       if (name === 'wish_interrupt') {
+        if (client instanceof CliAuditClient && !active(this.runs.get(target.runId ?? '')?.status)) return this.summary(b, target);
+        if (this.reconcileCliAuditProcess(target, b, client)) return this.summary(b, target);
+        await this.attach(target, b, client);
+        if (this.reconcileCliAuditProcess(target, b, client)) return this.summary(b, target);
         if (!target.turnId || !active(this.runs.get(target.runId ?? '')?.status)) return this.summary(b, target);
         await client.request('turn/interrupt', { threadId: target.threadId, turnId: target.turnId });
         // The interrupt ACK is not terminal evidence. Wait for native turn/completed.
         return { ...this.summary(b, target), interrupt_requested: true };
       }
+      await this.attach(target, b, client);
       if (name === 'wish_reply') {
-        const callback = this.callbacks.get(required(a.callback_key, 'callback_key'));
+        const callback = this.callbacks.get(boundedInput(a.callback_key, 'callback_key'));
         if (!callback || callback.client !== client || callback.target !== target) throw new Error('Callback no longer available; do not replay');
         if (/auth|token/i.test(callback.request.method)) throw new Error('Authentication callbacks require the native user surface');
         if (!a.response || typeof a.response !== 'object') throw new Error('response must be the native callback result supplied by the user');

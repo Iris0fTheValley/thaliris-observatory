@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { frontendWishClients, frontendWishClientKinds, wishLoopTunableBounds } from './config.ts';
 import type { Runtime } from './config.ts';
 import { commitEdits, editSettings, InvalidConfig, object } from './config-storage.ts';
 import type { Fields, Setting } from './config-storage.ts';
@@ -22,9 +23,10 @@ const exec = promisify(execFile);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const script = path.join(repo, 'scripts', 'setup-wish.mjs');
 const labels = { wishRules: '许愿层规则', dsSentinel: '只读哨兵', coldSummary: '会话状态摘要', wakeReport: '唤醒汇报' };
-const loopBounds: Record<string, [number, number, number]> = {
+const loopBounds: Record<string, readonly [number, number, number]> = {
   cadence_steps: [DEFAULT_WISH_LOOP.cadenceSteps, 1, 10000], batch_ms: [DEFAULT_WISH_LOOP.batchMs, 1000, 30000], cross_module_files: [DEFAULT_WISH_LOOP.crossModuleFiles, 2, 10000],
   stalled_tools: [DEFAULT_WISH_LOOP.stalledTools, 2, 10000], max_rework: [DEFAULT_WISH_LOOP.maxRework, 0, 1000], max_wakes: [DEFAULT_WISH_LOOP.maxWakes, 1, 1000], max_packet_bytes: [DEFAULT_WISH_LOOP.maxPacketBytes, 4096, 65536],
+  ...wishLoopTunableBounds,
 };
 const providerFields = ['ds_base_url', 'ds_model', 'ds_reasoning_effort', 'ds_max_tokens', 'ds_timeout_ms', 'apiKey', 'clearApiKey'];
 const wakeModes = ['notify_only', 'webhook', 'command', 'last_dispatcher', 'relay'];
@@ -77,6 +79,7 @@ function provider(rt: Runtime) {
 function loop(rt: Runtime) {
   const c = rt.config.wish_loop;
   return { loop_enabled: rt.config.loop_enabled === true, checkpoint_kinds: c?.checkpoint_kinds ?? checkpointKinds,
+    frontend_wish_clients: frontendWishClients(c),
     skip_cold_audit_on_internal_review: c?.skip_cold_audit_on_internal_review === true,
     ...Object.fromEntries(Object.entries(loopBounds).map(([key, args]) => [key, bounded((c as Fields | undefined)?.[key], ...args)])) };
 }
@@ -181,9 +184,10 @@ export class ConfigCenter {
       if (apiKey || (clearApiKey && fs.existsSync(files.secrets))) edits.push(editSettings(files.secrets,
         [{ path: ['deepseek_api_key'], value: clearApiKey ? undefined : apiKey }]));
     } else if (section === 'loop') {
-      keys(data, ['loop_enabled', 'checkpoint_kinds', 'skip_cold_audit_on_internal_review', ...Object.keys(loopBounds)]);
+      keys(data, ['loop_enabled', 'checkpoint_kinds', 'skip_cold_audit_on_internal_review', 'frontend_wish_clients', ...Object.keys(loopBounds)]);
       for (const [k, v] of Object.entries(data)) {
         if (k === 'checkpoint_kinds') list(v, checkpointKinds, k);
+        else if (k === 'frontend_wish_clients') list(v, frontendWishClientKinds, k);
         else if (k === 'loop_enabled' || k === 'skip_cold_audit_on_internal_review') bool(v, k);
         else int(v, loopBounds[k][1], loopBounds[k][2], k);
         set(k === 'loop_enabled' ? [k] : ['wish_loop', k], v);

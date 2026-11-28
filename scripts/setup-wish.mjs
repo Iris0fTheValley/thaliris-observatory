@@ -94,8 +94,18 @@ function setup(rulesOnly) {
   let changed = false;
   let codexExecutable = path.join(home, 'AppData', 'Local', 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');
   if (!rulesOnly && process.platform === 'win32') {
-    const installed = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '(Get-AppxPackage -Name OpenAI.Codex).InstallLocation'], { encoding: 'utf8', windowsHide: true }).trim();
-    if (installed && fs.existsSync(path.join(installed, 'app', 'resources', 'codex.exe'))) codexExecutable = path.join(installed, 'app', 'resources', 'codex.exe');
+    try {
+      const installed = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '(Get-AppxPackage -Name OpenAI.Codex -ErrorAction Stop).InstallLocation'],
+        { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      for (const directory of installed.trim().split(/\r?\n/)) {
+        if (!path.isAbsolute(directory)) continue;
+        const candidate = path.join(directory, 'app', 'resources', 'codex.exe');
+        if (fs.existsSync(candidate)) {
+          codexExecutable = candidate;
+          break;
+        }
+      }
+    } catch { /* Installed-package discovery is optional for setup. */ }
   }
   function merge(file, transform) {
     const before = fs.existsSync(file) ? fs.readFileSync(file) : null;
@@ -156,7 +166,11 @@ function setup(rulesOnly) {
     if (fs.existsSync(oldRule) && fs.lstatSync(oldRule).isFile()) {
       const bytes = fs.readFileSync(oldRule);
       // Previous shipped, standalone managed block. A user's edited file stays in place.
-      const oldDigests = ['231e01750242ef31f787bf45521ed5fe92377f7b26af4419019b011c6a19994a', 'bf0a2797676532b409fcfa4fe1bfa19223904440b8d9e1b5b0c4d8b4bc281691'];
+      const oldDigests = [
+        '231e01750242ef31f787bf45521ed5fe92377f7b26af4419019b011c6a19994a',
+        'bf0a2797676532b409fcfa4fe1bfa19223904440b8d9e1b5b0c4d8b4bc281691',
+        '278923758e36a3dd306277b160584cf4d99c15b259d8b5898427a315f478d9e1',
+      ];
       if (bytes.equals(Buffer.from(configureWishRules('', oldRule))) || oldDigests.includes(createHash('sha256').update(bytes).digest('hex'))) {
         const backup = `${oldRule}.wish-backup-${stamp}`;
         if (fs.existsSync(backup) || !fs.readFileSync(oldRule).equals(bytes)) throw new Error(`Concurrent change: ${oldRule}; original bytes preserved`);

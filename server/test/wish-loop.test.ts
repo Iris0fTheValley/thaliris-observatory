@@ -1309,6 +1309,110 @@ test('loop persists ambiguous automatic audit startup and suppresses replay afte
   } finally { x.cleanup(); }
 });
 
+test('automatic audit startup failure wakes the last dispatcher once in both routed modes', async () => {
+  for (const mode of ['last_dispatcher', 'relay'] as const) {
+    const sent: RelayPacket[] = [];
+    const x = world(assessment('AUDIT'), false, undefined, { config: { mode }, driver: kind => kind === 'dsh' ? {
+      async send(packet) {
+        sent.push(packet);
+        return { status: 'completed', session_id: 'audit-dispatcher', result: 'Received', desktop_visibility: 'unknown' };
+      },
+    } : undefined });
+    try {
+      await x.bind();
+      const run = await x.bridge.call('wish_send', { ...x.a, ...contract }, { client_kind: 'dsh', caller_session_id: 'audit-dispatcher' });
+      x.auditor.startGate = async () => { throw new NativeError('audit executable exited'); };
+      finish(x.controller, run);
+      const binding = x.bridge.relayBinding(x.a);
+      const wake = await until(() => binding.loop?.wakes?.[0], record => record?.delivery?.result === 'delivered', 'audit failure delivered');
+      finish(x.controller, run);
+      assert.equal(wake!.packet.type, 'WAKE_WISH');
+      assert.equal(wake!.packet.detail, 'audit_start_failed');
+      assert.equal(wake!.packet.ds_assessment?.action === 'WAKE_WISH' && wake!.packet.ds_assessment.category, 'ineffective_correction');
+      assert.equal(wake!.packet.turn_id, run.turn_id);
+      assert.equal(sent[0].target_session_id, 'audit-dispatcher');
+      assert.equal(sent.length, 1);
+      assert.equal(binding.loop!.wakes!.length, 1);
+      assert.equal((await x.status(true)).status, 'failed');
+    } finally { x.cleanup(); }
+  }
+});
+
+test('audit startup authentication and desktop trust failures remain local human blocks', async () => {
+  for (const [message, type] of [['authentication required', 'authentication'], ['workspace trust missing', 'desktop_trust']]) {
+    const x = world(assessment('AUDIT'));
+    try {
+      await x.bind();
+      const run = await x.send();
+      x.auditor.auditStartup = () => { throw new NativeError(message); };
+      finish(x.controller, run);
+      const wake = await until(() => x.delivered[0], Boolean, 'human block');
+      assert.equal(wake.packet.type, type);
+      assert.equal(wake.force, true);
+      assert.equal(x.delivered.length, 1);
+    } finally { x.cleanup(); }
+  }
+});
+
+test('idle wait watchdog uses current-turn active subagents, ignores interaction, and deduplicates the wake', async () => {
+  const x = world();
+  x.w.rt.config.wish_loop!.idle_wait_softlock_ms = 20;
+  try {
+    await x.bind();
+    const run = await x.send();
+    const event = (method: string, item: object) => x.controller.event(run.thread_id, run.turn_id, method, { item });
+    const work = (agentThreadId: string, kind: string) => event('item/completed', { type: 'subAgentActivity', agentThreadId, kind });
+    const wait = (id: string) => event('item/started', { type: 'collabAgentToolCall', tool: 'wait', id });
+    const outcomes = ['completed', 'failed', 'interrupted', 'stopped'];
+    for (const outcome of outcomes) work(outcome, 'started');
+    for (const outcome of outcomes.slice(0, 3)) work(outcome, outcome);
+    wait('active-child');
+    await pause(70);
+    assert.equal(x.delivered.length, 0);
+    work('stopped', 'stopped');
+    work('already-finished', 'interacted');
+    wait('completed-before-other');
+    wait('empty');
+    wait('empty');
+    event('item/completed', { type: 'collabAgentToolCall', tool: 'wait', id: 'completed-before-other', status: 'completed' });
+    const notice = await until(() => x.delivered[0], Boolean, 'empty wait watchdog wake');
+    assert.equal(notice.packet.type, 'WAKE_WISH');
+    assert.equal(notice.packet.detail, 'idle_wait_softlock');
+    assert.equal(notice.packet.ds_assessment?.action === 'WAKE_WISH' && notice.packet.ds_assessment.category, 'ineffective_correction');
+    assert.equal(notice.packet.turn_id, run.turn_id);
+    wait('second-empty');
+    await pause(70);
+    assert.equal(x.delivered.length, 1);
+  } finally { x.cleanup(); }
+});
+
+test('idle wait watchdog clears on progress and binding lifecycle changes, and accepts zero to disable', async (t) => {
+  for (const change of ['wait completion', 'new agent', 'turn completion', 'disabled', 'reset', 'close', 'zero']) {
+    await t.test(change, async () => {
+      const x = world({ assessment: { action: 'AUDIT', reason: 'Review after completion' } });
+      x.w.rt.config.wish_loop!.idle_wait_softlock_ms = change === 'zero' ? 0 : 20;
+      try {
+        await x.bind();
+        const run = await x.send();
+        const event = (method: string, item: object) => x.controller.event(run.thread_id, run.turn_id, method, { item });
+        const wait = { type: 'collabAgentToolCall', tool: 'wait', id: 'idle' };
+        event('item/started', wait);
+        if (change === 'wait completion') {
+          event('item/completed', { ...wait, status: 'completed' });
+          event('item/started', wait);
+        }
+        if (change === 'new agent') event('item/started', { type: 'subAgentActivity', kind: 'started', agentThreadId: 'new' });
+        if (change === 'turn completion') finish(x.controller, run);
+        if (change === 'disabled') x.bridge.setLoopEnabled(false);
+        if (change === 'reset') x.bridge.loop.reset(x.bridge.relayBinding(x.a).loop!);
+        if (change === 'close') await x.bridge.close();
+        await pause(70);
+        assert.equal(x.delivered.some(({ packet }) => packet.detail === 'idle_wait_softlock'), false);
+      } finally { x.cleanup(); }
+    });
+  }
+});
+
 test('native human callbacks block both routine and mandatory sentinel audit turn start', async () => {
   for (const result of [assessment('AUDIT'), sentinelFault('timeout')]) {
     const x = world(result);
@@ -1352,11 +1456,11 @@ test('evaluator accepts only strict action JSON and UTF-8 bounded excerpts, with
     assert.deepEqual(parseAssessment(JSON.stringify(expected)), expected);
   }
   for (const bad of [
-    '[]', '`{"action":"AUDIT","reason":"x"}`',
-    '{"action":"AUDIT","reason":"x","target":"elsewhere"}',
-    '{"action":"AUDIT","action":"CONTINUE_SILENT","reason":"x"}',
+    '[]',
+    '{"action":"AUDIT","reason":" "}',
     '{"action":"WAKE_WISH","category":"random","reason":"x"}',
     '{"action":"WAKE_WISH","category":"new_session","reason":"missing Memento"}',
+    '{"action":"WAKE_WISH","category":"new_session","reason":"x","memento":{"attempted":[" "],"pitfalls":[],"baseline_pointers":[]}}',
     '{"action":"STEER","reason":"x","steer":"One. Two. Three. Four."}',
   ]) assert.throws(() => parseAssessment(bad));
   let fetched = 0;
@@ -1529,20 +1633,23 @@ test('Wish bridge uses its runtime home for a read-only key fallback and prefers
 
 test('DS classifies response failures with sanitized metadata and compatible legacy fields', async () => {
   const key = 'redaction-fixture-key';
-  const failures: [typeof fetch, SentinelFailure][] = [
+  const failures: [typeof fetch, SentinelFailure, number?][] = [
     [async () => { throw new Error(`Provider rejected ${key}`); }, sentinelFault('connection_failed')],
     [async () => { throw new DOMException(key, 'AbortError'); }, sentinelFault('connection_failed')],
     [async () => new Response(key, { status: 401, headers: { 'x-provider-debug': key } }), sentinelFault('http_4xx')],
     [async () => new Response(key, { status: 302 }), sentinelFault('unknown', 'http_3xx')],
-    [async () => new Response(key), sentinelFault('invalid_json')],
+    [async () => new Response(key), { ...sentinelFault('invalid_json'), message: 'Unexpected token' }, 2],
     [async () => evaluatorReply({ action: 'CONTINUE_SILENT', reason: `Echoed ${key}` }), sentinelFault('credential_leak', 'invalid_json')],
-    [async () => evaluatorReply({ action: 'STEER', reason: 'Correction', steer: `${key}.` }), sentinelFault('invalid_json')],
+    [async () => evaluatorReply({ action: 'STEER', reason: 'Correction', steer: `${key}.` }),
+      { ...sentinelFault('invalid_json'), message: 'Unsupported DS action' }, 2],
     [async () => evaluatorReply({ action: 'WAKE_WISH', reason: 'New session', category: 'new_session', session_mode: 'new',
       memento: { attempted: [], pitfalls: [key], baseline_pointers: [] } }), sentinelFault('credential_leak', 'invalid_json')],
   ];
-  for (const [fetcher, expected] of failures) {
-    const result = await new WishEvaluator({}, fetcher, () => key).evaluate(evaluatorInput);
+  for (const [fetcher, expected, attempts = 1] of failures) {
+    let calls = 0;
+    const result = await new WishEvaluator({}, (...args) => { calls++; return fetcher(...args); }, () => key).evaluate(evaluatorInput);
     assert.deepEqual(result, expected);
+    assert.equal(calls, attempts);
     assert.equal(JSON.stringify(result).includes(key), false);
   }
   const failedKeyLookup = new WishEvaluator({}, async () => assert.fail('failed key lookup must not fetch'), () => { throw new Error(key); });
@@ -2460,14 +2567,53 @@ test('turn/steer preserves the original worktree baseline without diff notificat
   } finally { x.cleanup(); }
 });
 
-test('fenced evaluator JSON is strictly validated after unwrapping', async () => {
-  const evaluate = (content: string) => new WishEvaluator({}, async () => Response.json({
-    choices: [{ finish_reason: 'stop', message: { content } }],
-  }), () => 'fixture-key').evaluate(evaluatorInput);
-  const valid = { action: 'AUDIT', reason: 'Verify changes' };
-  assert.deepEqual(await evaluate(['```json', JSON.stringify(valid), '```'].join('\n')), { assessment: valid });
-  assert.deepEqual(await evaluate(['```json', '{"action":"AUDIT","action":"AUDIT","reason":"verify"}', '```'].join('\n')),
-    sentinelFault('invalid_json'));
+test('evaluator extracts balanced JSON and emits only canonical configured action fields', () => {
+  const valid = { action: 'AUDIT', reason: 'Verify {"paths"}' };
+  assert.deepEqual(parseAssessment(['Output {note}', '```json', JSON.stringify({ ...valid, annotation: null, padding: 'x'.repeat(5000) }), '```', 'Done.'].join('\n')), valid);
+  assert.deepEqual(parseAssessment('More: {"action":"AUDIT","action":"CONTINUE_SILENT","reason":"verify"}'), {
+    action: 'CONTINUE_SILENT', reason: 'verify',
+  });
+  assert.deepEqual(parseAssessment(JSON.stringify({ action: 'WAKE_WISH', reason: '🚲你你好', category: 'new_session', session_mode: null,
+    memento: { attempted: ['你你你', 'omit'], pitfalls: ['🚲🚲', 'omit'], baseline_pointers: ['app.ts:55', 'omit'], extra: null } }),
+  { ds_reason_max_bytes: 7, ds_memento_item_max_bytes: 5, ds_memento_max_items: 1 }), {
+    action: 'WAKE_WISH', reason: '🚲你', category: 'new_session', session_mode: 'new',
+    memento: { attempted: ['你'], pitfalls: ['🚲'], baseline_pointers: ['app.t'] },
+  });
+});
+
+test('DS format recovery reuses one abort budget and obeys the configured retry ceiling', async () => {
+  const key = 'retry-fixture-secret';
+  for (const retries of [0, 1, 2]) {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const evaluator = new WishEvaluator({ ds_format_retries: retries, ds_reason_max_bytes: 6 }, async (_endpoint, init) => {
+      signals.push(init?.signal);
+      return signals.length === 1 ? new Response('{"choices":') : evaluatorReply({ action: 'AUDIT', reason: 'Verify changes' });
+    }, () => key);
+    const result = await evaluator.evaluate(evaluatorInput);
+    if (retries === 0) assert.deepEqual(result, { ...sentinelFault('invalid_json'), message: 'Unexpected end of JSON input' });
+    else assert.deepEqual(result, { assessment: { action: 'AUDIT', reason: 'Verify' } });
+    assert.equal(signals.length, retries ? 2 : 1);
+    assert.ok(signals.every(signal => signal === signals[0]));
+  }
+  const signals: (AbortSignal | null | undefined)[] = [];
+  const timesOut = new WishEvaluator({ ds_timeout_ms: 100 }, async (_endpoint, init) => {
+    signals.push(init?.signal);
+    if (signals.length === 1) return evaluatorReply({ action: 'AUDIT', reason: null });
+    await pause(140);
+    return evaluatorReply({ action: 'AUDIT', reason: 'Late' });
+  }, () => key);
+  assert.deepEqual(await timesOut.evaluate(evaluatorInput), sentinelFault('timeout'));
+  assert.equal(signals.length, 2);
+  assert.equal(signals[0], signals[1]);
+  assert.equal(signals[0]?.aborted, true);
+
+  let fetches = 0;
+  const leaks = new WishEvaluator({ ds_reason_max_bytes: 4 }, async () => {
+    fetches++;
+    return evaluatorReply({ action: 'AUDIT', reason: '哈'.repeat(100) + key });
+  }, () => key);
+  assert.deepEqual(await leaks.evaluate(evaluatorInput), sentinelFault('credential_leak', 'invalid_json'));
+  assert.equal(fetches, 1);
 });
 
 test('confirmed native rejection reconnects and resumes once, persistent 403 remains a human block', async () => {

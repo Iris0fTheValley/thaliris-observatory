@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import { createApp } from '../src/http/server.ts';
 import { Indexer } from '../src/index/indexer.ts';
 import { latestDispatcherSession } from '../src/index/queries.ts';
+import { latestAntigravitySession } from '../src/wish/antigravity-session.ts';
 import { WishWake, wishSessionKey } from '../src/wish/wake.ts';
 import type { WakeConfig, WakePacket, WakeTarget } from '../src/wish/wake.ts';
 import { buildWorld, rmrf, tmpDir } from './helpers.ts';
@@ -262,6 +263,14 @@ test('Antigravity binds the newest matching top-level Wish caller from native pr
     add(w.workspace, 1);
     const uri = pathToFileURL(process.platform === 'win32' ? w.workspace.toUpperCase() : w.workspace).href;
     const latest = add(uri, 2);
+    const latestLog = path.join(root, 'brain', latest, '.system_generated/logs/transcript.jsonl');
+    fs.appendFileSync(latestLog, '\n' + JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: new Date(8 * 86400000).toISOString(), tool_calls: [
+      { name: 'call_mcp_tool', args: { ServerName: '"codex"', ToolName: '"wish_status"', Arguments: JSON.stringify({ workspace: w.root }) } },
+      { name: 'call_mcp_tool', args: { ServerName: '"codex"', ToolName: '"unrelated"', Arguments: JSON.stringify({ workspace: w.root }) } },
+    ] }));
+    const browsing = add(w.root, 9);
+    fs.appendFileSync(path.join(root, 'brain', browsing, '.system_generated/logs/transcript.jsonl'),
+      '\n' + JSON.stringify({ type: 'USER_INPUT', workspace: uri, created_at: new Date(10 * 86400000).toISOString() }));
     add(w.root, 3); add(uri, 4, true); add(uri, 5, false, false);
     const resolve = () => latestDispatcherSession(index, w.workspace, 'antigravity', new Set());
     assert.deepEqual(resolve(), { caller_session_id: latest, caller_cwd: w.workspace });
@@ -271,4 +280,112 @@ test('Antigravity binds the newest matching top-level Wish caller from native pr
     for (const [i,k] of ['USERPROFILE','HOME'].entries()) if (old[i] === undefined) delete process.env[k]; else process.env[k] = old[i];
     rmrf(w.root);
   }
+});
+
+test('Antigravity resolves fresh top-level brain transcripts without presence and requires matching structured evidence', async () => {
+  const w = buildWorld();
+  const old = [process.env.USERPROFILE, process.env.HOME];
+  process.env.USERPROFILE = process.env.HOME = w.root;
+  const root = path.join(w.root, '.gemini/antigravity');
+  const now = Date.now();
+  const add = (age: number, fields: object, toolCalls: object[] = []) => {
+    const id = randomUUID();
+    const dir = path.join(root, 'brain', id, '.system_generated/logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'transcript.jsonl'), [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: new Date(now - age).toISOString(), ...fields },
+      { type: 'PLANNER_RESPONSE', created_at: new Date(now - age).toISOString(), tool_calls: toolCalls },
+    ].map(row => JSON.stringify(row)).join('\n'));
+    return id;
+  };
+  try {
+    const index = { states: () => [], statusOf: () => { throw Error('unexpected'); } };
+    const resolve = (excluded = new Set<string>()) => latestDispatcherSession(index, w.workspace, 'antigravity', excluded);
+    const call = { name: 'call_mcp_tool', args: { ServerName: 'codex', ToolName: 'wish_send', Arguments: { workspace: w.workspace } } };
+    add(2_000_000, { workspace: w.workspace }, [call]);
+    add(0, { content: w.workspace });
+    add(0, { parent_id: randomUUID() }, [call]);
+    add(0, { source: 'MODEL', workspace: w.workspace }, [call]);
+    add(0, { workspace: w.root });
+    assert.equal(resolve(), undefined);
+    const dispatch = add(20_000, {}, [call]);
+    const native = add(10_000, { cwd: w.workspace });
+    assert.deepEqual(resolve(), { caller_session_id: dispatch, caller_cwd: w.workspace });
+    assert.deepEqual(resolve(new Set([dispatch])), { caller_session_id: native, caller_cwd: w.workspace });
+  } finally {
+    for (const [i, key] of ['USERPROFILE', 'HOME'].entries()) {
+      if (old[i] === undefined) delete process.env[key];
+      else process.env[key] = old[i];
+    }
+    rmrf(w.root);
+  }
+});
+
+test('Antigravity ranks a fresh full transcript with intact dispatch arguments above older presence', () => {
+  const root = tmpDir('wish-transcript-');
+  const workspace = path.join(root, 'workspace');
+  const present = randomUUID();
+  const fresh = randomUUID();
+  const now = Date.now();
+  const row = (tool: string, args: unknown, age: number) => ({
+    type: 'PLANNER_RESPONSE', created_at: new Date(now - age).toISOString(), tool_calls: [
+      { name: 'call_mcp_tool', args: { ServerName: 'codex', ToolName: tool, Arguments: args } },
+    ],
+  });
+  const write = (id: string, name: string, data: string) => {
+    const logs = path.join(root, 'brain', id, '.system_generated', 'logs');
+    fs.mkdirSync(logs, { recursive: true });
+    fs.writeFileSync(path.join(logs, name), data);
+  };
+  const header = '\uFEFF' + JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '界'.repeat(10_000) }) + '\r\n';
+  const resolve = (tailBytes?: number) => latestAntigravitySession(workspace, new Set(), root, tailBytes)?.caller_session_id;
+  try {
+    fs.mkdirSync(path.join(root, 'presence'));
+    fs.writeFileSync(path.join(root, 'presence', present + '.lock'), '');
+    write(present, 'transcript.jsonl', header + JSON.stringify(row('wish_bind', JSON.stringify({ workspace }), 20_000)));
+    const fullArgs = { goal: 'long argument '.repeat(100_000), workspace };
+    const truncated = JSON.stringify(fullArgs).slice(0, 1024) + '...';
+    write(fresh, 'transcript.jsonl', header + JSON.stringify(row('wish_send', truncated, 5_000)));
+    assert.equal(resolve(), present);
+    assert.equal(resolve(1024), present);
+    const tail = JSON.stringify(row('wish_send', fullArgs, 5_000)) + '\r\n' + '{"partial\r\n' +
+      JSON.stringify({ created_at: { toString: false } }) + '\r\n' +
+      JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'x'.repeat(1_100_000) }) + '\r\n' + '{"not_flushed":';
+    write(fresh, 'transcript_full.jsonl', header + tail);
+    assert.equal(resolve(), fresh);
+    assert.equal(resolve(Buffer.byteLength(tail)), fresh);
+    assert.equal(resolve(Buffer.byteLength(tail) - 1), present);
+    assert.equal(resolve(1024 * 1024), present);
+  } finally { rmrf(root); }
+});
+
+test('Antigravity treats audit and reply as dispatch and status, interrupt, events and release as workspace evidence', () => {
+  const root = tmpDir('wish-tool-matching-');
+  const workspace = path.join(root, 'workspace');
+  const older = randomUUID();
+  const newer = randomUUID();
+  const now = Date.now();
+  const write = (id: string, tool: string, age: number, args: unknown) => {
+    const logs = path.join(root, 'brain', id, '.system_generated', 'logs');
+    fs.mkdirSync(logs, { recursive: true });
+    fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [
+      { type: 'USER_INPUT', source: 'USER_EXPLICIT' },
+      { type: 'PLANNER_RESPONSE', created_at: new Date(now - age).toISOString(), tool_calls: [
+        { name: 'call_mcp_tool', args: { ServerName: '"codex"', ToolName: JSON.stringify(tool), Arguments: args } },
+      ] },
+    ].map(row => JSON.stringify(row)).join('\n'));
+  };
+  const resolve = (excluded = new Set<string>()) => latestAntigravitySession(workspace, excluded, root)?.caller_session_id;
+  try {
+    write(older, 'wish_send', 30_000, JSON.stringify({ workspace }));
+    for (const tool of ['wish_audit', 'wish_reply']) {
+      write(newer, tool, 5_000, { workspace });
+      assert.equal(resolve(), newer, tool);
+    }
+    for (const tool of ['wish_status', 'wish_interrupt', 'wish_events', 'wish_release']) {
+      write(newer, tool, 5_000, JSON.stringify({ workspace }));
+      assert.equal(resolve(), older, tool);
+      assert.equal(resolve(new Set([older])), newer, tool);
+    }
+  } finally { rmrf(root); }
 });

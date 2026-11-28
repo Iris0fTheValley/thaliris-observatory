@@ -9,7 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { buildWorld, rmrf } from './helpers.ts';
 import { NativeClient, NativeError, auditMcpOverride } from '../src/wish/native.ts';
 import { latestAntigravitySession } from '../src/wish/antigravity-session.ts';
-import { WishBridge, guidanceIntegrity } from '../src/wish/bridge.ts';
+import { CliAuditClient } from '../src/wish/cli-auditor.ts';
+import { WishBridge, contractOf, guidanceIntegrity } from '../src/wish/bridge.ts';
 import { RunManager } from '../src/runs/launcher.ts';
 import { wishTools } from '../src/wish/tools.ts';
 import { defaultWishRules as wishRules } from '../src/wish/rules.ts';
@@ -77,6 +78,95 @@ function world() {
   const bridge = new WishBridge(w.rt, runs, { controller, auditor });
   return { w, runs, controller, auditor, bridge, a: { workspace: w.root }, cleanup: () => { bridge.close(); rmrf(w.root); } };
 }
+
+test('wish status and interrupt preserve unknown audit locks until persisted PID absence is confirmed', async () => {
+  for (const [name, hasTurn] of [['wish_status', true], ['wish_interrupt', false]] as const) {
+    const x = world();
+    let ephemeral: WishBridge | undefined;
+    try {
+      await x.bridge.call('wish_bind', x.a);
+      await x.bridge.call('wish_send', { ...x.a, ...contract });
+      if (!hasTurn) x.auditor.turnFailure = new NativeError('transport start receipt lost', true);
+      const audit = x.bridge.call('wish_audit', { ...x.a, ...contract });
+      if (hasTurn) {
+        const review = await audit;
+        x.runs.nativeEvent(review.evidence.run_id, { kind: 'error', text: 'transport lost' }, { status: 'unknown' });
+      } else await assert.rejects(audit, /start receipt lost/);
+      const args = { ...x.a, audit: true };
+      assert.equal((await x.bridge.call('wish_status', { ...args, refresh: false })).status, 'unknown');
+      if (!hasTurn) assert.equal((await x.bridge.call('wish_interrupt', args)).status, 'unknown');
+      await x.bridge.close();
+      x.w.rt.config.loop_enabled = hasTurn;
+      const storeFile = path.join(x.w.rt.home, 'wish-bindings.json');
+      const state = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      const target = Object.values<any>(state.bindings)[0].audits[0];
+      const fixturePid = 34567;
+      let probeCode: string | undefined;
+      const probes: number[] = [];
+      const reopen = () => new WishBridge(x.w.rt, new RunManager(x.w.rt), {
+        controller: x.controller, auditor: new CliAuditClient(x.w.rt, pid => {
+          probes.push(pid);
+          if (probeCode) throw Object.assign(new Error('fixture process probe'), { code: probeCode });
+        }),
+      });
+      const nextSend = { ...x.a, ...contract, goal: 'Advance the Controller' };
+      for (const pid of [undefined, -fixturePid]) {
+        target.auditPid = pid;
+        fs.writeFileSync(storeFile, JSON.stringify(state));
+        ephemeral = reopen();
+        assert.equal((await ephemeral.call(name, args)).status, 'unknown');
+        await assert.rejects(ephemeral.call('wish_send', nextSend), /audit is still active\/UNKNOWN/);
+        await ephemeral.close();
+      }
+      assert.deepEqual(probes, []);
+      target.auditPid = fixturePid;
+      fs.writeFileSync(storeFile, JSON.stringify(state));
+      ephemeral = reopen();
+      for (const code of [undefined, 'EPERM', 'EIO']) {
+        probeCode = code;
+        const pending = await ephemeral.call(name, args);
+        assert.equal(pending.status, 'unknown');
+        assert.equal(pending.interrupt_requested, undefined);
+        await assert.rejects(ephemeral.call('wish_send', nextSend), /audit is still active\/UNKNOWN/);
+      }
+      probeCode = 'ESRCH';
+      const reconciled = await ephemeral.call(name, args);
+      assert.equal(reconciled.status, 'failed');
+      assert.equal(reconciled.interrupt_requested, undefined);
+      assert.match(reconciled.risks.join(' '), /process exit confirmed/);
+      assert.deepEqual(probes, Array(4).fill(fixturePid));
+      const saved = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      assert.equal(Object.values<any>(saved.bindings)[0].audits[0].auditPid, undefined);
+      assert.equal((await ephemeral.call('wish_status', { ...args, refresh: false })).status, 'failed');
+      assert.equal((await ephemeral.call('wish_interrupt', args)).status, 'failed');
+      const next = await ephemeral.call('wish_send', nextSend);
+      assert.ok(next.turn_id);
+    } finally { await ephemeral?.close(); x.cleanup(); }
+  }
+});
+
+test('a prepared CLI audit thread without a spawned process supplies no exit evidence', async () => {
+  const x = world();
+  const auditor = new CliAuditClient(x.w.rt, () => assert.fail('No PID should be probed'));
+  auditor.assertAuditConfig = async () => ({ configured_mcp_servers_disabled: 0, foreign_depth: 1 });
+  let bridge: WishBridge | undefined;
+  try {
+    await x.bridge.call('wish_bind', x.a);
+    await x.bridge.call('wish_send', { ...x.a, ...contract });
+    await x.bridge.close();
+    x.w.rt.config.loop_enabled = true;
+    bridge = new WishBridge(x.w.rt, x.runs, { controller: x.controller, auditor });
+    const { thread } = await auditor.request('thread/start', { cwd: x.a.workspace, sandbox: 'read-only', approvalPolicy: 'never' });
+    const runId = x.runs.beginNative(x.a.workspace, thread.id, 'Fixture audit', 'read-only');
+    x.runs.nativeEvent(runId, { kind: 'error', text: 'Dispatch uncertain' }, { status: 'unknown' });
+    Object.values(bridge.bindings)[0].audits.push({ threadId: thread.id, runId, receipts: [] });
+    for (const name of ['wish_status', 'wish_interrupt']) {
+      assert.equal((await bridge.call(name, { ...x.a, audit: true })).status, 'unknown');
+    }
+    await assert.rejects(bridge.call('wish_send', { ...x.a, ...contract, goal: 'Advance with an unresolved audit' }), /audit is still active\/UNKNOWN/);
+  } finally { await bridge?.close(); x.cleanup(); }
+});
+
 test('wish: acknowledged same-contract handoff changes caller without a native redispatch', async () => {
   const x = world();
   let reopened: WishBridge | undefined;
@@ -426,6 +516,77 @@ test('wish: client callbacks surface waiting state, never completed; global auth
     assert.equal(global.pending_callbacks.length, 2);
   } finally { x.cleanup(); }
 });
+test('wish: frontend status has a caller and audit scoped semantic cooldown and no event waits', async t => {
+  const x = world();
+  t.after(x.cleanup);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const config = x.w.rt.config.wish_loop!;
+  config.status_cooldown_ms = 60;
+  const frontend = { client_kind: 'claude-code', client_name: 'Claude Code', caller_session_id: 'a', caller_cwd: x.w.root };
+  const lookup = { ...x.a, refresh: false, wait_ms: 250 };
+  await x.bridge.call('wish_bind', x.a);
+  const controller = await x.bridge.call('wish_send', { ...x.a, ...contract }, frontend);
+  const event = 'event:' + controller.evidence.run_id;
+  const status = x.bridge.call('wish_status', lookup, frontend);
+  assert.equal(x.runs.listenerCount(event), 0);
+  assert.equal((await status).status, 'running');
+
+  const binding = Object.values(x.bridge.bindings)[0];
+  binding.last_dispatcher!.dispatched_at = '2026-01-01T00:00:00Z';
+  x.runs.nativeEvent(controller.evidence.run_id, { kind: 'other', text: 'Transport observation' });
+  now += 13;
+  assert.deepEqual(await x.bridge.call('wish_status', lookup, { ...frontend, client_name: ' Claude Code ' }), {
+    status: 'UNCHANGED', unchanged: true, workspace: controller.workspace, session: 'main', thread_id: controller.thread_id,
+    controller_status: 'running', cooldown_remaining_ms: 47,
+    message: 'UNCHANGED: 状态自上次查询以来无变化，请立即结束本回合，等待后台自动唤醒或用户下一次询问，勿继续轮询 wish_status。',
+  });
+  assert.equal((await x.bridge.call('wish_status', lookup, { ...frontend, caller_session_id: 'b' })).status, 'running');
+  assert.equal((await x.bridge.call('wish_status', lookup, { ...frontend, client_kind: 'antigravity' })).status, 'running');
+  await x.bridge.call('wish_bind', { ...x.a, session: 'second' });
+  assert.equal((await x.bridge.call('wish_status', { ...lookup, session: 'second' }, frontend)).status, 'idle');
+
+  const cli = x.bridge.call('wish_status', lookup, { client_kind: 'codex-cli' });
+  assert.equal(x.runs.listenerCount(event), 1);
+  x.runs.nativeEvent(controller.evidence.run_id, { kind: 'result', text: 'Observed result' });
+  assert.equal((await cli).status, 'running');
+  const audit = await x.bridge.call('wish_audit', { ...x.a, ...contract });
+  const onAudit = { ...lookup, audit: true };
+  assert.equal((await x.bridge.call('wish_status', onAudit, frontend)).thread_id, audit.thread_id);
+  assert.equal((await x.bridge.call('wish_status', onAudit, frontend)).status, 'UNCHANGED');
+  x.auditor.emit('notification', { method: 'turn/completed', params: { threadId: audit.thread_id,
+    turn: { id: audit.turn_id, status: 'completed' } } });
+  assert.equal((await x.bridge.call('wish_status', onAudit, frontend)).status, 'exited');
+  const audit2 = await x.bridge.call('wish_audit', { ...x.a, ...contract, goal: 'An independent check' });
+  assert.notEqual(audit2.thread_id, audit.thread_id);
+  assert.equal((await x.bridge.call('wish_status', onAudit, frontend)).status, 'running');
+  assert.equal((await x.bridge.call('wish_status', lookup, frontend)).status, 'running'); // Audit links changed.
+  x.controller.emit('notification', { method: 'turn/completed', params: { threadId: controller.thread_id,
+    turn: { id: controller.turn_id, status: 'completed' } } });
+  assert.equal((await x.bridge.call('wish_status', lookup, frontend)).status, 'exited');
+  assert.equal((await x.bridge.call('wish_status', lookup, frontend)).status, 'UNCHANGED');
+  now += 60;
+  assert.equal((await x.bridge.call('wish_status', lookup, frontend)).status, 'exited');
+
+  config.frontend_wish_clients = ['gemini-cli'];
+  assert.equal((await x.bridge.call('wish_status', lookup, frontend)).status, 'exited');
+  const gemini = { client_kind: 'gemini-cli' };
+  assert.equal((await x.bridge.call('wish_status', lookup, gemini)).status, 'exited');
+  assert.equal((await x.bridge.call('wish_status', lookup, gemini)).status, 'UNCHANGED');
+});
+
+test('wish: large contracts preserve context and acceptance while required values remain validated', () => {
+  const expanded = {
+    goal: 'g'.repeat(20_001), autonomy: 'a'.repeat(20_001),
+    context_pointers: Array.from({ length: 80 }, (_, index) => `src/file.ts:${index + 1}`),
+    acceptance: Array.from({ length: 80 }, (_, index) => `criterion ${index + 1}`),
+  };
+  assert.deepEqual(contractOf(expanded), expanded);
+  assert.throws(() => contractOf({ ...expanded, goal: ' ' }), /nonempty string/);
+  assert.throws(() => contractOf({ ...expanded, acceptance: [] }), /acceptance criteria/);
+  assert.throws(() => contractOf({ ...expanded, context_pointers: [null] }), /nonempty string/);
+});
+
 test('wish: compact MCP contract exposes four fields and dishonest-completion safeguards', () => {
   const send = wishTools.find((t) => t.name === 'wish_send')!;
   assert.deepEqual(send.inputSchema.required, ['workspace', 'goal', 'context_pointers', 'acceptance', 'autonomy']);
@@ -438,6 +599,7 @@ test('wish: compact MCP contract exposes four fields and dishonest-completion sa
   const wait = (wishTools.find((t) => t.name === 'wish_status')!.inputSchema.properties as any).wait_ms;
   assert.deepEqual([wait.type, wait.minimum, wait.maximum], ['integer', 0, 25000]);
   assert.match(wait.description, /CLI and lower-level executors/);
+  assert.match(wait.description, /Ignored for configured frontends/);
   assert.match(wishRules, /不直接修改业务代码/);
   assert.match(wishRules, /不要轻信口头完成/);
   assert.match(wishRules, /证据不足判 FAIL/);

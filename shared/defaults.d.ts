@@ -12,15 +12,23 @@ export const DEFAULT_DEEPSEEK_MODEL: string;
 export const DEFAULT_ANTIGRAVITY_EXE_SEGMENTS: readonly string[];
 export function defaultAntigravityExecutable(): string;
 
-export const DEFAULT_SESSION_WINDOWS: Readonly<{ liveMs: number; idleMs: number }>;
+export const DEFAULT_SESSION_WINDOWS: Readonly<{ liveMs: number; idleMs: number; transcriptTailBytes: number }>;
 export const DEFAULT_WISH_LOOP: Readonly<{
   batchMs: number;
   cadenceSteps: number;
   crossModuleFiles: number;
   stalledTools: number;
+  idleWaitSoftlockMs: number;
   maxRework: number;
   maxWakes: number;
   maxPacketBytes: number;
+  statusCooldownMs: number;
+  frontendWishClients: readonly ('antigravity' | 'claude-code' | 'claude-desktop')[];
+  dsReasonMaxBytes: number;
+  dsMementoItemMaxBytes: number;
+  dsMementoMaxItems: number;
+  dsFormatRetries: number;
+  summaryFieldMaxChars: number;
   dsTimeoutMs: number;
   dsMaxTokensDisabled: number;
   dsMaxTokensReasoning: number;

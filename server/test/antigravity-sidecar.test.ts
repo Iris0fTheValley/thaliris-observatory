@@ -13,6 +13,9 @@ import { createInterface } from 'node:readline';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'jsonc-parser';
+import { defaultConfig } from '../src/config.ts';
+import { configuredRelayDriver } from '../src/wish/relay-drivers.ts';
+import type { RelayPacket } from '../src/wish/relay.ts';
 
 const sidecar = new URL('../../scripts/antigravity-wish-sidecar.mjs', import.meta.url);
 const workspace = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
@@ -162,7 +165,8 @@ function fixture(t: TestContext, useStop = false, registration?: { allowedWorksp
 
 function setupAt(home: string, ...args: string[]) {
   return spawnSync(process.execPath, [setup, ...args], {
-    env: { ...process.env, HOME: home, USERPROFILE: home, WISH_WAKE_WEBHOOK_SECRET: secret, WISH_SIDECAR_PORT: '8123' },
+    env: { ...process.env, HOME: home, USERPROFILE: home, OBSERVATORY_HOME: path.join(home, '.thaliris-observatory'),
+      WISH_WAKE_WEBHOOK_SECRET: secret, WISH_SIDECAR_PORT: '8123' },
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
@@ -548,6 +552,7 @@ test('setup previews required merge fragments and applies only a byte-backed-up,
   assert.ok(!defaultRun.stdout.includes(secret));
   const preview = JSON.parse(defaultRun.stdout);
   assert.equal(preview.status, 'dry-run');
+  assert.equal(preview.manifest.env.WISH_SIDECAR_WORKSPACE, undefined);
   assert.deepEqual(fs.readdirSync(home), []);
   assert.deepEqual(preview.antigravity_config, { sidecars: { 'thaliris-wish-relay': { enabled: true, projectId: '<Antigravity project ID>' } } });
   assert.deepEqual(preview.observatory_config, { wish_relay: { antigravity_url: 'http://127.0.0.1:8123/wish', timeout_ms: 125000 } });
@@ -578,7 +583,9 @@ test('setup previews required merge fragments and applies only a byte-backed-up,
   assert.deepEqual(current.args, [fileURLToPath(sidecar)]);
   assert.equal(current.restart_policy, 'always');
   assert.equal(current.env.WISH_SIDECAR_PORT, '8123');
-  assert.equal(current.env.WISH_SIDECAR_WORKSPACE, fs.realpathSync.native(workspace));
+  assert.equal(current.env.WISH_SIDECAR_WORKSPACE, undefined);
+  assert.equal(current.env.OBSERVATORY_HOME, path.dirname(obsConfig));
+  assert.equal(current.env.WISH_SIDECAR_SECRETS_HOME, path.dirname(obsConfig));
   assert.equal(current.env.KEEP, 'future env');
   assert.match(after, /"future":   \{ "exact": 1e\+12 \}/);
   for (const file of [agConfig, hooks, obsConfig]) assert.equal(fs.readFileSync(file, 'utf8'), '{"custom": 4}');
@@ -587,6 +594,66 @@ test('setup previews required merge fragments and applies only a byte-backed-up,
   assert.equal(JSON.parse(again.stdout).status, 'unchanged');
   assert.equal(fs.readFileSync(manifest, 'utf8'), after);
   assert.equal(fs.readdirSync(path.dirname(manifest)).length, 2);
+  const pinned = setupAt(home, '--apply', '--workspace', workspace);
+  assert.equal(pinned.status, 0, pinned.stderr);
+  const pinnedManifest = fs.readFileSync(manifest, 'utf8');
+  assert.equal(parse(pinnedManifest.replace(/^\uFEFF/, '')).env.WISH_SIDECAR_WORKSPACE, fs.realpathSync.native(workspace));
+  assert.equal(JSON.parse(setupAt(home, '--apply').stdout).status, 'unchanged');
+  assert.equal(fs.readFileSync(manifest, 'utf8'), pinnedManifest);
+});
+
+test('Sidecar recovery accepts a workspace-free managed manifest with an Observatory home', async (t) => {
+  const directory = tempDir();
+  let child: ChildProcess | undefined;
+  const names = ['OBSERVATORY_HOME', 'WISH_SIDECAR_SECRETS_HOME', 'WISH_RELAY_ANTIGRAVITY_URL', 'WISH_WAKE_WEBHOOK_SECRET'] as const;
+  const previous = names.map(name => process.env[name]);
+  for (const name of names) delete process.env[name];
+  t.after(async () => {
+    for (const [i, name] of names.entries()) if (previous[i] !== undefined) process.env[name] = previous[i]; else delete process.env[name];
+    if (child) await stop(child);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const reservation = net.createServer();
+  await new Promise<void>(resolve => reservation.listen(0, '127.0.0.1', resolve));
+  const { port } = reservation.address() as net.AddressInfo;
+  await new Promise<void>((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+  const manifest = path.join(directory, 'sidecar.json');
+  fs.writeFileSync(path.join(directory, 'wish-secrets.json'), JSON.stringify({ wish_wake_webhook_secret: secret }));
+  fs.writeFileSync(manifest, JSON.stringify({
+    command: process.execPath, args: [fileURLToPath(sidecar)],
+    env: { WISH_SIDECAR_PORT: String(port), WISH_SIDECAR_SECRETS_HOME: directory },
+  }));
+  const endpoint = `http://127.0.0.1:${port}`;
+  const relay = configuredRelayDriver({ ...defaultConfig(), wish_relay: { antigravity_url: endpoint + '/wish' } }, 'antigravity', {
+    sidecarManifestPath: manifest, ownSidecar: owned => { child = owned; },
+  });
+  await relay?.recover?.(packet('home-only') as unknown as RelayPacket, { status: 'failed', reason: 'sidecar_unreachable' }, () => true);
+  assert.ok(child);
+  assert.equal((await fetch(endpoint + '/health')).status, 200);
+});
+
+test('Sidecar setup removes a recognized legacy checkout default and preserves a distinct existing pin', (t) => {
+  for (const legacyDefault of [true, false]) {
+    const home = tempDir();
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const preview = JSON.parse(setupAt(home).stdout);
+    const legacy = preview.manifest;
+    delete legacy.env.OBSERVATORY_HOME;
+    const pin = fs.realpathSync.native(legacyDefault ? workspace : home);
+    legacy.env.WISH_SIDECAR_WORKSPACE = pin;
+    legacy.env.KEEP = 'untouched';
+    fs.mkdirSync(path.dirname(preview.file), { recursive: true });
+    const before = Buffer.from(JSON.stringify(legacy, null, 2) + '\n');
+    fs.writeFileSync(preview.file, before);
+    const run = setupAt(home, '--apply');
+    assert.equal(run.status, 0, run.stderr);
+    const receipt = JSON.parse(run.stdout);
+    assert.deepEqual(fs.readFileSync(receipt.backup), before);
+    const installed = parse(fs.readFileSync(preview.file, 'utf8'));
+    assert.equal(installed.env.KEEP, 'untouched');
+    assert.equal(installed.env.WISH_SIDECAR_WORKSPACE, legacyDefault ? undefined : pin);
+    assert.equal(JSON.parse(setupAt(home, '--apply').stdout).status, 'unchanged');
+  }
 });
 
 const fakeAgentApi = `

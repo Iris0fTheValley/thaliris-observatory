@@ -50,12 +50,16 @@ test('wish: Desktop SQLite is read-only and does not read the legacy JSON snapsh
     const result = await observeDesktopProjects(home, (projects) => projects.find((project) => project.nativeId === 'native-id'), async () => {
       setImmediate(() => {
         db.exec('BEGIN');
-        store.run('global', 'local-projects', JSON.stringify({ old: { id: 'old', rootPaths: [home] }, [added.id]: added }));
-        store.run('global', 'app-server-project-id-by-legacy-project-id-by-host', JSON.stringify({ [`local:${home}`]: { [added.id]: 'native-id' } }));
+        store.run('global', 'local-projects', JSON.stringify({ old: { id: 'old', rootPaths: [home] }, broken: { id: 'not-broken', rootPaths: [] },
+          invalidMapping: { id: 'invalidMapping', rootPaths: [home] }, [added.id]: added }));
+        store.run('global', 'project-order', '{ malformed');
+        store.run('global', 'app-server-project-id-by-legacy-project-id-by-host',
+          JSON.stringify({ [`local:${home}`]: { [added.id]: 'native-id', invalidMapping: 42 } }));
         db.exec('COMMIT');
       });
     });
     assert.deepEqual(result, { id: added.id, roots: [{ path: added.rootPaths[0] }], nativeId: 'native-id' });
+    assert.deepEqual(readDesktopProjects(home).map(project => project.id), ['old', added.id]);
     assert.equal(db.prepare('SELECT value FROM settings WHERE key = ?').get('unrelated')?.value, opaque);
     assert.deepEqual(fs.readFileSync(snapshot), snapshotBytes);
   } finally {
@@ -126,9 +130,9 @@ test('wish: confirms a new project using the Desktop UUID and its exact native m
   }
 });
 
-test('wish: Desktop registry accepts only the verified app-server user agents and MSIX path', { skip: process.platform !== 'win32' }, async (t) => {
+test('wish: Desktop registry accepts updated MSIX runtimes with corroborated home and executable', { skip: process.platform !== 'win32' }, async (t) => {
   const packageDirectory = tmpDir('wish-native-runtime-');
-  const packageName = 'OpenAI.Codex_26.1117.4957.0_x64__2p2nqsd0c76g0';
+  const packageName = 'OpenAI.Codex_26.1128.9999.0_arm64__futurepublisher';
   const packageRoot = path.join(packageDirectory, packageName);
   const codexCommand = path.join(packageRoot, 'app', 'resources', 'codex.exe');
   const world = buildWorld({ codexCommand: [codexCommand] });
@@ -144,50 +148,49 @@ test('wish: Desktop registry accepts only the verified app-server user agents an
 
   const clientFor = (userAgent: string, command = codexCommand) => {
     const client = new NativeClient(world.rt);
-    client.rt.config.codexCommand = [command];
+    client.rt = { ...world.rt, config: { ...world.rt.config, codexCommand: [command] } };
     client.ready = Promise.resolve();
-    client.facts = { codexHome: world.codexHome, userAgent };
+    client.facts = { executable: command, codexHome: world.codexHome, userAgent };
     return client;
   };
-  const rejected = (userAgent: string) => assert.rejects(clientFor(userAgent).listDesktopProjects(), NativeError);
 
   try {
-    for (const [label, userAgent] of [
-      ['Codex Desktop boundary', 'Codex Desktop/0.171.0-alpha.13'],
-      ['Codex Desktop tail', 'Codex Desktop/0.171.0-alpha.13 (Windows 10.0.26300; x86_64)'],
-      ['Observatory boundary', 'thaliris-observatory/0.171.0-alpha.13'],
-      ['Observatory wish boundary', 'thaliris-observatory-wish/0.171.0-alpha.13'],
-      ['Observatory wish tail', 'thaliris-observatory-wish/0.171.0-alpha.13 (Windows 10.0.26300; x86_64) unknown (thaliris-observatory-wish; 1.0.0)'],
+    for (const userAgent of [
+      'Codex Desktop/0.171.0-alpha.13',
+      'CodexDesktop/0.172.0 (Windows 10.0.26300; arm64)',
+      'thaliris-observatory/1.0.0',
+      'thaliris-observatory-wish/1.0.0-beta.4',
     ]) {
-      await t.test(`accepts ${label}`, async () => {
-        assert.deepEqual(await clientFor(userAgent).listDesktopProjects(), []);
+      await t.test(`accepts ${userAgent}`, async () => {
+        const client = clientFor(userAgent);
+        assert.deepEqual(await client.listDesktopProjects(), []);
+        assert.equal(client.facts.desktopRuntimeWarning, undefined);
       });
     }
 
-    for (const [label, userAgent] of [
-      ['wrong version', 'Codex Desktop/0.171.0-alpha.12 (Windows 10.0.26300; x86_64)'],
-      ['wrong spelling', 'codex Desktop/0.171.0-alpha.13 (Windows 10.0.26300; x86_64)'],
-      ['spoofed client prefix', 'Evil Codex Desktop/0.171.0-alpha.13 (Windows 10.0.26300; x86_64)'],
-      ['spoofed Observatory prefix', 'evil-thaliris-observatory-wish/0.171.0-alpha.13 (Windows 10.0.26300; x86_64)'],
-      ['patch suffix', 'Codex Desktop/0.171.0-alpha.13.1 (Windows 10.0.26300; x86_64)'],
-      ['alpha suffix', 'thaliris-observatory-wish/0.171.0-alpha.13-beta (Windows 10.0.26300; x86_64)'],
-      ['missing token boundary', 'thaliris-observatory-wish/0.171.0-alpha.13x (Windows 10.0.26300; x86_64)'],
-    ]) {
-      await t.test(`rejects ${label}`, async () => rejected(userAgent));
-    }
-
-    await t.test('rejects a different installed MSIX version', async () => {
-      const wrongPackageRoot = path.join(packageDirectory, 'OpenAI.Codex_26.1117.4957.1_x64__2p2nqsd0c76g0');
-      const wrongCommand = path.join(wrongPackageRoot, 'app', 'resources', 'codex.exe');
-      fs.mkdirSync(path.dirname(wrongCommand), { recursive: true });
-      fs.writeFileSync(wrongCommand, '');
-      fs.writeFileSync(path.join(wrongPackageRoot, 'app', 'ChatGPT.exe'), '');
-      await assert.rejects(clientFor('thaliris-observatory-wish/0.171.0-alpha.13', wrongCommand).listDesktopProjects(), NativeError);
+    await t.test('accepts a configured standalone executable and diagnoses an unrecognized user agent', async () => {
+      const standalone = path.join(packageDirectory, 'standalone', 'codex.exe');
+      fs.mkdirSync(path.dirname(standalone), { recursive: true });
+      fs.writeFileSync(standalone, '');
+      const client = clientFor('OtherRuntime/1.0.0', standalone);
+      assert.deepEqual(await client.listDesktopProjects(), []);
+      assert.match(String(client.facts.desktopRuntimeWarning), /unrecognized/);
     });
 
-    await t.test('rejects an executable outside the verified relative path', async () => {
-      const wrongCommand = path.join(packageRoot, 'app', 'resources', 'codex-backup.exe');
-      await assert.rejects(clientFor('thaliris-observatory-wish/0.171.0-alpha.13', wrongCommand).listDesktopProjects(), NativeError);
+    await t.test('rejects absent corroboration, invalid executables and incomplete MSIX layout', async () => {
+      const client = clientFor('CodexDesktop/1.0.0');
+      delete client.facts.codexHome;
+      await assert.rejects(client.listDesktopProjects(), /corroborated desktop CODEX_HOME/);
+      client.facts.codexHome = world.appHome;
+      await assert.rejects(client.listDesktopProjects(), NativeError);
+      client.facts.codexHome = world.codexHome;
+      client.facts.executable = path.join(packageDirectory, 'another', 'codex.exe');
+      await assert.rejects(client.listDesktopProjects(), NativeError);
+      for (const invalid of ['codex.exe', path.join(packageDirectory, 'codex.exe'), path.join(packageDirectory, 'codex-backup.exe')]) {
+        await assert.rejects(clientFor('CodexDesktop/1.0.0', invalid).listDesktopProjects(), NativeError);
+      }
+      fs.unlinkSync(path.join(packageRoot, 'app', 'ChatGPT.exe'));
+      await assert.rejects(clientFor('CodexDesktop/1.0.0').listDesktopProjects(), /missing its expected application files/);
     });
   } finally {
     rmrf(world.root);

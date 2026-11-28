@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -97,6 +98,11 @@ test('rules-only sync and MCP initialize read the same Observatory override and 
   const begin = '<!-- thaliris-wish:begin -->';
   const end = '<!-- thaliris-wish:end -->';
   const before = `\uFEFF保留  \r\n${begin}\r\nold\r\n${end}\r\n保留尾部\r\n`;
+  const workflow = fs.readFileSync(new URL('../../docs/wish-workflow.md', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
+  assert.equal(workflow.slice(workflow.indexOf(begin) + begin.length + 1, workflow.indexOf(end)), defaultWishRules);
+  assert.equal(defaultWishRules.trimEnd().split('\n').length, 12);
+  assert.match(defaultWishRules, /已知确切路径且 ≤2 个文件才直接局部 read_file/);
+  assert.match(defaultWishRules, /上游许愿层在里程碑闭环后再按需换代，二者不混用/);
   const rulesFiles = ['.claude/CLAUDE.md', '.gemini/GEMINI.md', '.gemini/config/GEMINI.md'].map((name) => path.join(home, name));
   const run = () => execFileSync(process.execPath, [setupScript, '--rules-only'], { env: { ...process.env, ...env }, encoding: 'utf8', windowsHide: true });
   const instructions = async () => {
@@ -129,6 +135,72 @@ test('rules-only sync and MCP initialize read the same Observatory override and 
     for (const file of rulesFiles) {
       assert.equal(fs.readFileSync(file, 'utf8'), before.replace('old\r\n', defaultWishRules.replaceAll('\n', '\r\n')));
     }
+    const afterDefault = snapshot(rulesFiles);
+    assert.doesNotMatch(run(), /Merged|Backup /);
+    assert.deepEqual(snapshot(rulesFiles), afterDefault);
     for (const { relative } of clients) assert.equal(fs.existsSync(path.join(home, relative)), false);
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });
+
+test('stdio Wish status forwards the same private caller metadata as bind and send', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wish-status-mcp-'));
+  const requests: any[] = [];
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end('{}');
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === 'object');
+  fs.writeFileSync(path.join(home, 'wish-connection.json'), JSON.stringify({ url: `http://127.0.0.1:${address.port}`, token: 'fixture' }));
+  const client = new Client({ name: 'Claude Code', version: '1' });
+  t.after(async () => {
+    await client.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [wishEntrypoint],
+    env: { HOME: home, USERPROFILE: home, OBSERVATORY_HOME: home, WISH_CALLER_SESSION_ID: 'frontend-session', WISH_CALLER_CWD: home } }));
+  const { tools } = await client.listTools();
+  assert.equal(tools.length, 8);
+  const args = [
+    { workspace: home },
+    { workspace: home, goal: 'Fixture', context_pointers: [], acceptance: ['Fixture accepted'], autonomy: 'Fixture only' },
+    { workspace: home },
+  ];
+  for (const [index, name] of ['wish_bind', 'wish_send', 'wish_status'].entries()) {
+    const result = await client.callTool({ name, arguments: args[index] });
+    assert.equal(result.isError, false);
+  }
+  for (const [index, name] of ['wish_bind', 'wish_send', 'wish_status'].entries()) {
+    assert.deepEqual(requests[index], { name, arguments: args[index],
+      call_metadata: { client_kind: 'claude-code', client_name: 'Claude Code', caller_session_id: 'frontend-session', caller_cwd: home } });
+  }
+});
+
+test('Windows setup picks a valid install location from multiline AppX output and falls back on probe errors',
+  { skip: process.platform !== 'win32' }, () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wish-appx-probe-'));
+    try {
+      const installed = path.join(root, 'installed');
+      const executable = path.join(installed, 'app', 'resources', 'codex.exe');
+      fs.mkdirSync(path.dirname(executable), { recursive: true });
+      fs.writeFileSync(executable, '');
+      for (const failed of [false, true]) {
+        const home = path.join(root, String(failed));
+        fs.mkdirSync(home);
+        const code = failed ? 'throw new Error("AppX unavailable")' : 'return ' + JSON.stringify(path.join(root, 'missing') + '\r\n' + installed + '\r\n');
+        const hook = `import child from 'node:child_process'; import {syncBuiltinESMExports} from 'node:module';
+          child.execFileSync = () => { ${code} }; syncBuiltinESMExports();`;
+        const observatory = path.join(home, 'observatory');
+        const result = execFileSync(process.execPath, ['--import', 'data:text/javascript,' + encodeURIComponent(hook), setupScript],
+          { env: { ...process.env, HOME: home, USERPROFILE: home, OBSERVATORY_HOME: observatory }, encoding: 'utf8', windowsHide: true });
+        assert.match(result, /Setup complete/);
+        const config = JSON.parse(fs.readFileSync(path.join(observatory, 'config.json'), 'utf8'));
+        assert.deepEqual(config.codexCommand, [failed ? path.join(home, 'AppData', 'Local', 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe') : executable]);
+      }
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });

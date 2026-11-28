@@ -55,6 +55,11 @@ function projectIdentity(project: any): NativeProject {
   return { id: project.id, roots: project.roots.map((root: { path: string }) => ({ path: root.path })) };
 }
 
+function isFile(file: string) {
+  try { return fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true; }
+  catch { return false; }
+}
+
 /** One owned official app-server transport. No CLI exec sessions or private HOME. */
 export class NativeClient extends EventEmitter {
   child?: ChildProcessWithoutNullStreams;
@@ -101,11 +106,11 @@ export class NativeClient extends EventEmitter {
     await this.connect();
     const { cmd, home } = this.desktopRuntime();
     // The official CLI would open an installer if the desktop app were missing.
-    const lookup = "Get-StartApps | Where-Object AppID -EQ 'OpenAI.Codex_2p2nqsd0c76g0!App' | Select-Object -First 1 -ExpandProperty AppID";
+    const lookup = "Get-StartApps | Where-Object AppID -Like 'OpenAI.Codex*!App' | Select-Object -First 1 -ExpandProperty AppID";
     const options = { cwd: os.homedir(), env: { ...process.env, CODEX_HOME: home }, windowsHide: true, timeout: 5000, maxBuffer: 64 * 1024 };
     const ps = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     const app = await exec(ps, ['-NoProfile', '-NonInteractive', '-Command', lookup], options).catch(() => undefined);
-    if (app?.stdout.trim() !== 'OpenAI.Codex_2p2nqsd0c76g0!App') throw new NativeError('The supported Codex Desktop app is not registered for this user');
+    if (!/^OpenAI\.Codex[^!\s]*!App$/i.test(app?.stdout.trim() ?? '')) throw new NativeError('Codex Desktop is not registered for this user');
     return observeDesktopProjects(home, match, async () => {
       try {
         await exec(cmd, ['app', cwd], options);
@@ -118,16 +123,25 @@ export class NativeClient extends EventEmitter {
   private desktopRuntime() {
     const [cmd, ...prefix] = this.rt.config.codexCommand;
     const home = this.facts.codexHome;
-    const userAgent = this.facts.userAgent;
+    const executable = this.facts.executable;
+    if (process.platform !== 'win32' || typeof cmd !== 'string' || !path.isAbsolute(cmd) || path.parse(cmd).root === '\\' ||
+        prefix.length || path.basename(cmd).toLowerCase() !== 'codex.exe' || !isFile(cmd) ||
+        typeof executable !== 'string' || path.resolve(executable).toLowerCase() !== path.resolve(cmd).toLowerCase() ||
+        typeof home !== 'string' || !path.isAbsolute(home) ||
+        path.resolve(home).toLowerCase() !== path.resolve(this.rt.config.codexHome).toLowerCase()) {
+      throw new NativeError('Codex Desktop project registration requires an initialized Windows codex.exe and a corroborated desktop CODEX_HOME.');
+    }
     const packageRoot = path.resolve(cmd, '..', '..', '..');
-    const supported = 'OpenAI.Codex_26.1117.4957.0_x64__2p2nqsd0c76g0';
-    if (process.platform !== 'win32' || !path.isAbsolute(cmd) || prefix.length ||
-        path.basename(packageRoot).toLowerCase() !== supported.toLowerCase() ||
-        path.relative(packageRoot, cmd).toLowerCase() !== path.join('app', 'resources', 'codex.exe') ||
-        !fs.existsSync(path.join(packageRoot, 'app', 'ChatGPT.exe')) ||
-        typeof userAgent !== 'string' || !/^(?:Codex Desktop|thaliris-observatory(?:-wish)?)\/0\.171\.0-alpha\.13(?:\s|$)/.test(userAgent) ||
-        typeof home !== 'string') {
-      throw new NativeError('Codex Desktop project registration is unavailable for this installation. The verified registry requires the Windows Desktop MSIX 26.1117.4957.0.');
+    if (/^OpenAI\.Codex_/i.test(path.basename(packageRoot)) &&
+        (path.relative(packageRoot, cmd).toLowerCase() !== path.join('app', 'resources', 'codex.exe') ||
+          !isFile(path.join(packageRoot, 'app', 'ChatGPT.exe')))) {
+      throw new NativeError('Codex Desktop MSIX is missing its expected application files.');
+    }
+    const userAgent = this.facts.userAgent;
+    if (typeof userAgent !== 'string' || !/^(?:Codex ?Desktop|thaliris-observatory(?:-wish)?)\/\S+(?:\s|$)/.test(userAgent)) {
+      this.facts.desktopRuntimeWarning = 'Native user agent was unrecognized. The configured executable and CODEX_HOME were corroborated.';
+    } else {
+      delete this.facts.desktopRuntimeWarning;
     }
     return { cmd, home };
   }

@@ -30,10 +30,12 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
   assert.equal(DEFAULT_OBSERVATORY_DIRNAME, '.thaliris-observatory');
   assert.equal(DEFAULT_DEEPSEEK_BASE_URL, 'https://api.deepseek.com');
   assert.equal(DEFAULT_DEEPSEEK_MODEL, 'deepseek-flash');
-  assert.deepEqual(DEFAULT_SESSION_WINDOWS, { liveMs: 120_000, idleMs: 1_800_000 });
+  assert.deepEqual(DEFAULT_SESSION_WINDOWS, { liveMs: 120_000, idleMs: 1_800_000, transcriptTailBytes: 4 * 1024 * 1024 });
   assert.deepEqual(DEFAULT_WISH_LOOP, {
-    batchMs: 8_000, cadenceSteps: 10, crossModuleFiles: 5, stalledTools: 12, maxRework: 3, maxWakes: 3,
-    maxPacketBytes: 24_576, dsTimeoutMs: 5_000, dsMaxTokensDisabled: 384, dsMaxTokensReasoning: 2_048,
+    batchMs: 8_000, cadenceSteps: 10, crossModuleFiles: 5, stalledTools: 12, idleWaitSoftlockMs: 30_000, maxRework: 3, maxWakes: 3,
+    maxPacketBytes: 24_576, statusCooldownMs: 15_000, frontendWishClients: ['antigravity', 'claude-code', 'claude-desktop'],
+    dsReasonMaxBytes: 500, dsMementoItemMaxBytes: 140, dsMementoMaxItems: 3, dsFormatRetries: 1, summaryFieldMaxChars: 160,
+    dsTimeoutMs: 5_000, dsMaxTokensDisabled: 384, dsMaxTokensReasoning: 2_048,
     summaryMaxTokensDisabled: 1_536, wakeTimeoutMs: 5_000, relayTimeoutMs: 125_000, sidecarLockTtlMs: 240_000,
     rpcTimeoutMs: 45_000,
   });

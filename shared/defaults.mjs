@@ -26,16 +26,24 @@ export function defaultAntigravityExecutable() {
   return path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local'), ...DEFAULT_ANTIGRAVITY_EXE_SEGMENTS);
 }
 
-export const DEFAULT_SESSION_WINDOWS = Object.freeze({ liveMs: 120_000, idleMs: 1_800_000 });
+export const DEFAULT_SESSION_WINDOWS = Object.freeze({ liveMs: 120_000, idleMs: 1_800_000, transcriptTailBytes: 4 * 1024 * 1024 });
 
 export const DEFAULT_WISH_LOOP = Object.freeze({
   batchMs: 8_000,
   cadenceSteps: 10,
   crossModuleFiles: 5,
   stalledTools: 12,
+  idleWaitSoftlockMs: 30_000,
   maxRework: 3,
   maxWakes: 3,
   maxPacketBytes: 24_576,
+  statusCooldownMs: 15_000,
+  frontendWishClients: Object.freeze(['antigravity', 'claude-code', 'claude-desktop']),
+  dsReasonMaxBytes: 500,
+  dsMementoItemMaxBytes: 140,
+  dsMementoMaxItems: 3,
+  dsFormatRetries: 1,
+  summaryFieldMaxChars: 160,
   dsTimeoutMs: 5_000,
   dsMaxTokensDisabled: 384,
   dsMaxTokensReasoning: 2_048,

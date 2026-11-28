@@ -143,20 +143,24 @@ test('summary uses current prompts, deduplicates concurrent calls, and invalidat
   w.rt.config.wish_loop!.ds_max_tokens = 512;
   await summary.summarize(input);
   assert.equal(requests[3].body.max_tokens, 512);
+  w.rt.config.wish_loop!.summary_field_max_chars = 4;
+  assert.deepEqual(await summary.summarize(input), {
+    available: true, doing: [...answer.doing].slice(0, 4).join(''), next_or_blocker: [...answer.next_or_blocker].slice(0, 4).join(''),
+  });
+  assert.equal(requests.length, 5);
 });
 
 test('summary silently degrades for missing credentials, timeout, invalid output, and unsafe endpoints without caching failures', async t => {
   const { w, wish, input } = fixture(t);
   const config = w.rt.config.wish_loop!;
   const longAnswer = { doing: '查'.repeat(159) + '。', next_or_blocker: '🚲'.repeat(159) + '。' };
-  const json = JSON.stringify(longAnswer);
-  const exactLimit = json + ' '.repeat(4096 - Buffer.byteLength(json));
+  const wrapped = 'Here is the summary:\n```json\n' + JSON.stringify({
+    doing: longAnswer.doing + '字'.repeat(5000), next_or_blocker: longAnswer.next_or_blocker + '🚲', extra: null,
+  }) + '\n```\nDone.';
   const outputs = [
     new Response('error', { status: 500 }), envelope('{'), envelope('{}'), envelope(JSON.stringify(answer), 'length'),
-    envelope(JSON.stringify({ ...answer, extra: 1 })), envelope(JSON.stringify({ ...answer, doing: testKey })),
-    envelope(JSON.stringify({ ...answer, doing: '长'.repeat(161) })),
-    envelope(JSON.stringify({ ...answer, next_or_blocker: '🚲'.repeat(161) })),
-    envelope(exactLimit + ' '), envelope(exactLimit),
+    envelope(JSON.stringify({ ...answer, doing: '长'.repeat(161) + testKey })),
+    envelope(JSON.stringify({ ...answer, next_or_blocker: null })), envelope(wrapped),
   ];
   const count = outputs.length;
   const summary = new WishSummary(wish, async () => outputs.shift()!);

@@ -2,7 +2,7 @@ import { DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
 import { resolveWebhookSecret } from './webhook-secret.ts';
 import { readPrompt } from './prompts.ts';
 import { createHash, randomUUID } from 'node:crypto';
-import type { Config } from '../config.ts';
+import { wishLoopTunable, type Config } from '../config.ts';
 import type { WishContract } from './bridge.ts';
 import { auditFreshness, auditSnapshot, gitHead } from './audit-snapshot.ts';
 import type { AuditSnapshot } from './audit-snapshot.ts';
@@ -64,8 +64,11 @@ type TurnSignals = {
   toolsWithoutProgress: number;
   testOutcomes: Map<string, boolean>;
   errors: Map<string, number>;
+  activeSubagents: Set<string>;
+  finishedWaits: Set<string>;
 };
 type Batch = { frame: LoopFrame; points: Checkpoint[]; signals: TurnSignals; timer: NodeJS.Timeout };
+type IdleWaits = { frame: LoopFrame; timers: Map<string, NodeJS.Timeout> };
 type Guard = 'running' | 'exited' | 'blocked' | 'stale';
 export interface LoopHooks {
   save(): void;
@@ -106,6 +109,7 @@ function finalText(turn: any) {
 
 export class WishLoop {
   private batches = new Map<string, Batch>();
+  private idleWaits = new Map<LoopState, IdleWaits>();
   private signals = new WeakMap<LoopState, { turn: string; signals: TurnSignals }>();
   private tasks = new Map<string, Promise<void>>();
   private revisions = new WeakMap<LoopState, number>();
@@ -131,6 +135,9 @@ export class WishLoop {
   refreshConfig() {
     if (this.evaluator instanceof WishEvaluator) this.evaluator.updateConfig(this.config.wish_loop);
     if (this.wake instanceof WishWake) this.wake.updateConfig(this.config.wish_loop?.wake);
+    if (!wishLoopTunable(this.config.wish_loop, 'idle_wait_softlock_ms')) {
+      for (const state of this.idleWaits.keys()) this.clearIdleWait(state);
+    }
   }
 
   isStalled(state: LoopState | undefined, turn: string | undefined) {
@@ -145,11 +152,13 @@ export class WishLoop {
     this.generation++;
     for (const batch of this.batches.values()) clearTimeout(batch.timer);
     this.batches.clear();
+    for (const state of this.idleWaits.keys()) this.clearIdleWait(state);
     this.signals = new WeakMap();
   }
 
   reset(state: LoopState) {
     this.revisions.set(state, (this.revisions.get(state) ?? 0) + 1);
+    this.clearIdleWait(state);
     for (const [key, batch] of this.batches) {
       if (batch.frame.state !== state) continue;
       clearTimeout(batch.timer);
@@ -171,9 +180,10 @@ export class WishLoop {
   private forTurn(frame: LoopFrame) {
     let stored = this.signals.get(frame.state);
     if (stored?.turn !== frame.turnId) {
+      this.clearIdleWait(frame.state);
       stored = { turn: frame.turnId, signals: {
         messages: [], diff: '', diffKey: '', nativeEdit: false, tests: '', toolsWithoutProgress: 0,
-        testOutcomes: new Map(), errors: new Map(),
+        testOutcomes: new Map(), errors: new Map(), activeSubagents: new Set(), finishedWaits: new Set(),
       } };
       this.signals.set(frame.state, stored);
     }
@@ -185,9 +195,73 @@ export class WishLoop {
   }
 
   rebase(frame: LoopFrame) {
+    const wait = this.idleWaits.get(frame.state);
+    if (wait && wait.frame.contract !== frame.contract) this.clearIdleWait(frame.state);
     for (const batch of this.batches.values()) {
       if (batch.frame.state === frame.state && batch.frame.turnId === frame.turnId) batch.frame = frame;
     }
+  }
+
+  private clearIdleWait(state: LoopState, itemId?: string) {
+    const group = this.idleWaits.get(state);
+    if (!group) return;
+    if (itemId !== undefined) {
+      clearTimeout(group.timers.get(itemId));
+      group.timers.delete(itemId);
+      if (group.timers.size) return;
+    } else {
+      for (const timer of group.timers.values()) clearTimeout(timer);
+    }
+    this.idleWaits.delete(state);
+  }
+
+  turnEnded(state: LoopState | undefined, turnId: string) {
+    if (state && this.idleWaits.get(state)?.frame.turnId === turnId) this.clearIdleWait(state);
+  }
+
+  private observeWait(frame: LoopFrame, raw: any, signals: TurnSignals) {
+    const item = raw.params?.item;
+    if (item?.type === 'subAgentActivity' && typeof item.agentThreadId === 'string' && item.agentThreadId) {
+      if (item.kind === 'started') {
+        signals.activeSubagents.add(item.agentThreadId);
+        this.clearIdleWait(frame.state);
+      } else if (['completed', 'failed', 'interrupted', 'stopped'].includes(item.kind)) {
+        signals.activeSubagents.delete(item.agentThreadId);
+      }
+    }
+    if (item?.type !== 'collabAgentToolCall' || item.tool !== 'wait' || typeof item.id !== 'string') return;
+    const itemId = item.id;
+    if (raw.method === 'item/completed') {
+      signals.finishedWaits.add(itemId);
+      this.clearIdleWait(frame.state, itemId);
+      return;
+    }
+    const existing = this.idleWaits.get(frame.state);
+    if (signals.finishedWaits.has(itemId) || existing?.timers.has(itemId) || signals.activeSubagents.size ||
+        this.hooks.guard(frame) !== 'running') return;
+    const threshold = wishLoopTunable(this.config.wish_loop, 'idle_wait_softlock_ms');
+    if (!threshold) return;
+    const usable = this.usable(frame);
+    if (!usable()) return;
+    const current = () => this.idleWaits.get(frame.state)?.timers.get(itemId) === timer && !signals.activeSubagents.size &&
+      this.hooks.guard(frame) === 'running' && usable() && wishLoopTunable(this.config.wish_loop, 'idle_wait_softlock_ms') === threshold;
+    const timer = setTimeout(() => {
+      void (async () => {
+        if (!current() || !this.hasWakeBudget(frame)) return;
+        const head = await gitHead(frame.workspace);
+        if (!current() || !this.hasWakeBudget(frame) || !this.claim(frame, 'idle-wait-softlock')) return;
+        await this.emitWake(frame, 'WAKE_WISH', {
+          action: 'WAKE_WISH', category: 'ineffective_correction',
+          reason: 'The Controller is waiting for subagents with no active subagent observed in this turn.',
+        }, null, false, [], 'idle_wait_softlock', head, current);
+      })().catch(() => this.hooks.error()).finally(() => {
+        if (this.idleWaits.get(frame.state)?.timers.get(itemId) === timer) this.clearIdleWait(frame.state, itemId);
+      });
+    }, threshold);
+    timer.unref();
+    const group = existing ?? { frame, timers: new Map() };
+    group.timers.set(itemId, timer);
+    this.idleWaits.set(frame.state, group);
   }
 
   private observe(frame: LoopFrame, raw: any, s: TurnSignals) {
@@ -358,8 +432,11 @@ export class WishLoop {
       if (frame.state.baseline?.runId !== frame.runId) signals.startingSnapshot ??= auditSnapshot(frame.workspace);
       return;
     }
-    if (!observedMethods.has(raw.method)) return;
+    if (!observedMethods.has(raw.method) && raw.method !== 'item/started') return;
     const signals = this.forTurn(frame);
+    if (raw.method === 'turn/completed') this.turnEnded(frame.state, frame.turnId);
+    if (raw.method === 'item/started' || raw.method === 'item/completed') this.observeWait(frame, raw, signals);
+    if (raw.method === 'item/started') return;
     const { points, terminal } = this.observe(frame, raw, signals);
     const key = frame.bindingKey + ':' + frame.threadId + ':' + frame.turnId;
     const existing = this.batches.get(key);
@@ -429,6 +506,13 @@ export class WishLoop {
   blocking(frame: LoopFrame, type: Extract<WakeType, 'waiting_input' | 'waiting_approval' | 'desktop_trust' | 'authentication' | 'loop_error'>, key = type as string) {
     if (!this.enabled || this.closed || !this.claim(frame, 'blocked:' + key)) return;
     void this.emitWake(frame, type, null, null, true).catch(() => this.hooks.error());
+  }
+
+  async auditStartFailed(frame: LoopFrame, key: string, current: () => boolean) {
+    if (!current() || !this.claim(frame, 'audit-start-failed:' + key)) return;
+    await this.emitWake(frame, 'WAKE_WISH', {
+      action: 'WAKE_WISH', category: 'ineffective_correction', reason: 'Independent audit failed to start.',
+    }, null, !this.hasWakeBudget(frame), [], 'audit_start_failed', undefined, current).catch(() => this.hooks.error());
   }
 
   auditResult(frame: LoopFrame, key: string, verdict: 'PASS' | 'FAIL' | null,
@@ -612,11 +696,11 @@ export class WishLoop {
   }
 
   private async emitWake(frame: LoopFrame, type: WakeType, ds: Assessment | null, verdict: 'PASS' | 'FAIL' | null,
-    forceNotify = false, pointers: string[] = [], detail?: string, head?: string | null) {
+    forceNotify = false, pointers: string[] = [], detail?: string, head?: string | null, current = () => true) {
     const generation = this.generation;
     const revision = this.revisions.get(frame.state);
     const git_head = head === undefined ? await gitHead(frame.workspace) : head;
-    if (this.closed || !this.enabled || generation !== this.generation || revision !== this.revisions.get(frame.state)) return;
+    if (this.closed || !this.enabled || generation !== this.generation || revision !== this.revisions.get(frame.state) || !current()) return;
     const guard = this.hooks.guard(frame);
     const humanBlock = ['waiting_input', 'waiting_approval', 'desktop_trust', 'authentication'].includes(type);
     const terminalWake = type === 'WAKE_WISH' && ['completed', 'failed', 'interrupted'].includes(detail ?? '');
@@ -672,7 +756,7 @@ export class WishLoop {
     this.hooks.save();
     const progress = (delivery: Delivery) => { record.delivery = delivery; this.hooks.save(); };
     const canRoute = () => !this.closed && this.enabled && generation === this.generation && revision === this.revisions.get(frame.state) &&
-      (!auditPass || !frame.state.circuit_open) && !this.hooks.quiet(frame) &&
+      current() && (!auditPass || !frame.state.circuit_open) && !this.hooks.quiet(frame) &&
       ['running', 'exited'].includes(this.hooks.guard(frame)) && this.hooks.lastDispatcher?.(frame) === dispatcher;
     const relay = this.hooks.relay;
     record.delivery = await this.wake.deliver(packet, forceNotify, { progress, canRoute,

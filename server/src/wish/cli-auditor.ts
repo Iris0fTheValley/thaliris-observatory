@@ -86,6 +86,7 @@ export async function prepareAuditCli(rt: Runtime, cwd: string, bootstrapReceipt
     const toolEnv = {
       AGENT_BRIDGE_DEPTH: '1', AUDIT_INSPECTION_ROOT: cwd, AUDIT_INSPECTION_FACTS: JSON.stringify(facts),
       AUDIT_INSPECTION_CLAUDE_HOME: rt.config.claudeHome,
+      ...(process.versions.electron && { ELECTRON_RUN_AS_NODE: '1' }),
       ...(receiptPath && { AUDIT_INSPECTION_RECEIPT: receiptPath }),
     };
     const override = auditCliMcpOverride(configured, toolEnv);
@@ -109,7 +110,7 @@ export async function prepareAuditCli(rt: Runtime, cwd: string, bootstrapReceipt
 
 interface Item { id: string; type: 'userMessage' | 'agentMessage'; text?: string; phase?: 'final_answer'; content?: unknown[] }
 interface Turn { id: string; status: 'inProgress' | 'completed' | 'interrupted' | 'failed' | 'unknown'; items: Item[]; error?: { message: string } }
-interface AuditThread { id: string; cwd: string; bootstrapReceipt?: unknown; turn?: Turn; nativeId?: string; process?: AuditProcess }
+interface AuditThread { id: string; cwd: string; bootstrapReceipt?: unknown; turn?: Turn; nativeId?: string; process?: AuditProcess; exitObserved?: boolean }
 interface AuditProcess { child: ChildProcessWithoutNullStreams; done: Promise<void>; interrupt: boolean; stop?: Promise<void> }
 
 export class AuditHistoryUnavailable extends NativeError {
@@ -119,11 +120,14 @@ export class AuditHistoryUnavailable extends NativeError {
 /** Single-turn, process-owned audit sessions. Thread RPCs are local compatibility receipts. */
 export class CliAuditClient extends EventEmitter implements AuditTransport {
   private rt: Runtime;
+  private probePid: (pid: number) => void;
   private threads = new Map<string, AuditThread>();
   private closed = false;
   facts: Record<string, unknown> = { audit: true, ephemeral: true };
 
-  constructor(rt: Runtime) { super(); this.rt = rt; }
+  constructor(rt: Runtime, probePid: (pid: number) => void = pid => process.kill(pid, 0)) {
+    super(); this.rt = rt; this.probePid = probePid;
+  }
 
   async connect() {
     if (this.closed) throw new NativeError('CLI audit transport is closed');
@@ -177,6 +181,32 @@ export class CliAuditClient extends EventEmitter implements AuditTransport {
     return { thread: { id: thread.id, status: { type: thread.turn?.status === 'inProgress' ? 'active' : 'idle' },
       turns: includeTurns && thread.turn ? [thread.turn] : [] },
     sandbox: { type: 'readOnly' }, approvalPolicy: 'never', source: 'Owned CLI launch configuration' };
+  }
+
+  hasLiveProcess(threadId: string) {
+    return this.threads.get(threadId)?.process !== undefined;
+  }
+
+  hasHistory(threadId: string) {
+    return this.threads.has(threadId);
+  }
+
+  hasObservedExit(threadId: string) {
+    return this.threads.get(threadId)?.exitObserved === true;
+  }
+
+  recordConfirmedExitFailure(threadId: string, message: string) {
+    const turn = this.threads.get(threadId)?.turn;
+    if (!turn) return;
+    turn.status = 'failed';
+    turn.error = { message };
+  }
+
+  pidIsAbsent(pid?: number) {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return false;
+    try { this.probePid(pid); }
+    catch (error) { return (error as NodeJS.ErrnoException | undefined)?.code === 'ESRCH'; }
+    return false;
   }
 
   private async start(thread: AuditThread, turn: Turn, prompt: string, timeoutMs: number) {
@@ -248,6 +278,7 @@ export class CliAuditClient extends EventEmitter implements AuditTransport {
         }
       });
       child.once('error', () => { launchFailed = true; });
+      child.once('exit', () => { thread.exitObserved = true; });
       child.once('close', () => {
         clearTimeout(startTimer);
         clearTimeout(exitTimer);
@@ -256,15 +287,24 @@ export class CliAuditClient extends EventEmitter implements AuditTransport {
         try { launch.cleanup(); }
         catch { this.emit('transportError', 'CLI audit receipt cleanup failed'); }
         if (!started) {
-          turn.status = 'unknown';
-          reject(new NativeError(launchFailed ? 'CLI auditor could not start' : 'CLI auditor exited before confirming a turn', !launchFailed));
+          const message = launchFailed ? 'CLI auditor could not start' : 'CLI auditor exited before confirming a turn';
+          turn.status = 'failed';
+          turn.error = { message };
+          reject(new NativeError(message));
         } else if (processState.interrupt) complete('interrupted');
         else if (turn.status === 'inProgress') {
           turn.status = 'unknown';
           this.emit('transportError', 'CLI auditor exited before terminal evidence; execution outcome UNKNOWN');
         }
+        if (thread.exitObserved) notify('audit/processClosed', { pid: child.pid });
       });
-      child.stdin.end(prompt);
+      try {
+        if (child.pid !== undefined) notify('audit/processSpawned', { pid: child.pid });
+        child.stdin.end(prompt);
+      } catch (error) {
+        void this.stop(processState);
+        reject(error);
+      }
     });
   }
 

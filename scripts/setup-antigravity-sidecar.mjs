@@ -43,6 +43,17 @@ function prepareManifest(original, manifest) {
     if (JSON.stringify(previous) !== JSON.stringify(value)) source = applyEdits(source, modify(source, keys, value, {}));
   };
   const { env, ...settings } = manifest;
+  // Older generated manifests always pinned the checkout. The new Observatory
+  // home field distinguishes current manifests, including explicit pins.
+  const previousEnv = current.env ?? {};
+  if (!Object.hasOwn(env, 'WISH_SIDECAR_WORKSPACE') && !Object.hasOwn(previousEnv, 'OBSERVATORY_HOME') &&
+      current.command === settings.command && current.restart_policy === settings.restart_policy &&
+      JSON.stringify(current.args) === JSON.stringify(settings.args) &&
+      previousEnv.WISH_SIDECAR_MANIFEST === env.WISH_SIDECAR_MANIFEST &&
+      typeof previousEnv.WISH_SIDECAR_SECRETS_HOME === 'string') {
+    const oldDefault = fs.realpathSync.native(path.dirname(path.dirname(nodeEntrypoint)));
+    if (previousEnv.WISH_SIDECAR_WORKSPACE === oldDefault) edit(['env', 'WISH_SIDECAR_WORKSPACE'], undefined, oldDefault);
+  }
   for (const [key, value] of Object.entries(settings)) edit([key], value, current[key]);
   for (const [key, value] of Object.entries(env)) edit(['env', key], value, current.env?.[key]);
   return Buffer.from(bom + source);
@@ -81,15 +92,15 @@ function installManifest(home, filename, manifest) {
 
 function run() {
   const args = process.argv.slice(2);
-  let workspace = path.dirname(path.dirname(nodeEntrypoint));
+  let workspace;
   const workspaceFlag = args.indexOf('--workspace');
   if (workspaceFlag >= 0) {
     workspace = args[workspaceFlag + 1];
     if (!workspace || workspace.startsWith('--')) throw new Error('--workspace requires a directory');
     args.splice(workspaceFlag, 2);
+    workspace = fs.realpathSync.native(path.resolve(workspace));
+    if (!fs.statSync(workspace).isDirectory()) throw new Error('--workspace requires a directory');
   }
-  workspace = fs.realpathSync.native(path.resolve(workspace));
-  if (!fs.statSync(workspace).isDirectory()) throw new Error('--workspace requires a directory');
   const [mode = '--dry-run', ...extra] = args;
   if (extra.length || !['--dry-run', '--apply'].includes(mode)) {
     throw new Error('Usage: node scripts/setup-antigravity-sidecar.mjs [--dry-run|--apply] [--workspace <directory>]');
@@ -102,8 +113,9 @@ function run() {
   const antigravityDirectory = path.join(home, '.gemini', 'config');
   const dataDir = path.join(home, '.gemini', 'antigravity', 'sidecar_data', name, 'data');
   const file = path.join(antigravityDirectory, 'sidecars', name, 'sidecar.json');
-  const env = { WISH_SIDECAR_PORT: String(port), WISH_SIDECAR_WORKSPACE: workspace,
-    WISH_SIDECAR_SECRETS_HOME: resolveObservatoryHome(),
+  const observatoryHome = resolveObservatoryHome();
+  const env = { WISH_SIDECAR_PORT: String(port), ...(workspace && { WISH_SIDECAR_WORKSPACE: workspace }),
+    WISH_SIDECAR_SECRETS_HOME: observatoryHome, OBSERVATORY_HOME: observatoryHome,
     WISH_SIDECAR_MANIFEST: file };
   if (process.platform === 'win32') {
     const executable = process.env.WISH_SIDECAR_AGENTAPI_EXE ?? defaultAntigravityExecutable();

@@ -18,7 +18,8 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     const url = new URL(connection.url);
     if (url.hostname !== DEFAULT_LOOPBACK_HOST || url.protocol !== 'http:') throw new Error('Invalid local Observatory endpoint');
     // No retry: transport ambiguity must never become duplicate work.
-    const call_metadata = params.name === 'wish_bind' || params.name === 'wish_send' ? mcpCallMetadata(server.getClientVersion(), process.env) : undefined;
+    const call_metadata = ['wish_bind', 'wish_send', 'wish_status'].includes(params.name) ?
+      mcpCallMetadata(server.getClientVersion(), process.env) : undefined;
     const response = await fetch(new URL('/api/wish/call', url), { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', 'X-Observatory-Token': connection.token }, body: JSON.stringify({ name: params.name, arguments: params.arguments ?? {}, call_metadata }), signal: AbortSignal.timeout(65_000) });
     const result = await response.json();
     return { content: [{ type: 'text', text: JSON.stringify(result) }], isError: !response.ok };
