@@ -570,6 +570,45 @@ export function identityItems(text: string, { columnOneOnly = false } = {}): Ide
   return items;
 }
 export type IdentityProvider = 'codex' | 'claude' | 'deepseek';
+export interface BackendCapabilities { nativeImage: boolean; nativeCompact: boolean; nativeOpen: boolean }
+export interface BackendPluginInfo {
+  id: string;
+  driver: string;
+  label: string;
+  enabled: true;
+  modes: Array<'wish' | 'direct'>;
+  capabilities: BackendCapabilities;
+  models: IdentityModelOption[];
+  defaultModel: string | null;
+}
+export interface WorkbenchUpload { id: string; name: string; mimeType: string; size: number; isImage: boolean; absolutePath: string }
+export interface WorkbenchMention { kind: 'file' | 'memory' | 'identity'; label: string; path: string; itemId?: string }
+export interface WorkbenchSessionInput {
+  workspace: string;
+  session?: string;
+  mode: 'wish' | 'direct';
+  pluginId: string;
+  model?: string;
+  reasoningEffort?: string;
+  effort?: string;
+}
+export interface WorkbenchTurnInput extends WorkbenchSessionInput {
+  text: string;
+  attachments?: Array<Pick<WorkbenchUpload, 'id'>>;
+  contextPointers?: string[];
+}
+export interface WorkbenchCommandInput extends Omit<WorkbenchSessionInput, 'mode' | 'pluginId'> {
+  command: 'new' | 'handoff' | 'compact';
+  mode?: WorkbenchSessionInput['mode'];
+  pluginId?: string;
+}
+export interface WorkbenchTurnResult { session: string; sessionId: string | null; runId?: string; turnId?: string; status: string; result?: string }
+export interface WorkbenchCommandResult {
+  session: string;
+  sessionId: string | null;
+  archiveId: string | null;
+  outcome: 'prepared' | 'compacting';
+}
 export interface IdentityModelOption {
   id: string;
   efforts: string[];

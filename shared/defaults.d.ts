@@ -13,6 +13,23 @@ export const DEFAULT_ANTIGRAVITY_EXE_SEGMENTS: readonly string[];
 export function defaultAntigravityExecutable(): string;
 
 export const DEFAULT_SESSION_WINDOWS: Readonly<{ liveMs: number; idleMs: number; transcriptTailBytes: number }>;
+export const DEFAULT_BACKEND_PLUGINS: Readonly<Record<'codex' | 'claude' | 'antigravity' | 'deepseek', {
+  readonly id: string;
+  readonly driver: 'codex' | 'claude' | 'antigravity' | 'deepseek';
+  readonly label: string;
+  readonly enabled: true;
+  readonly modes: typeof DEFAULT_BACKEND_MODES;
+  readonly capabilities: Readonly<{ nativeImage: boolean; nativeCompact: boolean; nativeOpen: boolean }>;
+}>>;
+export const DEFAULT_BACKEND_MODES: readonly ('wish' | 'direct')[];
+export const DEFAULT_HANDOFF: Readonly<{
+  handoff_enabled: boolean;
+  handoff_idle_ms: number;
+  handoff_context_ratio: number;
+  upload_max_bytes: number;
+  upload_dir_name: string;
+  handoff_on_audit_pass: boolean;
+}>;
 export const DEFAULT_IDENTITY: Readonly<{
   thalirisRunner: string;
   draftMaxBytes: number;

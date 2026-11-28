@@ -26,6 +26,8 @@ import type { RelayBinding, RelayDriver, RelayEntry, RelayKind } from '../wish/r
 import { sidecarProbe, systemStatus } from './system.ts';
 import { IdentityError, IdentityService } from '../identity/service.ts';
 import type { IdentityDependencies } from '../identity/service.ts';
+import { BackendRegistry } from '../plugins/registry.ts';
+import { saveUpload, workbenchMentions, WorkbenchError } from '../plugins/files.ts';
 
 const ROOT = fileURLToPath(new URL('../../../', import.meta.url));
 export const VERSION: string = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
@@ -37,6 +39,8 @@ export interface AppOptions extends IndexerOptions {
   relayDriver?: (kind: RelayKind) => RelayDriver | undefined;
   wishClients?: { controller: NativeClient; auditor: AuditTransport };
   identity?: IdentityDependencies;
+  workbenchNative?: () => NativeClient;
+  workbenchFetch?: typeof fetch;
   restartMode?: RestartMode;
   onRestart?: () => void | Promise<void>;
 }
@@ -48,6 +52,7 @@ export interface App {
   indexer: Indexer;
   runs: RunManager;
   wish: WishBridge;
+  plugins: BackendRegistry;
   token: string;
   port: () => number;
   listen: (port?: number) => Promise<number>;
@@ -157,6 +162,8 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
   const identities = new IdentityService(rt, () => Q.sessionFacets(indexer),
     () => Object.values(wish.bindings).map(binding => binding.workspace),
     workspace => broadcast({ type: 'identity_updated', workspace }), opts.identity);
+  const plugins = new BackendRegistry(rt, wish, runs, () => identities.models(), () => Q.sessionFacets(indexer),
+    { relayDriver: opts.relayDriver, native: opts.workbenchNative, fetch: opts.workbenchFetch });
   const pendingSessions = new Map<string, ServerEvent>();
   let flushTimer: NodeJS.Timeout | undefined;
   const queue = (ev: ServerEvent) => {
@@ -278,6 +285,21 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     const q = url.searchParams;
     const m = req.method;
     let mm: RegExpExecArray | null;
+
+    if (m === 'GET' && p === '/api/plugins') return json(res, 200, { plugins: plugins.list() });
+    if (p.startsWith('/api/workbench/')) {
+      try {
+        if (m === 'GET' && p === '/api/workbench/mentions') return json(res, 200, { mentions: await workbenchMentions(q.get('workspace'), q.get('q')) });
+        if (m === 'POST' && p === '/api/workbench/uploads') return json(res, 201, await saveUpload(rt, req, q.get('name')));
+        if (m === 'POST' && p === '/api/workbench/turn') return json(res, 200, await plugins.turn(await readBody(req)));
+        if (m === 'POST' && p === '/api/workbench/command') return json(res, 200, await plugins.command(await readBody(req)));
+        return json(res, 404, { error: 'Workbench route not found' });
+      } catch (error) {
+        if (error instanceof WorkbenchError) return json(res, error.status, { error: error.message });
+        if (error instanceof RunValidationError) return json(res, 400, { error: error.message });
+        return json(res, 409, { error: error instanceof Error ? error.message : 'Workbench operation failed' });
+      }
+    }
 
     if (p === '/api/identities' || p.startsWith('/api/identities/')) {
       if (m === 'POST' && !tokenOk(req, sec)) return json(res, 401, { error: 'missing or invalid X-Observatory-Token' });
@@ -549,6 +571,7 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     indexer,
     runs,
     wish,
+    plugins,
     token,
     port: () => boundPort,
     listen: (port = rt.config.port) =>
@@ -582,6 +605,7 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
       clearTimeout(flushTimer);
       capWatch?.close();
       runs.stopAll();
+      plugins.close();
       try { await Promise.all([wish.close(), indexer.flush(), closed]); }
       finally { clearTimeout(force); }
     })(),

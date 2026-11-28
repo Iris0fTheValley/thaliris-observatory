@@ -1,4 +1,5 @@
-import { DEFAULT_IDENTITY, DEFAULT_OBSERVATORY_PORT, DEFAULT_WISH_LOOP, resolveObservatoryHome } from '../../shared/defaults.mjs';
+import { DEFAULT_BACKEND_PLUGINS, DEFAULT_HANDOFF, DEFAULT_IDENTITY, DEFAULT_OBSERVATORY_PORT, DEFAULT_WISH_LOOP, resolveObservatoryHome } from '../../shared/defaults.mjs';
+import type { BackendCapabilities } from '../../shared/api.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expandHome } from './util/misc.ts';
@@ -44,7 +45,33 @@ export interface WishRelayConfig {
   dsh_url?: string;
 }
 
-export interface Config {
+export type BackendDriver = keyof typeof DEFAULT_BACKEND_PLUGINS;
+export type BackendPluginConfig = {
+  id?: string;
+  driver?: BackendDriver;
+  label?: string;
+  enabled?: boolean;
+  modes?: Array<'wish' | 'direct'>;
+  capabilities?: Partial<BackendCapabilities>;
+  options?: { endpoint?: string; executable?: string; timeout_ms?: number };
+};
+export type WorkbenchConfig = { -readonly [K in keyof typeof DEFAULT_HANDOFF]: (typeof DEFAULT_HANDOFF)[K] };
+
+export function workbenchConfig(config: Config): WorkbenchConfig {
+  const c = config;
+  const positiveInteger = (v: unknown, max: number): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= max;
+  return {
+    handoff_enabled: typeof c.handoff_enabled === 'boolean' ? c.handoff_enabled : DEFAULT_HANDOFF.handoff_enabled,
+    handoff_on_audit_pass: typeof c.handoff_on_audit_pass === 'boolean' ? c.handoff_on_audit_pass : DEFAULT_HANDOFF.handoff_on_audit_pass,
+    handoff_idle_ms: c.handoff_idle_ms === 0 || positiveInteger(c.handoff_idle_ms, Number.MAX_SAFE_INTEGER) ? c.handoff_idle_ms : DEFAULT_HANDOFF.handoff_idle_ms,
+    handoff_context_ratio: typeof c.handoff_context_ratio === 'number' && c.handoff_context_ratio > 0 && c.handoff_context_ratio <= 1 ? c.handoff_context_ratio : DEFAULT_HANDOFF.handoff_context_ratio,
+    upload_max_bytes: positiveInteger(c.upload_max_bytes, 256 * 1024 * 1024) ? c.upload_max_bytes : DEFAULT_HANDOFF.upload_max_bytes,
+    upload_dir_name: typeof c?.upload_dir_name === 'string' && /^[a-z0-9_-]{1,64}$/i.test(c.upload_dir_name) &&
+      !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(c.upload_dir_name) ? c.upload_dir_name : DEFAULT_HANDOFF.upload_dir_name,
+  };
+}
+
+export interface Config extends Partial<WorkbenchConfig> {
   port: number;
   claudeHome: string;
   codexHome: string;
@@ -69,6 +96,7 @@ export interface Config {
   loop_enabled?: boolean;
   desktop_notifications_enabled?: boolean;
   wish_relay?: WishRelayConfig;
+  plugins?: Record<string, BackendPluginConfig | false>;
   wish_loop?: {
     checkpoint_kinds?: CheckpointKind[];
     batch_ms?: number;
@@ -107,6 +135,7 @@ export interface Runtime {
   home: string; // OBSERVATORY_HOME
   configPath: string;
   config: Config;
+  pluginSettings?: () => Config['plugins'];
 }
 
 export function defaultConfig(): Config {
@@ -128,6 +157,9 @@ export function defaultConfig(): Config {
     codexCommand: ['codex'],
     allowDangerousRunModes: false,
     loop_enabled: false,
+    plugins: Object.fromEntries(Object.entries(DEFAULT_BACKEND_PLUGINS).map(([id, definition]) =>
+      [id, { ...definition, modes: [...definition.modes], capabilities: { ...definition.capabilities } }])),
+    ...DEFAULT_HANDOFF,
     wish_loop: {
       context_prep_enabled: DEFAULT_WISH_LOOP.contextPrepEnabled,
       context_prep_timeout_ms: DEFAULT_WISH_LOOP.contextPrepTimeoutMs,
@@ -172,5 +204,18 @@ export function loadRuntime(overrides: Partial<Config> = {}, homeOverride?: stri
   merged.antigravityHome = path.resolve(expandHome(merged.antigravityHome));
   merged.thalirisHome = path.resolve(expandHome(merged.thalirisHome));
   merged.thalirisWorkspaces = (merged.thalirisWorkspaces ?? []).map((w) => path.resolve(expandHome(w)));
-  return { home, configPath, config: merged };
+  const initialPlugins = JSON.stringify(merged.plugins);
+  let lastPlugins = merged.plugins;
+  const pluginSettings = () => {
+    if (Object.hasOwn(overrides, 'plugins') || JSON.stringify(merged.plugins) !== initialPlugins) return merged.plugins;
+    try {
+      const next: unknown = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
+      if (next && typeof next === 'object' && !Array.isArray(next)) {
+        const plugins = (next as Partial<Config>).plugins;
+        if (plugins === undefined || plugins && typeof plugins === 'object' && !Array.isArray(plugins)) lastPlugins = plugins;
+      }
+    } catch { /* An incomplete config save keeps the last usable registry. */ }
+    return lastPlugins;
+  };
+  return { home, configPath, config: merged, pluginSettings };
 }

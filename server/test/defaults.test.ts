@@ -6,7 +6,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  DEFAULT_ANTIGRAVITY_EXE_SEGMENTS, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL, DEFAULT_IDENTITY, DEFAULT_LOOPBACK_HOST,
+  DEFAULT_ANTIGRAVITY_EXE_SEGMENTS, DEFAULT_BACKEND_MODES, DEFAULT_BACKEND_PLUGINS, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL,
+  DEFAULT_HANDOFF, DEFAULT_IDENTITY, DEFAULT_LOOPBACK_HOST,
   DEFAULT_OBSERVATORY_DIRNAME, DEFAULT_OBSERVATORY_PORT, DEFAULT_SESSION_WINDOWS, DEFAULT_SIDECAR_PORT, DEFAULT_SIDECAR_URL,
   DEFAULT_VITE_ORIGIN, DEFAULT_VITE_PORT, DEFAULT_WISH_LOOP, defaultAntigravityExecutable, resolveObservatoryHome,
 } from '../../shared/defaults.mjs';
@@ -18,13 +19,22 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
   const require = createRequire(import.meta.url);
   const commonjs = require('../../shared/defaults.mjs');
   assert.deepEqual(Object.keys(commonjs).sort(), [
-    'DEFAULT_ANTIGRAVITY_EXE_SEGMENTS', 'DEFAULT_DEEPSEEK_BASE_URL', 'DEFAULT_DEEPSEEK_MODEL', 'DEFAULT_IDENTITY', 'DEFAULT_LOOPBACK_HOST',
+    'DEFAULT_ANTIGRAVITY_EXE_SEGMENTS', 'DEFAULT_BACKEND_MODES', 'DEFAULT_BACKEND_PLUGINS', 'DEFAULT_DEEPSEEK_BASE_URL',
+    'DEFAULT_DEEPSEEK_MODEL', 'DEFAULT_HANDOFF', 'DEFAULT_IDENTITY', 'DEFAULT_LOOPBACK_HOST',
     'DEFAULT_OBSERVATORY_DIRNAME', 'DEFAULT_OBSERVATORY_PORT', 'DEFAULT_SESSION_WINDOWS', 'DEFAULT_SIDECAR_PORT',
     'DEFAULT_SIDECAR_URL', 'DEFAULT_VITE_ORIGIN', 'DEFAULT_VITE_PORT', 'DEFAULT_WISH_LOOP',
     'defaultAntigravityExecutable', 'resolveObservatoryHome',
   ]);
   assert.equal(commonjs.DEFAULT_WISH_LOOP, DEFAULT_WISH_LOOP);
   assert.equal(commonjs.DEFAULT_IDENTITY, DEFAULT_IDENTITY);
+  assert.equal(commonjs.DEFAULT_HANDOFF, DEFAULT_HANDOFF);
+  assert.equal(commonjs.DEFAULT_BACKEND_MODES, DEFAULT_BACKEND_MODES);
+  assert.deepEqual(defaultConfig().plugins, DEFAULT_BACKEND_PLUGINS);
+  for (const [name, value] of Object.entries(DEFAULT_HANDOFF)) assert.equal(defaultConfig()[name as keyof ReturnType<typeof defaultConfig>], value);
+  assert.deepEqual(Object.fromEntries(Object.entries(DEFAULT_HANDOFF).filter(([name]) => name.startsWith('handoff_fallback_'))), {
+    handoff_fallback_token_budget: 64 * 1024,
+    handoff_fallback_message_limit: 128,
+  });
   assert.deepEqual([DEFAULT_LOOPBACK_HOST, DEFAULT_OBSERVATORY_PORT, DEFAULT_SIDECAR_PORT, DEFAULT_VITE_PORT], ['127.0.0.1', 7842, 8123, 5173]);
   assert.equal(DEFAULT_SIDECAR_URL, `http://${DEFAULT_LOOPBACK_HOST}:${DEFAULT_SIDECAR_PORT}/wish`);
   assert.equal(DEFAULT_VITE_ORIGIN, `http://${DEFAULT_LOOPBACK_HOST}:${DEFAULT_VITE_PORT}`);
@@ -82,6 +92,8 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
   assert.equal(defaultAntigravityExecutable(), path.join(root, 'local', ...DEFAULT_ANTIGRAVITY_EXE_SEGMENTS));
   process.env.OBSERVATORY_HOME = path.join(root, 'env');
   assert.equal(resolveObservatoryHome(), process.env.OBSERVATORY_HOME);
+  const runtime = loadRuntime();
+  assert.equal(path.join(runtime.home, runtime.config.upload_dir_name!), path.join(process.env.OBSERVATORY_HOME, 'uploads'));
   const override = path.join(root, 'override');
   assert.equal(loadRuntime({}, override).home, override);
 });

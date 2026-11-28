@@ -81,6 +81,7 @@ export interface LoopHooks {
     prepare: () => Promise<boolean>, dispatched: () => void): Promise<'accepted' | 'failed' | 'skipped'>;
   audit(frame: LoopFrame, checkpointKey: string, valid: () => boolean, sentinelFailure: boolean): Promise<boolean>;
   notify(packet: WakePacket): void;
+  auditPassed?(frame: LoopFrame, maintenance?: Promise<void>): void;
   maintainMemory?(frame: LoopFrame, excerpt: string, valid: () => boolean): Promise<void>;
   error(): void;
 }
@@ -548,7 +549,8 @@ export class WishLoop {
       const reportOutcome = (this.config.wish_loop?.checkpoint_kinds ?? checkpointKinds).includes('outcome') ||
         rollup.milestone?.turn === frame.turnId && rollup.milestone.next_milestone;
       if (verdict === 'PASS') {
-        void this.hooks.maintainMemory?.(frame, excerpt, usable);
+        const maintenance = this.hooks.maintainMemory?.(frame, excerpt, usable);
+        this.hooks.auditPassed?.(frame, maintenance);
         if (!reportOutcome) return;
         const finish = rollup.milestone?.turn === frame.turnId ? rollup.milestone : undefined;
         const visual = visualAcceptance(frame.contract);
@@ -660,7 +662,7 @@ export class WishLoop {
         await this.emitWake(frame, 'loop_error', null, null, true, pointers, outcome);
       }
     }
-    this.finish(frame, points, outcome);
+    if (!this.closed) this.finish(frame, points, outcome);
   }
 
   private finish(frame: LoopFrame, points: Checkpoint[], outcome: string) {
@@ -701,8 +703,9 @@ export class WishLoop {
     forceNotify = false, pointers: string[] = [], detail?: string, head?: string | null, current = () => true) {
     const generation = this.generation;
     const revision = this.revisions.get(frame.state);
+    const currentGeneration = () => !this.closed && this.enabled && generation === this.generation && revision === this.revisions.get(frame.state);
     const git_head = head === undefined ? await gitHead(frame.workspace) : head;
-    if (this.closed || !this.enabled || generation !== this.generation || revision !== this.revisions.get(frame.state) || !current()) return;
+    if (!currentGeneration() || !current()) return;
     const guard = this.hooks.guard(frame);
     const humanBlock = ['waiting_input', 'waiting_approval', 'desktop_trust', 'authentication'].includes(type);
     const terminalWake = type === 'WAKE_WISH' && ['completed', 'failed', 'interrupted'].includes(detail ?? '');
@@ -756,14 +759,18 @@ export class WishLoop {
     frame.state.wakes = [...existing.filter((item, index) => index >= existing.length - 49 ||
       item.delivery?.result === 'sending' || requiresDesktopAck(item) && !item.desktop_ack_at), record];
     this.hooks.save();
-    const progress = (delivery: Delivery) => { record.delivery = delivery; this.hooks.save(); };
-    const canRoute = () => !this.closed && this.enabled && generation === this.generation && revision === this.revisions.get(frame.state) &&
+    const progress = (delivery: Delivery) => {
+      if (this.closed) return;
+      record.delivery = delivery;
+      this.hooks.save();
+    };
+    const canRoute = () => currentGeneration() &&
       current() && (!auditPass || !frame.state.circuit_open) && !this.hooks.quiet(frame) &&
       ['running', 'exited'].includes(this.hooks.guard(frame)) && this.hooks.lastDispatcher?.(frame) === dispatcher;
     const relay = this.hooks.relay;
-    record.delivery = await this.wake.deliver(packet, forceNotify, { progress, canRoute,
+    const delivery = await this.wake.deliver(packet, forceNotify, { progress, canRoute,
       ...(routed && relay && { relay: () => relay(frame, packet, canRoute) }) });
-    this.hooks.save();
+    progress(delivery);
   }
 
   close() {

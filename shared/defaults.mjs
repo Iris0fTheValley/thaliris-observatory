@@ -28,6 +28,31 @@ export function defaultAntigravityExecutable() {
 
 export const DEFAULT_SESSION_WINDOWS = Object.freeze({ liveMs: 120_000, idleMs: 1_800_000, transcriptTailBytes: 4 * 1024 * 1024 });
 
+export const DEFAULT_BACKEND_MODES = Object.freeze(['wish', 'direct']);
+
+const backend = (id, label, nativeImage, nativeCompact, nativeOpen) => Object.freeze({
+  id, driver: id, label, enabled: true, modes: DEFAULT_BACKEND_MODES,
+  capabilities: Object.freeze({ nativeImage, nativeCompact, nativeOpen }),
+});
+export const DEFAULT_BACKEND_PLUGINS = Object.freeze({
+  codex: backend('codex', 'Codex', true, true, true),
+  claude: backend('claude', 'Claude', false, false, false),
+  antigravity: backend('antigravity', 'Antigravity', false, false, true),
+  deepseek: backend('deepseek', 'DeepSeek', false, false, false),
+});
+
+export const DEFAULT_HANDOFF = Object.freeze({
+  handoff_enabled: true,
+  handoff_idle_ms: DEFAULT_SESSION_WINDOWS.idleMs,
+  handoff_context_ratio: 0.8,
+  // History budgets for peers without a usable context-window ratio.
+  handoff_fallback_token_budget: 64 * 1024,
+  handoff_fallback_message_limit: 128,
+  upload_max_bytes: 10 * 1024 * 1024,
+  upload_dir_name: 'uploads',
+  handoff_on_audit_pass: true,
+});
+
 export const DEFAULT_IDENTITY = Object.freeze({
   thalirisRunner: '~/.codex/thaliris-run.cmd',
   draftMaxBytes: 256 * 1024,
