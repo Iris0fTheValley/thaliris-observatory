@@ -5,6 +5,8 @@ import type { RunInfo, RunStreamEvent } from '../../../shared/api.ts';
 import type { Runtime } from '../config.ts';
 import { RunManager } from '../runs/launcher.ts';
 import { NativeClient, NativeError, unsubscribeNativeThread } from './native.ts';
+import type { AuditTransport } from './native.ts';
+import { AuditHistoryUnavailable, CliAuditClient } from './cli-auditor.ts';
 import { inspectionTool, inspectWorkspace } from './inspect.ts';
 import { identifyWorkspace, matchingWorkspace, pathIdentity, registerWorkspace } from './workspace.ts';
 import type { WorkspaceIdentity } from './workspace.ts';
@@ -90,7 +92,7 @@ export class WishBridge {
   pendingBindings: Record<string, Binding> = {};
   pendingNewSessions: Record<string, NewSession> = {};
   controller: NativeClient;
-  auditor: NativeClient;
+  auditor: AuditTransport;
   attached = new Set<string>();
   busy = new Set<string>();
   readonly loop: WishLoop;
@@ -113,8 +115,8 @@ export class WishBridge {
   private workspaceRegistrations = new Map<string, ReturnType<typeof registerWorkspace>>();
   private nativeStatus = new WeakMap<Target, ThreadStatus>();
   private dispatcherSession?: DispatcherSession;
-  callbacks = new Map<string, { client: NativeClient; request: any; target?: Target }>();
-  constructor(rt: Runtime, runs: RunManager, clients?: { controller: NativeClient; auditor: NativeClient },
+  callbacks = new Map<string, { client: AuditTransport; request: any; target?: Target }>();
+  constructor(rt: Runtime, runs: RunManager, clients?: { controller: NativeClient; auditor: AuditTransport },
     adapters?: { evaluator?: Pick<WishEvaluator, 'evaluate'>; wake?: Pick<WishWake, 'deliver'>; dispatcherSession?: DispatcherSession;
       relayDriver?: (kind: RelayKind) => RelayDriver | undefined; relayCodexClient?: () => NativeClient }) {
     this.rt = rt; this.runs = runs; this.file = path.join(rt.home, 'wish-bindings.json');
@@ -131,7 +133,7 @@ export class WishBridge {
       this.storeExtras = extras;
     } else this.bindings = {};
     this.controller = clients?.controller ?? new NativeClient(rt);
-    this.auditor = clients?.auditor ?? new NativeClient(rt, true);
+    this.auditor = clients?.auditor ?? new CliAuditClient(rt);
     const nativePeer = independentCodexRelay(() => (adapters?.relayCodexClient ?? (() => new NativeClient(rt)))(), () => relayTimeout(rt.config),
       (id) => !!this.locate(this.controller, id) || !!this.locate(this.auditor, id));
     this.relay = new WishRelay(rt.home, {
@@ -780,7 +782,7 @@ export class WishBridge {
     if (b.bindingReady) this.bindings[key] = b;
     if (retiring) this.retiredBindings.push(retiring as RetiredBinding);
   }
-  private async attach(t: Target, b: Binding, client: NativeClient) {
+  private async attach(t: Target, b: Binding, client: AuditTransport) {
     let reconnected = false;
     if (this.attached.has(t.threadId) && t === b && b.humanBlock?.type === 'authentication') this.attached.delete(t.threadId);
     try { await this.attachOnce(t, b, client); }
@@ -798,7 +800,7 @@ export class WishBridge {
     }
   }
 
-  private async attachOnce(t: Target, b: Binding, client: NativeClient) {
+  private async attachOnce(t: Target, b: Binding, client: AuditTransport) {
     await client.connect();
     if (this.attached.has(t.threadId)) return;
     // Failure never calls thread/start and never replaces the binding.
@@ -808,11 +810,11 @@ export class WishBridge {
       ...(audit ? { sandbox: 'read-only', approvalPolicy: 'never' } : this.loop.enabled ? releaseConfig : {}) });
     if (result.thread?.id !== t.threadId) throw new Error('Native resume identity mismatch; binding preserved');
     if (audit && (result.sandbox?.type !== 'readOnly' || result.approvalPolicy !== 'never')) throw new Error('Native audit resume did not corroborate read-only policy');
-    t.nativePolicy = { source: 'native thread/resume response', thread_id: t.threadId, sandbox: result.sandbox, approvalPolicy: result.approvalPolicy, effective_config: auditConfig };
+    t.nativePolicy = { source: result.source ?? 'native thread/resume response', thread_id: t.threadId, sandbox: result.sandbox, approvalPolicy: result.approvalPolicy, effective_config: auditConfig };
     this.attached.add(t.threadId);
     await this.reconcile(t, b, client, result.thread);
   }
-  private async refreshTarget(t: Target, b: Binding, client: NativeClient, force = false) {
+  private async refreshTarget(t: Target, b: Binding, client: AuditTransport, force = false) {
     if (t === b && b.release) {
       if (force) {
         await client.connect();
@@ -832,10 +834,10 @@ export class WishBridge {
       await this.reconcile(t, b, client, r.thread);
     }
   }
-  private pending(t: Target, client: NativeClient) {
+  private pending(t: Target, client: AuditTransport) {
     return [...this.callbacks].filter(([, c]) => c.client === client && (c.target === t || !c.target));
   }
-  private activeStatus(t: Target, client: NativeClient) {
+  private activeStatus(t: Target, client: AuditTransport) {
     const flags = this.nativeStatus.get(t)?.activeFlags ?? [];
     const pending = this.pending(t, client);
     if (flags.includes('waitingOnApproval') || pending.some(([, c]) => approvalRequest(c.request.method))) return 'waiting_approval';
@@ -847,13 +849,13 @@ export class WishBridge {
     const receipt = t.receipts.findLast((entry) => entry.kind === 'start' && entry.runId === t.runId && entry.turnId === t.turnId);
     if (receipt) receipt.waitingForHuman = waitingForHuman(status);
   }
-  private observeRun(t: Target, b: Binding, client: NativeClient) {
+  private observeRun(t: Target, b: Binding, client: AuditTransport) {
     t.externalHistory = true;
     t.runId = this.runs.beginNative(b.workspace, t.threadId, 'Observed existing native turn', client === this.auditor ? 'read-only' : 'controller');
     t.turnId = undefined;
     t.eventCursor = 0;
   }
-  private async reconcile(t: Target, b: Binding, client: NativeClient, thread: any, observeOnly = false) {
+  private async reconcile(t: Target, b: Binding, client: AuditTransport, thread: any, observeOnly = false) {
     if (thread?.id !== t.threadId) throw new Error('Native thread identity mismatch; binding preserved');
     let turn = thread.turns?.at(-1);
     const threadIsActive = thread.status ? thread.status.type === 'active' : turn?.status === 'inProgress';
@@ -917,7 +919,7 @@ export class WishBridge {
     if (latest?.state === 'acknowledged') this.replayEarly(client, latest);
     if (!active(status) && !observeOnly) this.completed(b, t, turn);
   }
-  private replayEarly(client: NativeClient, receipt: Receipt) {
+  private replayEarly(client: AuditTransport, receipt: Receipt) {
     const events = this.earlyNotifications.get(receipt);
     if (!events || !receipt.turnId) return;
     this.earlyNotifications.delete(receipt);
@@ -931,14 +933,14 @@ export class WishBridge {
     const input = turn?.items?.find((item: any) => item.type === 'userMessage')?.content;
     return input?.length === 1 && matches(input[0]?.text);
   }
-  private locate(client: NativeClient, threadId?: string) {
+  private locate(client: AuditTransport, threadId?: string) {
     if (!threadId) return;
     for (const [key, b] of this.ownedBindings()) {
       const t = client === this.controller ? (b.threadId === threadId ? b : undefined) : b.audits.find((a) => a.threadId === threadId);
       if (t) return { key, b, t };
     }
   }
-  private onNotification(client: NativeClient, m: any) {
+  private onNotification(client: AuditTransport, m: any) {
     if (this.closed) return;
     const p = m.params ?? {};
     const link = this.locate(client, p.threadId ?? p.thread?.id);
@@ -1090,7 +1092,7 @@ export class WishBridge {
         .finally(() => { this.auditsCollecting.delete(t); this.resumeAudits(this.workspaceKey(b.workspace)); });
     }
   }
-  private onCallback(client: NativeClient, m: any) {
+  private onCallback(client: AuditTransport, m: any) {
     if (this.closed) return;
     const link = this.locate(client, m.params?.threadId);
     if (client === this.auditor && m.method === 'item/tool/call') {
@@ -1274,7 +1276,13 @@ export class WishBridge {
           if (target.threadId && target !== pending) {
             try { await this.refreshTarget(target, b, client, a.refresh === true); }
             catch (error) {
-              if (a.audit || !this.pendingNewSessions[key]) throw error;
+              if (a.audit && error instanceof AuditHistoryUnavailable) {
+                 if (target.runId && active(this.runs.get(target.runId)?.status)) {
+                   this.runs.nativeEvent(target.runId, { kind: 'error', text: error.message }, { status: 'unknown', error: error.message });
+                 }
+                 return;
+               }
+               if (a.audit || !this.pendingNewSessions[key]) throw error;
               pendingError = 'Previous Controller could not be refreshed; its binding is preserved';
             }
           }
@@ -1351,7 +1359,7 @@ export class WishBridge {
               throw error;
             }
           }
-          let t: Target = b; let transport = this.controller;
+          let t: Target = b; let transport: AuditTransport = this.controller;
           if (name === 'wish_audit') {
             const snapshot = await auditSnapshot(b.workspace);
             const sourceTurn = b.turnId, sourceRun = b.runId;
@@ -1365,7 +1373,8 @@ export class WishBridge {
             }
             let r;
             try {
-              r = await this.auditor.request('thread/start', { cwd: b.workspace, sandbox: 'read-only', approvalPolicy: 'never', dynamicTools: [inspectionTool] });
+              r = await this.auditor.request('thread/start', { cwd: b.workspace, sandbox: 'read-only', approvalPolicy: 'never', dynamicTools: [inspectionTool],
+                ...(this.auditor instanceof CliAuditClient && { bootstrapReceipt: this.bootstrapReceipts(b) }) });
               if (automatic) delete automatic.frame.state.audit_intent;
             } catch (error) {
               if (automatic && intent) {
@@ -1378,7 +1387,7 @@ export class WishBridge {
             if (!r.thread?.id || r.thread.id === b.threadId) throw new Error('Audit requires a fresh independent thread');
             if (r.sandbox?.type !== 'readOnly' || r.approvalPolicy !== 'never') throw new Error('Native audit did not corroborate read-only policy; no turn dispatched');
             t = { threadId: r.thread.id, receipts: [], auditSnapshot: { start: snapshot, sourceTurn, sourceRun, sourceContract: contractKey(contract) },
-              nativePolicy: { source: 'native thread/start response', thread_id: r.thread.id, sandbox: r.sandbox, approvalPolicy: r.approvalPolicy, effective_config: auditConfig } };
+              nativePolicy: { source: r.source ?? 'native thread/start response', thread_id: r.thread.id, sandbox: r.sandbox, approvalPolicy: r.approvalPolicy, effective_config: auditConfig } };
             b.audits.push(t); transport = this.auditor; this.attached.add(t.threadId); this.save();
             if (!auditAllowed()) throw new Error('Automatic audit blocked before native turn');
           }

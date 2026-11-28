@@ -18,7 +18,7 @@ import { priceTableInfo } from '../model/pricing.ts';
 import { checkRequest, newToken, tokenOk } from './security.ts';
 import type { SecurityOptions } from './security.ts';
 import { WishBridge } from '../wish/bridge.ts';
-import type { NativeClient } from '../wish/native.ts';
+import type { AuditTransport, NativeClient } from '../wish/native.ts';
 import { requiresDesktopAck } from '../wish/wake.ts';
 import type { WakePacket } from '../wish/wake.ts';
 import type { RelayBinding, RelayDriver, RelayEntry, RelayKind } from '../wish/relay.ts';
@@ -32,7 +32,7 @@ export interface AppOptions extends IndexerOptions {
   webDist?: string;
   extraOrigins?: string[];
   relayDriver?: (kind: RelayKind) => RelayDriver | undefined;
-  wishClients?: { controller: NativeClient; auditor: NativeClient };
+  wishClients?: { controller: NativeClient; auditor: AuditTransport };
   restartMode?: RestartMode;
   onRestart?: () => void | Promise<void>;
 }

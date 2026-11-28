@@ -12,7 +12,7 @@ import { observeDesktopProjects, readDesktopProjects } from './desktop.ts';
 import type { DesktopProject } from './desktop.ts';
 
 const exec = promisify(execFile);
-const auditDisabledFeatures = ['apps', 'plugins', 'skill_mcp_dependency_install', 'agent_message_board_mcp', 'multi_agent', 'multi_agent_v2'];
+export const auditDisabledFeatures = ['apps', 'plugins', 'skill_mcp_dependency_install', 'agent_message_board_mcp', 'multi_agent', 'multi_agent_v2'];
 
 export function auditMcpOverride(inventory: unknown) {
   if (!Array.isArray(inventory) || inventory.some((row) => typeof row?.name !== 'string')) {
@@ -29,6 +29,10 @@ export class NativeError extends Error {
   uncertain: boolean;
   constructor(message: string, uncertain = false) { super(message); this.uncertain = uncertain; }
 }
+
+export type AuditTransport = Pick<NativeClient, 'connect' | 'reconnect' | 'assertAuditConfig' | 'request' | 'reply' | 'close' | 'facts'> & {
+  on(event: string, listener: (...args: any[]) => void): unknown;
+};
 
 export function recoveryReason(error: unknown) {
   const message = error instanceof Error ? error.message : '';
