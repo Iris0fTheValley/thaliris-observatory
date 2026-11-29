@@ -1748,7 +1748,9 @@ export class WishBridge {
             const fresh = await this.startSession(intent, selection);
             if (continuity) {
               await this.assertHandoffSource(key, b, continuity.turnId);
-              Object.assign(fresh, { contract, selection, loop: b.loop && structuredClone(b.loop), last_dispatcher: b.last_dispatcher,
+              const loop = b.loop && structuredClone(b.loop);
+              if (loop) delete loop.sentinel;
+              Object.assign(fresh, { contract, selection, loop, last_dispatcher: b.last_dispatcher,
                 dispatcher_sequence: b.dispatcher_sequence, dispatch_sequence: b.dispatch_sequence });
             }
             b = fresh;

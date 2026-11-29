@@ -49,7 +49,7 @@ export function ProviderForm({ data, read }: FormProps<'provider'>) {
       <Field label="推理强度"><select value={current.ds_reasoning_effort} onChange={e => update({ ds_reasoning_effort: e.target.value as keyof typeof providerEfforts })}>
         {Object.entries(providerEfforts).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>
       <NumberField label="最大输出 Token" value={current.ds_max_tokens} min={1} max={8192} change={n => update({ ds_max_tokens: n })} />
-      <NumberField label="请求超时 (ms)" value={current.ds_timeout_ms} min={1} max={30000} change={n => update({ ds_timeout_ms: n })} />
+      <NumberField label="请求超时 (ms)" value={current.ds_timeout_ms} min={1} max={60000} change={n => update({ ds_timeout_ms: n })} />
     </div>
     <div className="cc-secret">
       <Field label="API Key（仅写入 wish-secrets.json，绝不回显明文）">

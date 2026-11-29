@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { readPrompt } from './prompts.ts';
 import { isIP } from 'node:net';
 import path from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { wishLoopTunable } from '../config.ts';
 import type { Config } from '../config.ts';
 import type { WishContract } from './bridge.ts';
@@ -221,7 +222,7 @@ export class WishEvaluator {
 
   async evaluate(input: EvaluationInput): Promise<Evaluation> {
     const config = this.config;
-    const timeout = AbortSignal.timeout(bounded(config?.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000));
+    const timeout = AbortSignal.timeout(bounded(config?.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 60000));
     let phase: SentinelErrorCode = 'invalid_config';
     try {
       const endpoint = completionEndpoint(config?.ds_base_url);
@@ -229,21 +230,26 @@ export class WishEvaluator {
       if (!endpoint || (effort !== 'disabled' && effort !== 'low' && effort !== 'medium' && effort !== 'high')) {
         return unavailable('invalid_config');
       }
-      const reasoning = effort === 'disabled' ? { thinking: { type: 'disabled' } } : { reasoning_effort: effort };
+      const disabled = { thinking: { type: 'disabled' } };
       const maxTokens = bounded(config?.ds_max_tokens, effort === 'disabled' ? DEFAULT_WISH_LOOP.dsMaxTokensDisabled : DEFAULT_WISH_LOOP.dsMaxTokensReasoning, 1, 8192);
+      const original = { ...(effort === 'disabled' ? disabled : { reasoning_effort: effort }), max_tokens: maxTokens };
+      const fallbackTokens = effort !== 'disabled' ? Math.max(maxTokens, DEFAULT_WISH_LOOP.dsMaxTokensDisabled) :
+        Math.min(Math.max(maxTokens * 2, 1024), 2048);
+      const fallback = effort !== 'disabled' || maxTokens < 2048 ? { ...disabled, max_tokens: fallbackTokens } : undefined;
       const instruction = readPrompt(this.home, 'dsSentinel') + (input.terminal ?
         '\nThis Controller turn is complete. Choose AUDIT or WAKE_WISH from the goal, acceptance, final reply and observed work.' : '');
-      const body = (packet: string) => JSON.stringify({
+      const body = (packet: string, options: typeof original) => JSON.stringify({
         model: config?.ds_model ?? DEFAULT_DEEPSEEK_MODEL,
-        ...reasoning, max_tokens: maxTokens, response_format: { type: 'json_object' },
+        ...options, response_format: { type: 'json_object' },
         messages: [{ role: 'system', content: instruction }, { role: 'user', content: packet }],
       });
-      const packet = inlineAndSpill(input, body, bounded(config?.max_packet_bytes, evaluationPacketBytes, 4096, 65536));
+      const maxBytes = bounded(config?.max_packet_bytes, evaluationPacketBytes, 4096, 65536);
+      const pack = (options: typeof original) => inlineAndSpill(input, (value) => body(value, options), maxBytes);
+      const packet = pack(original);
       const rawKey = this.key();
       const key = typeof rawKey === 'string' ? rawKey.trim() : '';
       if (!/^[A-Za-z0-9._~+/-]+=*$/.test(key)) return unavailable('keyless');
-      const requestBody = body(packet);
-      const request = async (): Promise<Evaluation> => {
+      const request = async (requestBody: string): Promise<Evaluation | { incomplete: true; length: boolean }> => {
         timeout.throwIfAborted();
         phase = 'connection_failed';
         const response = await this.fetcher(endpoint, {
@@ -255,6 +261,7 @@ export class WishEvaluator {
         if (!response.ok) {
           const family = Math.floor(response.status / 100);
           const code = family === 4 ? 'http_4xx' : family === 5 ? 'http_5xx' : 'unknown';
+          if (family === 5) void response.body?.cancel().catch(() => {});
           return unavailable(code, 'http_' + family + 'xx');
         }
         phase = 'invalid_json';
@@ -266,8 +273,11 @@ export class WishEvaluator {
           try { payload = JSON.parse(responseBody); } catch (error) { throw jsonFailure(error); }
           if (!responseObject(payload)) throw new ResponseFormatError('Expected a JSON response envelope');
           const choice = Array.isArray(payload.choices) ? payload.choices[0] : undefined;
-          if (choice?.finish_reason !== 'stop' || typeof choice.message?.content !== 'string') return unavailable('incomplete_stop');
-          const value = parseResponseObject(choice.message.content);
+          const content = choice?.message?.content;
+          if (choice?.finish_reason !== 'stop' || typeof content !== 'string' || !content.trim()) {
+            return { incomplete: true, length: choice?.finish_reason === 'length' };
+          }
+          const value = parseResponseObject(content);
           const assessment = assessmentOf(value, config);
           if (JSON.stringify(value).includes(key) || JSON.stringify(assessment).includes(key)) return unavailable('credential_leak', 'invalid_json');
           return { assessment };
@@ -277,16 +287,40 @@ export class WishEvaluator {
           return unavailable('invalid_json', 'invalid_json', message);
         }
       };
-      const withFormatRetries = async () => {
-        const retries = wishLoopTunable(config, 'ds_format_retries');
-        for (let attempt = 0; ; attempt++) {
-          const result = await request();
-          if ('assessment' in result || result.code !== 'invalid_json' || attempt >= retries) return result;
+      const withRetries = async () => {
+        let formatRetries = wishLoopTunable(config, 'ds_format_retries');
+        let retriedHttp = false;
+        let retriedIncomplete = false;
+        let requestBody = body(packet, original);
+        for (;;) {
+          const result = await request(requestBody);
+          if ('incomplete' in result) {
+            if (!fallback || retriedIncomplete || (effort === 'disabled' && !result.length)) return unavailable('incomplete_stop');
+            retriedIncomplete = true;
+            const fallbackBody = body(packet, fallback);
+            requestBody = Buffer.byteLength(fallbackBody) <= maxBytes ? fallbackBody : body(pack(fallback), fallback);
+          } else if ('assessment' in result) {
+            return result;
+          } else if (result.code === 'http_5xx' && !retriedHttp) {
+            retriedHttp = true;
+            await pause(200, undefined, { signal: timeout });
+          } else if (result.code === 'invalid_json' && formatRetries > 0) {
+            formatRetries--;
+          } else {
+            return result;
+          }
         }
       };
-      return await Promise.race([withFormatRetries(), new Promise<never>((_, reject) => {
-        timeout.addEventListener('abort', () => reject(timeout.reason), { once: true });
-      })]);
+      let onAbort: () => void;
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(timeout.reason);
+        timeout.addEventListener('abort', onAbort, { once: true });
+      });
+      try {
+        return await Promise.race([withRetries(), aborted]);
+      } finally {
+        timeout.removeEventListener('abort', onAbort!);
+      }
     } catch (error) {
       if (error instanceof EvaluationPacketOverflow) {
         return { unavailable: 'packet_too_large', error: error.message, sentinel_error: true, code: 'packet_too_large', message: error.message };

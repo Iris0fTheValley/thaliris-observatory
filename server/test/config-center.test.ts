@@ -42,7 +42,7 @@ test('HTTP config protects every section, validates before touching bytes, prese
     const section = (key: string, values: unknown) => call('/api/config/section/' + key, 'PUT', values);
     const initial = fs.readdirSync(rt.home);
     for (const [key, body] of [['provider', { apiKey: 'fixture-secret', ds_reasoning_effort: 'surprise' }],
-      ['provider', { ds_base_url: 'https://127.0.0.1/' }], ['loop', { max_packet_bytes: 4095 }],
+      ['provider', { ds_base_url: 'https://127.0.0.1/' }], ['provider', { ds_timeout_ms: 60001 }], ['loop', { max_packet_bytes: 4095 }],
       ['loop', { ds_format_retries: -1 }], ['loop', { ds_format_retries: 2 }], ['loop', { status_cooldown_ms: -1 }],
       ['loop', { idle_wait_softlock_ms: -1 }], ['loop', { idle_wait_softlock_ms: 2_147_483_648 }],
       ['loop', { ds_memento_max_items: 0 }], ['loop', { summary_field_max_chars: 0 }], ['loop', { frontend_wish_clients: ['unknown'] }],
@@ -50,7 +50,7 @@ test('HTTP config protects every section, validates before touching bytes, prese
       ['environment', {}], ['harnessRoles', { claude: {} }]] as const) assert.equal((await section(key, body)).status, 400);
     assert.deepEqual(fs.readdirSync(rt.home), initial);
     assert.deepEqual(fs.readFileSync(rt.configPath), before);
-    const result = await section('provider', { apiKey: 'fixture-secret', ds_model: 'new-model', ds_timeout_ms: 2500 });
+    const result = await section('provider', { apiKey: 'fixture-secret', ds_model: 'new-model', ds_timeout_ms: 60000 });
     assert.equal(result.status, 200);
     const saved = await result.json() as any;
     assert.deepEqual(fs.readFileSync(saved.backups[0]), before);
@@ -95,6 +95,7 @@ test('HTTP config protects every section, validates before touching bytes, prese
     assert.equal(snapshot.provider.apiKey.source, 'file');
     assert.ok(!JSON.stringify(snapshot).includes('fixture-secret'));
     assert.equal(snapshot.provider.ds_model, 'new-model');
+    assert.equal(snapshot.provider.ds_timeout_ms, 60000);
     assert.equal(snapshot.loop.loop_enabled, true);
     for (const [key, value] of Object.entries(tunables)) {
       assert.deepEqual(snapshot.loop[key], value);
@@ -207,13 +208,18 @@ test('provider probes use saved defaults or candidate keys, sidecar stays on loo
   const service = center(async (url, init) => { calls.push({ url: String(url), init }); return new Response('ignored', { status }); });
   service.save('provider', { apiKey: 'stored-fixture', ds_model: 'test-model' });
   const config = fs.readFileSync(rt.configPath), secrets = fs.readFileSync(path.join(rt.home, 'wish-secrets.json')), entries = fs.readdirSync(rt.home);
+  const makeTimeout = AbortSignal.timeout;
+  const timeouts = t.mock.method(AbortSignal, 'timeout', (ms: number) => makeTimeout(ms));
   assert.equal((await service.probeProvider({})).ok, true);
   assert.equal(new Headers(calls[0].init?.headers).get('Authorization'), 'Bearer stored-fixture');
   status = 403;
-  const failed = await service.probeProvider({ apiKey: 'candidate-fixture' });
+  const failed = await service.probeProvider({ apiKey: 'candidate-fixture', ds_timeout_ms: 60000 });
   assert.ok('status' in failed); assert.equal(failed.status, 403); assert.ok(!JSON.stringify(failed).includes('fixture'));
   assert.equal(calls[1].init?.redirect, 'error');
+  assert.deepEqual(timeouts.mock.calls.map(call => call.arguments), [[5000], [60000]]);
+  assert.equal(calls[1].init?.signal, timeouts.mock.calls[1].result);
   assert.equal(new Headers(calls[1].init?.headers).get('Authorization'), 'Bearer candidate-fixture');
+  await assert.rejects(service.probeProvider({ ds_timeout_ms: 60001 }), /ds_timeout_ms/);
   await assert.rejects(service.probeProvider({ ds_base_url: 'https://metadata.internal' }));
   delete process.env.WISH_RELAY_ANTIGRAVITY_URL;
   const sidecar = await service.probeSidecar();

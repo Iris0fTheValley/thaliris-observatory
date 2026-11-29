@@ -962,6 +962,39 @@ for (const [result, change, reply, expected] of [
   });
 }
 
+test('native context rollover starts the new session with idle Sentinel state', async () => {
+  const x = world(sentinelFault('incomplete_stop'));
+  try {
+    x.w.rt.config.handoff_enabled = true;
+    x.w.rt.config.handoff_context_ratio = 0.75;
+    await x.bindExisting();
+    const run = await x.send();
+    finish(x.controller, run);
+    await until(() => x.delivered[0], Boolean, 'source terminal checkpoint reported its Sentinel fault');
+    const previous = await x.status();
+    assert.equal(previous.loop.sentinel.last_code, 'incomplete_stop');
+    assert.equal(previous.loop.sentinel.consecutive_errors, 1);
+    x.controller.event(run.thread_id, run.turn_id, 'thread/tokenUsage/updated', {
+      tokenUsage: { last: { totalTokens: 80 }, modelContextWindow: 100 },
+    });
+    const fresh = await until(() => x.status(), state => state.thread_id !== run.thread_id && state.status === 'running', 'native continuity turn');
+    const start = x.controller.calls.find(call => call.method === 'turn/start' && call.params.threadId === fresh.thread_id);
+    assert.equal(JSON.parse(start!.params.input[0].text).continuity.prior.session_id, run.thread_id);
+    assert.deepEqual(fresh.loop.sentinel, { status: 'idle', consecutive_errors: 0 });
+    const retired = x.bridge.retiredBindings.find(binding => binding.threadId === run.thread_id);
+    assert.deepEqual(retired?.loop?.sentinel, previous.loop.sentinel);
+    assert.deepEqual(x.bridge.relayBinding(x.a).loop?.baseline, retired?.loop?.baseline);
+
+    x.output.next = async () => sentinelFault('connection_failed');
+    finish(x.controller, fresh);
+    const followup = await x.send('Verify the next authorized criterion');
+    assert.equal(followup.thread_id, fresh.thread_id);
+    finish(x.controller, followup);
+    const observed = await until(() => x.status(), state => state.loop.sentinel.last_code === 'connection_failed', 'fresh Sentinel observation');
+    assert.equal(observed.loop.sentinel.consecutive_errors, 1);
+  } finally { x.cleanup(); }
+});
+
 test('nonterminal sentinel errors preserve the outcome and alert on a streak or first packet overflow', async () => {
   const x = world(sentinelFault('connection_failed'));
   try {
@@ -1518,6 +1551,130 @@ const evaluatorReply = (assessment: object) => Response.json({
   choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(assessment) } }],
 });
 const evaluatorSentinel = { action: 'CONTINUE_SILENT', reason: 'Progress is on track.' };
+
+test('DS evaluator applies the 60000 ms timeout and brief reasoning prompt', async t => {
+  const makeTimeout = AbortSignal.timeout;
+  const timeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => makeTimeout(ms));
+  const evaluator = new WishEvaluator({ ds_timeout_ms: 60000 }, async (_endpoint, init) => {
+    assert.equal(init?.signal, timeout.mock.calls[0].result);
+    const { messages } = JSON.parse(String(init?.body));
+    assert.ok(messages[0].content.split('\n').includes('Keep internal reasoning brief and output only the single compact JSON object.'));
+    return evaluatorReply(evaluatorSentinel);
+  }, () => 'mock-key');
+  assert.deepEqual(await evaluator.evaluate(evaluatorInput), { assessment: evaluatorSentinel });
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[60000]]);
+});
+
+function incompleteReply(finishReason: string, content?: unknown) {
+  return Response.json({ choices: [{ finish_reason: finishReason, message: { content } }] });
+}
+
+test('DS incomplete recovery uses one shared signal and one eligible fallback', async () => {
+  for (const [effort, tokens, finishReason, content, fallbackTokens] of [
+    ['low', 120, 'stop', '\n\t ', 384],
+    ['medium', 2048, 'content_filter', JSON.stringify(evaluatorSentinel), 2048],
+    ['high', 800, 'stop', null, 800],
+    ['disabled', 384, 'length', undefined, 1024],
+    ['disabled', 600, 'length', undefined, 1200],
+    ['disabled', 1800, 'length', undefined, 2048],
+    ['disabled', 2048, 'length', undefined, undefined],
+    ['disabled', 384, 'stop', '', undefined],
+    ['disabled', 384, 'stop', 1, undefined],
+    ['disabled', 384, 'content_filter', '', undefined],
+  ] as const) {
+    const calls: RequestInit[] = [];
+    const evaluator = new WishEvaluator({ ds_reasoning_effort: effort, ds_max_tokens: tokens }, async (_endpoint, init) => {
+      calls.push(init!);
+      return calls.length === 1 ? incompleteReply(finishReason, content) : evaluatorReply(evaluatorSentinel);
+    }, () => 'mock-key');
+    const result = await evaluator.evaluate(evaluatorInput);
+    const [original, fallback] = calls.map(call => JSON.parse(String(call.body)));
+    assert.equal(original.max_tokens, tokens);
+    if (effort === 'disabled') assert.deepEqual(original.thinking, { type: 'disabled' });
+    else assert.equal(original.reasoning_effort, effort);
+    if (fallbackTokens === undefined) {
+      assert.equal(calls.length, 1);
+      assert.deepEqual(result, sentinelFault('incomplete_stop'));
+    } else {
+      assert.equal(calls.length, 2);
+      assert.equal(calls[0].signal, calls[1].signal);
+      assert.equal(fallback.max_tokens, fallbackTokens);
+      assert.deepEqual(fallback.thinking, { type: 'disabled' });
+      assert.equal('reasoning_effort' in fallback, false);
+      assert.deepEqual(fallback.messages, original.messages);
+      assert.deepEqual(result, { assessment: evaluatorSentinel });
+    }
+  }
+});
+
+test('DS incomplete fallback preserves response classification and the byte cap', async () => {
+  const input = { ...evaluatorInput, messages: ['x'.repeat(5000)] };
+  let maxPacketBytes = 0;
+  const measure = new WishEvaluator({ ds_max_tokens: 999 }, async (_endpoint, init) => {
+    maxPacketBytes = Buffer.byteLength(String(init?.body));
+    return evaluatorReply(evaluatorSentinel);
+  }, () => 'mock-key');
+  assert.deepEqual(await measure.evaluate(input), { assessment: evaluatorSentinel });
+  for (const [response, expected] of [
+    [() => incompleteReply('length'), sentinelFault('incomplete_stop')],
+    [() => new Response('Diagnostic fixture', { status: 403 }), sentinelFault('http_4xx')],
+  ] as const) {
+    const bodies: string[] = [];
+    const evaluator = new WishEvaluator({ ds_max_tokens: 999, max_packet_bytes: maxPacketBytes }, async (_endpoint, init) => {
+      bodies.push(String(init?.body));
+      return bodies.length === 1 ? incompleteReply('length') : response();
+    }, () => 'mock-key');
+    assert.deepEqual(await evaluator.evaluate(input), expected);
+    assert.equal(bodies.length, 2);
+    assert.equal(Buffer.byteLength(bodies[0]), maxPacketBytes);
+    assert.ok(bodies.every(body => Buffer.byteLength(body) <= maxPacketBytes));
+    const [original, fallback] = bodies.map(body => JSON.parse(body));
+    const [originalPacket, fallbackPacket] = [original, fallback].map(body => JSON.parse(body.messages[1].content));
+    assert.deepEqual(fallbackPacket.acceptance, originalPacket.acceptance);
+    assert.equal(fallbackPacket.goal, originalPacket.goal);
+    assert.equal(fallback.max_tokens, 1998);
+  }
+});
+
+test('DS retries HTTP 5xx once across request variants and respects abort during backoff', async () => {
+  for (const [responses, expected] of [
+    [[503, 200], { assessment: evaluatorSentinel }],
+    [[503, 502], sentinelFault('http_5xx')],
+    [[503, 'format', 'length', 502], sentinelFault('http_5xx')],
+    [[503, 'format', 'length', 'format'], sentinelFault('invalid_json')],
+  ] as const) {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const times: number[] = [];
+    let canceled = 0;
+    const evaluator = new WishEvaluator({}, async (_endpoint, init) => {
+      const response = responses[signals.length];
+      signals.push(init?.signal);
+      times.push(performance.now());
+      if (response === 200) return evaluatorReply(evaluatorSentinel);
+      if (response === 'format') return new Response('[]');
+      if (response === 'length') return incompleteReply('length');
+      assert.ok(response, 'no requests past the retry ceilings');
+      return new Response(new ReadableStream({ cancel() { canceled++; } }), { status: response });
+    }, () => 'mock-key');
+    const result = await evaluator.evaluate(evaluatorInput);
+    assert.deepEqual(result, 'code' in expected && expected.code === 'invalid_json' ? { ...expected, message: 'Expected a JSON response envelope' } : expected);
+    assert.equal(signals.length, responses.length);
+    assert.ok(signals.every(signal => signal === signals[0]));
+    assert.ok(times[1] - times[0] >= 150);
+    assert.equal(canceled, responses.filter(response => response === 503 || response === 502).length);
+  }
+
+  const signals: (AbortSignal | null | undefined)[] = [];
+  let canceled = false;
+  const evaluator = new WishEvaluator({ ds_timeout_ms: 50 }, async (_endpoint, init) => {
+    signals.push(init?.signal);
+    return new Response(new ReadableStream({ cancel() { canceled = true; } }), { status: 503 });
+  }, () => 'mock-key');
+  assert.deepEqual(await evaluator.evaluate(evaluatorInput), sentinelFault('timeout'));
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0]?.aborted, true);
+  assert.equal(canceled, true);
+});
 
 test('DS provider base preserves its HTTPS path and refuses ambiguous or local authorities', async () => {
   const cases = [

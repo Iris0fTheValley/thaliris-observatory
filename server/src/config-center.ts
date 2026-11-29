@@ -57,7 +57,7 @@ function validProvider(input: unknown): asserts input is Fields {
       case 'ds_model': shortText(v, k); break;
       case 'ds_reasoning_effort': if (!['disabled', 'low', 'medium', 'high'].includes(String(v)) || typeof v !== 'string') invalid(k); break;
       case 'ds_max_tokens': int(v, 1, 8192, k); break;
-      case 'ds_timeout_ms': int(v, 1, 30000, k); break;
+      case 'ds_timeout_ms': int(v, 1, 60000, k); break;
       case 'apiKey': if (typeof v !== 'string' || (v !== '' && (v.length > 4096 || !/^[A-Za-z0-9._~+/-]+=*$/.test(v)))) invalid(k); break;
       case 'clearApiKey': bool(v, k); break;
     }
@@ -281,7 +281,7 @@ export class ConfigCenter {
     try {
       const endpoint = completionEndpoint(candidate.ds_base_url);
       if (!endpoint) return { ok: false, model, latencyMs: elapsed(), error: 'invalid_endpoint' };
-      const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(bounded(candidate.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 30000)),
+      const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(bounded(candidate.ds_timeout_ms, DEFAULT_WISH_LOOP.dsTimeoutMs, 1, 60000)),
         headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, max_tokens: 1, ...(candidate.ds_reasoning_effort === 'disabled' ? { thinking: { type: 'disabled' } } : { reasoning_effort: candidate.ds_reasoning_effort }),
           messages: [{ role: 'user', content: 'ping' }] }) });
