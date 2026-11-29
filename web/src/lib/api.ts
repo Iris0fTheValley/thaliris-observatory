@@ -1,6 +1,7 @@
 // Thin API client. Types come from the shared contract; never fork them here.
 import { QueryClient, skipToken, useQuery } from '@tanstack/react-query';
 import type {
+  BackendPluginInfo,
   ContextComposition,
   FlowGraph,
   Harness,
@@ -28,6 +29,12 @@ import type {
   TimelineEvent,
   ToolsResponse,
   UsagePoint,
+  WorkbenchCommandInput,
+  WorkbenchCommandResult,
+  WorkbenchMention,
+  WorkbenchTurnInput,
+  WorkbenchTurnResult,
+  WorkbenchUpload,
 } from '../../../shared/api.ts';
 import { fallbackHosts } from './control-types.ts';
 import type {
@@ -252,6 +259,35 @@ const historyKey = (target: WishTarget | null) => ['relayHistory', target?.works
 export const useWorkbench = () => useQuery({
   queryKey: workbenchKey, queryFn: ({ signal }) => authGet<Workbench>('/api/wish/workbench', signal), refetchInterval: 15_000,
 });
+export const usePlugins = () => useQuery({
+  queryKey: ['plugins'], queryFn: ({ signal }) => get<{ plugins: BackendPluginInfo[] }>('/api/plugins', signal),
+  select: data => data.plugins,
+});
+export async function uploadWorkbenchFile(file: File, signal?: AbortSignal) {
+  const body = new FormData();
+  body.append('file', file);
+  return handle<WorkbenchUpload>(await fetch('/api/workbench/uploads', {
+    method: 'POST', signal, body, headers: { Accept: 'application/json', 'X-Observatory-Token': token() },
+  }));
+}
+export async function fetchWorkbenchMentions(workspace: string, q: string, signal?: AbortSignal) {
+  const result = await get<{ mentions: WorkbenchMention[] }>(`/api/workbench/mentions${qs({ workspace, q })}`, signal);
+  return result.mentions;
+}
+export async function sendWorkbenchTurn(input: WorkbenchTurnInput) {
+  try {
+    return await post<WorkbenchTurnResult>('/api/workbench/turn', input);
+  } finally {
+    void refresh(workbenchKey, ['relayHistory'], ['runs']);
+  }
+}
+export async function runWorkbenchCommand(input: WorkbenchCommandInput) {
+  try {
+    return await post<WorkbenchCommandResult>('/api/workbench/command', input);
+  } finally {
+    void refresh(workbenchKey);
+  }
+}
 export const useConfigCenter = () => useQuery({
   queryKey: configKey, queryFn: ({ signal }) => authGet<ConfigCenterData>('/api/config', signal),
 });
