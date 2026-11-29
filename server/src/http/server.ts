@@ -398,8 +398,10 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
     }
     if (m === 'GET' && p === '/api/overview') {
       const overview = Q.overview(indexer, q.get('range') ?? '24h', runs.list().slice(0, 20));
+      const address = server.address();
       return json(res, 200, { ...overview, system: systemStatus(indexer, wish, overview, probeSidecar(), {
         ok: !closePromise, startedAt, uptimeSec: Math.floor(process.uptime()), pid: process.pid,
+        ...(address && typeof address === 'object' && { port: address.port }),
         managedByElectron, canRestart: !restartQueued && !closePromise && restartAvailable(),
       }) });
     }

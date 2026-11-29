@@ -99,6 +99,7 @@ test('api: GET endpoints answer with contract shapes', async () => {
   assert.equal(health.name, 'thaliris-observatory');
   assert.equal(health.indexing.phase, 'ready');
   const ov = JSON.parse((await req('GET', '/api/overview?range=3650d')).body);
+  assert.equal(ov.system.backend.port, port);
   assert.ok(ov.totals.claude.requests >= 3 && ov.totals.codex.requests >= 4);
   assert.ok(Array.isArray(ov.quota) && ov.quota.some((q: any) => q.harness === 'codex' && q.label === '5h'));
   const ss = JSON.parse((await req('GET', '/api/sessions?harness=codex')).body);

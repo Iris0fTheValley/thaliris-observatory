@@ -433,7 +433,7 @@ export interface OverviewSidecarStatus {
 }
 
 export interface OverviewSystemStatus {
-  backend: { ok: boolean; startedAt: string; uptimeSec: number; pid: number; managedByElectron: boolean; canRestart: boolean };
+  backend: { ok: boolean; startedAt: string; uptimeSec: number; pid: number; managedByElectron: boolean; canRestart: boolean; port?: number };
   sidecar: OverviewSidecarStatus;
   harnesses: Record<Harness, { installed: boolean; running: boolean | null; liveSessions: number; ok: boolean;
     quotaStatus: 'ok' | 'rate_limited' | 'unknown'; note?: string }>;

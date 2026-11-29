@@ -31,7 +31,7 @@ function Preferences() {
     <div className="cc-body cc-prefs">
       <Field label="界面主题"><select value={theme} onChange={e => prefs.set({ theme: e.target.value as Theme })}>
         <option value="system">跟随系统</option><option value="dark">深色</option><option value="light">浅色</option></select></Field>
-      <Toggle label="主台侧栏默认折叠" value={sidebarCollapsed} change={v => prefs.set({ sidebarCollapsed: v })} />
+      <Toggle label="收起工作台项目列表" value={sidebarCollapsed} change={v => prefs.set({ sidebarCollapsed: v })} />
     </div>
   </section>;
 }

@@ -41,7 +41,7 @@ export function SessionDetailView({ harness, id }: { harness: Harness; id: strin
           )}
         </>
       }
-      title={s ? <Sens>{sessionName(s)}</Sens> : id.slice(0, 12)}
+      title={s ? <Sens title={s.title}>{sessionName(s)}</Sens> : id.slice(0, 12)}
       actions={s && <StatusChip s={s.status} source={s.statusSource} />}
     >
       {head.error && isNotFound(head.error) && !d && <SessionPending harness={harness} id={id} />}
@@ -841,4 +841,3 @@ function ChildrenTab({ d }: { d: SessionDetail }) {
     </div>
   );
 }
-

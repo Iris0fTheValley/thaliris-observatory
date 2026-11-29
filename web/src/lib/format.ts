@@ -102,8 +102,27 @@ export function baseName(p: string | undefined): string {
   return parts[parts.length - 1] || p;
 }
 
+export function readableTitle(raw?: string, fallback = ''): string {
+  const source = raw?.trim();
+  if (!source) return fallback;
+  if (!source.startsWith('{')) return source.split(/\r?\n/, 1)[0].trim() || fallback;
+  try {
+    const packet = JSON.parse(source);
+    const goal = [packet?.goal, packet?.contract?.goal, packet?.continuity?.goal, packet?.message]
+      .find(value => typeof value === 'string' && value.trim());
+    return typeof goal === 'string' ? goal.trim().split(/\r?\n/, 1)[0].trim() : fallback;
+  } catch {
+    // A lean index title can end inside the goal string or its last escape.
+    const goal = /"(?:goal|message)"\s*:\s*"((?:[^"\\\x00-\x1f]|\\["\\/bfnrt]|\\u[\da-fA-F]{4})*)("|\\(?:u[\da-fA-F]{0,3})?$|$)/.exec(source);
+    if (!goal) return fallback;
+    const decoded: string = JSON.parse('"' + goal[1] + '"');
+    if (goal[2] === '"') return readableTitle(decoded, fallback);
+    return decoded.split(/\r?\n/, 1)[0].trim() || fallback;
+  }
+}
+
 export function sessionName(s: Pick<SessionSummary, 'title' | 'agentNickname' | 'agentRole' | 'id'>): string {
-  return s.title?.trim() || s.agentNickname || (s.agentRole ? normRole(s.agentRole) : '') || s.id.slice(0, 8);
+  return readableTitle(s.title, s.agentNickname || (s.agentRole ? normRole(s.agentRole) : '') || s.id.slice(0, 8));
 }
 
 /** thaliris-focused-implementer / thaliris:focused-implementer / …-astra-medium → focused-implementer */

@@ -56,12 +56,12 @@ export function RestartProvider({ children }: { children: ReactNode }) {
   return <RestartContext.Provider value={{ phase, open, cancel, confirm }}>{children}</RestartContext.Provider>;
 }
 
-export function RestartButton({ mobile }: { mobile?: boolean }) {
+export function RestartButton() {
   const restart = useContext(RestartContext);
   if (!restart) return null;
   const busy = restart.phase === 'restarting';
   const label = busy ? '正在重启…' : '重启服务';
-  return <button type="button" className={`btn ghost sm wb-restart-button${mobile ? ' wb-restart-mobile' : ''}`}
+  return <button type="button" className="btn ghost sm wb-restart-button"
     onClick={restart.open} disabled={busy} aria-label={label} aria-expanded={restart.phase === 'confirm'}
     aria-controls={restart.phase === 'confirm' ? 'restart-confirm' : undefined} title="重启 Observatory 本地后端服务">
     <IconRestart /><span>{label}</span>

@@ -1,0 +1,103 @@
+.app-shell { display: grid; grid-template-rows: 48px minmax(0, 1fr); height: 100%; }
+.app-topbar {
+  position: relative;
+  z-index: 30;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-inline: 16px;
+  background: var(--surface-chrome);
+  border-bottom: 1px solid var(--line);
+}
+.app-brand, .app-primary, .app-controls { display: flex; align-items: center; gap: 5px; }
+.app-brand { gap: 8px; flex: none; white-space: nowrap; font-weight: 650; color: var(--ink); }
+.app-brand:hover { text-decoration: none; }
+.app-brand .brand-mark { width: 27px; height: 27px; flex: none; }
+.app-primary { gap: 2px; flex: none; }
+.app-primary a, .app-diagnostics > button, .app-diagnostic-links a, .app-jump {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-2);
+  white-space: nowrap;
+  cursor: pointer;
+  text-decoration: none;
+}
+.app-primary a:hover, .app-diagnostics > button:hover, .app-diagnostic-links a:hover, .app-jump:hover, .app-status:hover {
+  background: var(--hover);
+  color: var(--ink);
+  text-decoration: none;
+}
+.app-primary a.on, .app-diagnostics > .on, .app-diagnostic-links a.on { background: var(--accent-wash); color: var(--accent-ink); }
+.app-topbar svg:not(.brand-mark) { width: 15px; height: 15px; flex: none; }
+.app-topbar .app-diagnostics > button svg:last-child { width: 11px; height: 11px; }
+.app-diagnostics { position: relative; flex: none; }
+.app-diagnostic-links {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: max-content;
+  max-width: 85vw;
+  padding: 7px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--surface-work);
+  box-shadow: var(--shadow);
+  z-index: 2;
+}
+.app-diagnostic-links section + section { border-top: 1px solid var(--line); margin-top: 5px; padding-top: 5px; }
+.app-diagnostic-links h2 { padding: 5px 9px; font-size: 11px; font-weight: 500; color: var(--ink-3); }
+.app-controls { margin-left: auto; justify-content: flex-end; min-width: 0; }
+.app-controls > button { flex: none; }
+.app-jump { height: 29px; border: 1px solid var(--line-2); }
+.app-jump kbd { color: var(--ink-3); border: 0; background: transparent; }
+.app-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 20px;
+  border: 1px solid var(--line-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+}
+.app-status.has-issues { background: var(--warn-wash); color: var(--warn-ink); }
+.app-status.has-issues:hover { color: var(--warn-ink); }
+.app-status-copy { display: flex; min-width: 0; gap: 4px; white-space: nowrap; }
+.app-status-detail { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.app-status-detail::before { content: '· '; }
+.app-status .sdot { width: 6px; height: 6px; flex: none; }
+.app-controls .btn { white-space: nowrap; }
+.route-header.topbar { height: auto; min-height: 43px; position: static; padding-block: 6px; backdrop-filter: none; }
+.route-header .crumbs > a { max-width: 35vw; white-space: nowrap; }
+.app-context-return { flex: none; border-inline-end: 1px solid var(--line-2); padding-inline-end: 12px; }
+@media (max-width: 1090px) {
+  .app-brand > span { display: none; }
+  .app-topbar { gap: 8px; padding-inline: 11px; }
+  .app-primary a svg { display: none; }
+  .app-primary a, .app-diagnostics > button { padding-inline: 7px; }
+  .app-status.has-issues .app-status-copy > :first-child { display: none; }
+  .app-status.has-issues .app-status-detail::before { content: none; }
+}
+@media (max-width: 765px) {
+  .app-primary a { padding-inline: 6px; }
+  .app-jump span, .app-jump kbd, .app-theme span, .app-controls .wb-restart-button span { display: none; }
+}
+@media (max-width: 520px) {
+  .app-topbar { gap: 4px; padding-inline: 6px; }
+  .app-primary a svg { display: block; }
+  .app-primary a span, .app-diagnostics > button span, .app-status-copy { display: none; }
+  .app-controls { gap: 3px; }
+  .app-jump, .app-controls .btn { padding-inline: 5px; }
+  .app-diagnostics > button { padding-inline: 4px; gap: 3px; }
+  .app-status { padding-inline: 5px; }
+  .app-diagnostic-links { left: auto; right: -45px; }
+}

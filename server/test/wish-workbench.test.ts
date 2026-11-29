@@ -75,12 +75,14 @@ test('workbench attention tracks current blocks and fresh audits, and clears res
   const kinds = () => wishWorkbench(wish).attention.map(a => a.type).sort();
   assert.deepEqual(kinds(), ['audit_failed', 'authentication', 'circuit_open', 'waiting_approval', 'waiting_input']);
   assert.equal(wishWorkbench(wish).bindings[0].latestAudit?.verdict, 'FAIL');
+  assert.equal(wishWorkbench(wish).bindings[0].latestAudit?.status, 'fresh');
   runs.nativeEvent(auditRun, { kind: 'other' }, { status: 'exited' });
   runs.nativeEvent(runId, { kind: 'other' }, { status: 'running' });
-  b.audits[0].auditSnapshot!.result!.status = 'stale';
+  b.turnId = 'next-turn';
   b.loop = {};
-  b.humanBlock.type = 'desktop_trust';
+  b.humanBlock = { type: 'desktop_trust', turnId: b.turnId };
   assert.deepEqual(kinds(), ['desktop_trust']);
+  assert.equal(wishWorkbench(wish).bindings[0].latestAudit?.status, 'stale');
   b.turnId = 'new-turn';
   assert.deepEqual(kinds(), []);
   b.contract = { goal: 'measure', autonomy: '', acceptance: [], context_pointers: [] };
@@ -94,6 +96,33 @@ test('workbench attention tracks current blocks and fresh audits, and clears res
   assert.deepEqual(kinds(), ['stalled']);
   observe('3', 'npm test');
   assert.deepEqual(kinds(), []);
+});
+
+test('workbench projects prepared, in-flight, and retired threads by logical workspace and session', t => {
+  const { b, wish } = fixture(t);
+  const retiredAt = '2026-11-01T10:00:00Z';
+  const replacementReason = 'initial thread ended';
+  wish.retiredBindings.push({ ...b, threadId: 'retired', retiredAt, retirement_kind: 'new-session', replacement_reason: replacementReason });
+  wish.retiredBindings.push({ ...b, threadId: 'different-session', session: 'other', retiredAt });
+  b.handoffBoundary = { scheduled: 'audit_pass', milestone: true };
+  wish.pendingNewSessions.binding = { workspace: b.workspace, session: b.session, projectId: 'test', replacementReason, automaticHandoff: false };
+  const view = () => wishWorkbench(wish).bindings.find(row => row.session === b.session)!;
+  assert.deepEqual(view().retiredThreads, [{ threadId: 'retired', retiredAt, retirementKind: 'new-session', replacementReason }]);
+  assert.deepEqual(view().handoff, { scheduled: true, milestone: true });
+  assert.deepEqual(view().pendingNewSession, { prepared: true, replacementReason, automaticHandoff: false });
+  assert.equal(view().pendingSession, null);
+  wish.pendingBindings.binding = { ...b, threadId: 'replacement', runId: undefined };
+  assert.deepEqual(view().pendingSession, { threadId: 'replacement', runId: null, status: 'idle' });
+  wish.bindings.binding = { ...wish.pendingBindings.binding, handoffBoundary: undefined, priorArchiveId: 'archive' };
+  delete wish.pendingNewSessions.binding;
+  delete wish.pendingBindings.binding;
+  assert.equal(view().threadId, 'replacement');
+  assert.equal(view().pendingNewSession, null);
+  assert.deepEqual(view().handoff, { scheduled: false, priorArchiveId: 'archive' });
+  wish.pendingNewSessions.first = { workspace: b.workspace, session: 'first', projectId: 'test' };
+  const first = wishWorkbench(wish).bindings.find(row => row.session === 'first');
+  assert.equal(first?.threadId, '');
+  assert.deepEqual(first?.pendingNewSession, { prepared: true });
 });
 
 test('registration failures surface before a binding exists and clear after registration', t => {

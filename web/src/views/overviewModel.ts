@@ -1,14 +1,14 @@
 import type { Harness, Overview, OverviewSystemStatus, QuotaWindow, Workbench, WorkbenchAttention } from '../lib/api.ts';
 import { ago, baseName, pct } from '../lib/format.ts';
-import { workspaceKey } from '../components/workbenchModel.ts';
+import { activeRun, auditStatus, copy, running, workbenchIssues } from '../lib/statusModel.ts';
+import type { Status } from '../lib/statusModel.ts';
+import { workspaceKey } from '../lib/workspaceKey.ts';
 
 type Loop = OverviewSystemStatus['loop'];
 export type OverviewAlert = Omit<WorkbenchAttention, 'type'> & { type: WorkbenchAttention['type'] | 'sentinel_error' };
-export type Status = { label: string; dot: 'live' | 'idle' | 'ended' | 'err' | 'unknown'; note?: string };
 
 export const harnesses = ['codex', 'antigravity', 'claude'] as const;
 export const names: Record<Harness, string> = { codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude' };
-const running = (status?: string) => status === 'running' || status === 'starting';
 
 export function liveRows(overview: Overview | undefined) {
   const sessions = new Map<string, { id: string; harness: Harness; title?: string; project: string; model?: string;
@@ -25,8 +25,9 @@ export function liveRows(overview: Overview | undefined) {
     if (!running(r.status)) continue;
     const key = r.sessionId ? `${r.harness}:${r.sessionId}` : `run:${r.id}`;
     if (sessions.has(key)) continue;
+    counts[r.harness]++;
     const source = r.id.startsWith('native-') ? 'Native' : 'Headless';
-    sessions.set(key, { id: r.sessionId ?? r.id, harness: r.harness, project: r.cwd, model: r.model,
+    sessions.set(key, { id: r.sessionId ?? r.id, harness: r.harness, project: r.cwd, model: r.model, title: r.prompt,
       ...(!indexed.has(key) && { runId: r.id }), at: r.startedAt, source: `${source} ${r.status === 'starting' ? '启动中' : '运行中'}` });
   }
   return { counts, total: Object.values(counts).reduce((sum, count) => sum + count, 0),
@@ -34,8 +35,8 @@ export function liveRows(overview: Overview | undefined) {
 }
 
 export function overviewAlerts(workbench: Workbench | undefined, loop: Loop | undefined): OverviewAlert[] {
-  const alerts: OverviewAlert[] = (workbench?.attention ?? []).filter(a =>
-    ['relay_failed', 'circuit_open', 'waiting_input', 'waiting_approval', 'sentinel_error'].includes(a.type));
+  const { failures, intervention } = workbenchIssues(workbench);
+  const alerts: OverviewAlert[] = [...failures, ...intervention];
   for (const b of workbench?.bindings ?? []) {
     if (b.loop.sentinel?.status !== 'sentinel_error' ||
         alerts.some(a => a.type === 'sentinel_error' && a.threadId === b.threadId)) continue;
@@ -55,13 +56,13 @@ export function sentinelStatus(s: Loop['sentinel'] | undefined, now: number): St
     case 'idle': return { label: '待命', dot: 'ended', note: '尚无本轮哨兵评估' };
     case 'sentinel_error': return { label: '哨兵异常', dot: 'err', note: `错误码：${s.last_code ?? '未知'} · 连续 ${s.consecutive_errors} 次` };
     case 'keyless': return { label: '未配置密钥', dot: 'idle', note: '请前往配置中心填写 DeepSeek Key' };
-    default: return { label: '未知', dot: 'unknown' };
+    default: return { label: copy.unknown, dot: 'unknown' };
   }
 }
 
 export function loopStatus(loop: Loop | undefined, workbench: Workbench | undefined): Status {
   const enabled = loop?.enabled ?? workbench?.bindings[0]?.loop.enabled;
-  if (enabled === undefined) return { label: '未知', dot: 'unknown' };
+  if (enabled === undefined) return { label: copy.unknown, dot: 'unknown' };
   if (!enabled) return { label: '循环已关闭', dot: 'ended' };
   const circuit = workbench?.bindings.find(b => b.loop.circuit_open)?.loop.circuit_open;
   const attention = workbench?.attention.find(a => a.type === 'circuit_open');
@@ -81,38 +82,41 @@ const stageLabels: Record<string, string> = {
   active: '执行中', running: '执行中', starting: '执行中', executing: '执行中',
   readonly_review: '只读审查中', read_only_review: '只读审查中',
   approved_pending_resume: '已过审待续接', waiting_input: '等待输入', waiting_approval: '等待批准',
+  done: '已完成', completed: '已完成', rework: '待返工',
 };
 export function taskStage(overview: Overview | undefined, workbench: Workbench | undefined) {
   const loop = overview?.system?.loop;
   const tasks = overview?.thaliris.filter(t => t.status === 'ACTIVE') ?? [];
   const live = overview?.live.filter(s => s.status === 'live') ?? [];
-  const active = (status?: string) => running(status) || status === 'waiting_input' || status === 'waiting_approval';
   const byBinding = (b: { workspace: string; session: string }) => loop?.bindings.find(row =>
     row.session === b.session && workspaceKey(row.workspace) === workspaceKey(b.workspace));
-  const binding = workbench?.bindings.find(b => active(b.status))
+  const binding = workbench?.bindings.find(b => activeRun(b.status))
     ?? workbench?.bindings.find(b => live.some(s => s.harness === 'codex' && s.id === b.threadId))
     ?? workbench?.bindings.find(b => tasks.some(t => t.controllerSessionId === b.threadId))
     ?? workbench?.bindings.find(b => b.latestAudit?.status === 'fresh' && b.latestAudit.verdict === 'PASS' && b.release?.state === 'unsubscribed');
-  const row = binding ? byBinding(binding) : loop?.bindings.find(b => active(b.status));
+  const row = binding ? byBinding(binding) : loop?.bindings.find(b => activeRun(b.status));
   const task = binding ? tasks.find(t => t.controllerSessionId === binding.threadId)
     : !row ? tasks.find(t => (t.activity?.liveSessions ?? 0) > 0 || live.some(s => s.thalirisTaskId === t.id)) : undefined;
   const ws = binding?.workspace ?? row?.workspace ?? task?.workspace;
-  if (!binding && !row && !task) return { label: overview && workbench ? '无进行中任务' : '未知' };
+  if (!binding && !row && !task) return { label: overview && workbench ? '无进行中任务' : copy.unknown };
 
-  const verdict = row?.lastAuditVerdict ?? binding?.latestAudit?.verdict;
+  const latestAudit = binding?.latestAudit;
+  const audit = auditStatus(latestAudit);
   const status = binding?.status ?? row?.status;
   const stage = row?.taskStage || task?.milestone;
   const normStage = stage?.toLowerCase().replaceAll('-', '_');
   const mapped = normStage && stageLabels[normStage];
-  const label = mapped || stage || (status === 'waiting_input' || status === 'waiting_approval' ? stageLabels[status]
-    : !active(status) && binding?.latestAudit?.status === 'fresh' && verdict === 'PASS' ? '已过审待续接' : '执行中');
-  return { label, note: [ws && baseName(ws), verdict ? `审查 ${verdict}` : '待审查'].filter(Boolean).join(' · ') };
+  const settledAudit = !activeRun(status) && latestAudit?.status === 'fresh' ? latestAudit.verdict : undefined;
+  const label = settledAudit === 'FAIL' ? stageLabels.rework : mapped || stage
+    || (status === 'waiting_input' || status === 'waiting_approval' ? stageLabels[status]
+      : settledAudit === 'PASS' ? stageLabels.approved_pending_resume : stageLabels.executing);
+  return { label, note: [ws && baseName(ws), binding && [audit.label, audit.note].filter(Boolean).join(' · ')].filter(Boolean).join(' · '),
+    href: task ? '/thaliris/' + encodeURIComponent(task.id) : undefined };
 }
 
 export function nativeQuota(windows: QuotaWindow[], harness: Harness, now: number) {
   const current = windows.filter(w => w.harness === harness && !w.stale && w.usedPercent.provenance === 'native'
     && w.usedPercent.value != null && Number.isFinite(w.usedPercent.value) && (!w.resetsAt || Date.parse(w.resetsAt) > now));
   const w = current.sort((a, b) => (b.observedAt ?? '').localeCompare(a.observedAt ?? '') || a.windowMinutes - b.windowMinutes)[0];
-  return w ? `${w.label} ${pct(w.usedPercent.value)}` : '额度未知';
+  return w ? `${w.label} ${pct(w.usedPercent.value)}` : copy.quotaUnknown;
 }
-

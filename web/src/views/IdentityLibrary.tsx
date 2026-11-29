@@ -7,6 +7,7 @@ import { Empty, ErrorBox, Loading, Seg, Sens } from '../components/ui.tsx';
 import { amendIdentity, draftIdentity, useIdentities, useIdentityDetail, useIdentityModels } from '../lib/api.ts';
 import type { IdentityDetail, IdentityDraftInput, IdentityDraftSelection, IdentityProvider, IdentityState } from '../lib/api.ts';
 import { baseName } from '../lib/format.ts';
+import { returnContext, withReturnContext } from '../lib/returnContext.ts';
 
 const statusLabels: Record<IdentityState, string> = {
   ABSENT: '未建立', CURRENT: '当前', DRIFTED: '存在漂移', INVALID: '需核对',
@@ -277,6 +278,8 @@ export function IdentityLibrary() {
   const [, navigate] = useLocation();
   const search = useSearch();
   const workspace = new URLSearchParams(search).get('workspace') ?? '';
+  const back = returnContext('/identities', search);
+  const projectHref = (path: string) => back ? withReturnContext(href(path), back.origin) : href(path);
   const [manual, setManual] = useState('');
   const [added, setAdded] = useState<string[]>([]);
   const projects = new Map([
@@ -284,7 +287,8 @@ export function IdentityLibrary() {
     ...(catalog.data?.unavailable ?? []),
   ].map(project => [project.workspace, project]));
   const paths = [...new Set([...projects.keys(), ...added, ...(workspace ? [workspace] : [])])];
-  return <Shell title="身份库">
+  return <Shell title={workspace ? <Sens title={workspace}>{baseName(workspace)}</Sens> : '身份库'}
+    crumbs={workspace && <><Link href="/identities">身份库</Link><span>/</span></>}>
     <div className="identity-grid">
       <aside className="card identity-directory">
         <div className="card-head"><h3>项目</h3></div>
@@ -293,7 +297,7 @@ export function IdentityLibrary() {
           const target = manual.trim();
           if (!target) return;
           setAdded(previous => [...new Set([...previous, target])]);
-          navigate(href(target));
+          navigate(projectHref(target));
           setManual('');
         }}>
           <input aria-label="项目绝对路径" placeholder="项目绝对路径" value={manual} onChange={event => setManual(event.target.value)} />
@@ -304,7 +308,7 @@ export function IdentityLibrary() {
         <nav className="identity-projects" aria-label="身份库项目">
           {paths.map(value => {
             const entry = projects.get(value);
-            return <Link key={value} href={href(value)} aria-current={workspace === value ? 'page' : undefined}>
+            return <Link key={value} href={projectHref(value)} aria-current={workspace === value ? 'page' : undefined}>
               <span><Sens>{entry?.name ?? baseName(value)}</Sens></span>
               <small>{entry && ('state' in entry ? statusLabels[entry.state] : '状态暂不可用')}</small>
               <code><Sens title={value}>{value}</Sens></code>
@@ -313,7 +317,7 @@ export function IdentityLibrary() {
         </nav>
       </aside>
       {workspace ? <WorkspaceIdentity key={workspace} workspace={workspace} />
-        : <section className="card"><Empty title="选择一个项目或添加项目路径" /></section>}
+        : <section className="card identity-empty"><Empty title="选择一个项目或添加项目路径" /></section>}
     </div>
   </Shell>;
 }

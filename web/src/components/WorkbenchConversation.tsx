@@ -4,11 +4,11 @@ import type { BackendPluginInfo, RelayEntry, RelayKind, TimelineEvent, Workbench
   WorkbenchMention, WorkbenchSessionInput } from '../lib/api.ts';
 import { fetchWorkbenchMentions, runWorkbenchCommand, sendWorkbenchTurn, uploadWorkbenchFile,
   useColdSummary, usePlugins, useWorkbenchTimeline } from '../lib/api.ts';
-import { dateTime } from '../lib/format.ts';
+import { baseName, dateTime } from '../lib/format.ts';
+import { withReturnContext } from '../lib/returnContext.ts';
 import { usePrefs } from '../lib/store.ts';
 import { ErrorBox, HarnessTag, Sens } from './ui.tsx';
 import { IconBrain, IconSend, IconTerminal, IconX } from './icons.tsx';
-import { workspaceKey } from './workbenchModel.ts';
 import type { FocusRow } from './workbenchModel.ts';
 
 const delivery = { accepted: '已送达', completed: '已完成', blocked: '阻塞', unknown: '未知', failed: '失败', sending: '发送中…' };
@@ -157,14 +157,11 @@ interface Draft {
   pluginId?: string;
   model?: string;
   effort?: string;
-  prepared?: { selection: string; sessionId: string };
-  previousTurn?: { selection: string; sessionId: string };
 }
 // Async replies always update the draft that began the operation.
 const emptyDraft: Draft = { text: '', pointers: [], attachments: [], receipts: [], sending: false };
 const drafts = new Map<string, Draft>();
 const draftListeners = new Set<() => void>();
-const completedRollovers = new Set<string>();
 let nextAttachment = 0;
 let nextReceipt = 0;
 function subscribeDraft(fn: () => void) {
@@ -178,13 +175,9 @@ function updateDraft(key: string, patch: Partial<Draft>) {
   drafts.set(key, { ...readDraft(key), ...patch });
   draftListeners.forEach(fn => fn());
 }
-const rolloverKey = (workspace: string, id: string) => JSON.stringify([workspaceKey(workspace), id]);
-export function useWorkbenchRollover(workspace: string, id: string) {
-  return useSyncExternalStore(subscribeDraft, () => completedRollovers.has(rolloverKey(workspace, id)));
-}
-
 function TurnReceipts({ row, messages, history }: {row: FocusRow; messages: Chat[]; history?: RelayEntry[]}) {
-  const receipts = useSyncExternalStore(subscribeDraft, () => readDraft(row.key).receipts);
+  const receipts = useSyncExternalStore(subscribeDraft, () => readDraft(row.contextKey).receipts);
+  if (row.historical) return null;
   const copies = new Set<string>();
   return receipts.map(receipt => {
     const relaySent = receipt.turnId && history?.some(entry => entry.sender === 'user' &&
@@ -248,8 +241,9 @@ function editedPointers(text: string, next: string, pointers: Pointer[]) {
   });
 }
 
-export function Composer({ contextKey, target, nativeId, driver, initialMode, disabledReason, onSent }: {
-  contextKey: string; target: Target | null; nativeId: string; driver: string; initialMode: Mode; disabledReason?: string; onSent: () => void;
+export function Composer({ contextKey, target, driver, initialMode, bound, handoffLabel, disabledReason, onSent }: {
+  contextKey: string; target: Target | null; driver: string; initialMode: Mode; bound: boolean; handoffLabel?: string;
+  disabledReason?: string; onSent: () => void;
 }) {
   const state = useSyncExternalStore(subscribeDraft, () => readDraft(contextKey));
   const { text: draft, attachments, sending, error, notice } = state;
@@ -281,7 +275,6 @@ export function Composer({ contextKey, target, nativeId, driver, initialMode, di
   const effort = (selectedPlugin && state.effort && efforts.includes(state.effort) ? state.effort : undefined)
     ?? (model?.defaultEffort && efforts.includes(model.defaultEffort) ? model.defaultEffort : '');
   const selection = plugin && { mode, pluginId: plugin.id, model: model?.id, reasoningEffort: effort || undefined };
-  const selectionKey = selection && JSON.stringify([mode, selection.pluginId]);
   const baseReason = disabledReason ?? (!target ? '当前会话没有可用的工作区' : undefined);
   const pluginReason = plugin ? undefined : plugins.isError ? '无法读取后端插件' :
     plugins.isPending ? '正在读取后端插件…' : '当前模式没有可用的后端插件';
@@ -366,20 +359,19 @@ export function Composer({ contextKey, target, nativeId, driver, initialMode, di
     if (current.sending || !target || baseReason) return;
     if (command === 'identity') {
       updateDraft(contextKey, { text: '', pointers: [], error: undefined, notice: undefined });
-      navigate('/identities?workspace=' + encodeURIComponent(target.workspace));
+      navigate(withReturnContext('/identities?workspace=' + encodeURIComponent(target.workspace), 'workbench'));
       return;
     }
-    if (!selection || !selectionKey || (!command && ((!message && !current.attachments.length) ||
+    if (!selection || (!command && ((!message && !current.attachments.length) ||
       current.attachments.some(item => item.state !== 'ready')))) return;
     const sentAt = new Date().toISOString();
     updateDraft(contextKey, { sending: true, error: undefined, notice: undefined });
     try {
       if (command) {
         const receipt = await runWorkbenchCommand({ ...target, ...selection, command });
-        const sessionId = current.previousTurn?.selection === selectionKey ? current.previousTurn.sessionId : nativeId;
         updateDraft(contextKey, { text: '', pointers: [],
-          ...(receipt.outcome === 'prepared' && receipt.archiveId && { prepared: { selection: selectionKey, sessionId } }),
-          notice: command === 'compact' ? '已发送上下文压缩请求' : '已触发有状态安全换代' });
+          notice: receipt.outcome === 'prepared' ? '已准备新线程，下条消息将开启新线程' :
+            command === 'compact' ? '已发送上下文压缩请求' : '已提交线程换代请求' });
         return;
       }
       const attachmentNames = current.attachments.map(item => item.name);
@@ -389,17 +381,12 @@ export function Composer({ contextKey, target, nativeId, driver, initialMode, di
       if (['failed', 'blocked', 'unknown', 'stopped'].includes(receipt.status)) {
         throw new Error(receipt.result || receipt.status);
       }
-      const prepared = current.prepared;
-      const replacement = prepared?.selection === selectionKey && receipt.sessionId !== prepared.sessionId ? receipt.sessionId : null;
-      if (replacement) completedRollovers.add(rolloverKey(target.workspace, replacement));
       updateDraft(contextKey, { text: '', pointers: [], attachments: [],
         receipts: [...current.receipts, {
           key: ++nextReceipt, sentAt, receivedAt: new Date().toISOString(), text: message, attachmentNames,
           backend: plugin.label, driver: plugin.driver, sessionId: receipt.sessionId, turnId: receipt.turnId,
           status: receipt.status === 'completed' ? 'completed' : 'accepted', result: receipt.result,
-        }],
-        ...(replacement && { prepared: undefined }),
-        ...(receipt.sessionId && { previousTurn: { selection: selectionKey, sessionId: receipt.sessionId } }) });
+        }] });
       onSent();
     } catch (e) {
       updateDraft(contextKey, { error: e instanceof Error ? e.message : '操作失败' });
@@ -428,6 +415,7 @@ export function Composer({ contextKey, target, nativeId, driver, initialMode, di
   const popup = showSuggestions && (suggestions.length > 0 || (mention && !!workspace));
   const submitReason = exactCommand === 'identity' ? baseReason : exactCommand ? (baseReason ?? pluginReason) : turnReason;
   const inputDisabled = sending || !!baseReason;
+  const boundController = bound && mode === 'wish' && plugin?.driver === 'codex';
 
   return <form className={'wb-composer' + (dragging ? ' wb-drop-active' : '')}
     onSubmit={e => { e.preventDefault(); void submit(exactCommand); }}
@@ -438,6 +426,12 @@ export function Composer({ contextKey, target, nativeId, driver, initialMode, di
       if (!e.dataTransfer.types.includes('Files')) return;
       e.preventDefault(); dragDepth.current = 0; setDragging(false); addAttachments(Array.from(e.dataTransfer.files));
     }}>
+    <div className="wb-send-target"><span>实际发送目标</span>
+      {baseReason || !target ? <strong>{baseReason}</strong> : plugin ?
+        <strong title={target.workspace}>{plugin.label} · <Sens>{baseName(target.workspace)}{bound && ` / ${target.session}`}</Sens>
+          {' · '}{boundController ? handoffLabel ?? '绑定会话' : '由所选后端建立或续接会话'}</strong> :
+        <strong>{pluginReason}</strong>}
+    </div>
     <div className="wb-composer-input">
       {popup && <div className="wb-composer-popup">
         {suggestions.length > 0 ? <div id={listId} role="listbox" aria-label={mention ? '引用候选' : '命令候选'}>
@@ -525,7 +519,7 @@ export function Composer({ contextKey, target, nativeId, driver, initialMode, di
       </select>
       <input ref={picker} type="file" multiple hidden onChange={e => { addAttachments(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ''; }} />
       <button type="button" className="btn sm" disabled={inputDisabled} onClick={() => picker.current?.click()}>添加附件</button>
-      <span className="wb-compose-reason" role="status">{submitReason}</span>
+      <span className="wb-compose-reason" role="status">{submitReason !== baseReason ? submitReason : null}</span>
       <button type="submit" className="btn primary" disabled={!!submitReason || sending || (!draft.trim() && !attachments.length)} title={submitReason}><IconSend />{sending ? '发送中…' : '发送介入'}</button>
     </div>
     {notice && <div className="wb-notice" role="status">{notice}</div>}

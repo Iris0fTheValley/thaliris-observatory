@@ -1,92 +1,116 @@
-import type { Harness, SessionRow, SessionStatus, Workbench, WorkbenchAttention, WorkbenchBinding } from '../lib/api.ts';
-import { sessionName } from '../lib/format.ts';
+import type { Harness, SessionRow, Workbench, WorkbenchAttention, WorkbenchBinding } from '../lib/api.ts';
+import { readableTitle, sessionName } from '../lib/format.ts';
+import { executionTone, workbenchIssues } from '../lib/statusModel.ts';
+import type { Tone } from '../lib/statusModel.ts';
+import { workspaceKey } from '../lib/workspaceKey.ts';
 
-export type Host = Harness | 'antigravity';
-export type DisplayStatus = SessionStatus | 'err';
-export const statusLabels: Record<DisplayStatus, string> = { live: '运行中', idle: '空闲', ended: '已结束', unknown: '未知', err: '异常' };
-export const attentionLabels = {
-  circuit_open: '闭环熔断', waiting_approval: '等待批准', waiting_input: '等待输入', audit_failed: '审计未通过',
-  relay_failed: '唤醒投递失败', stalled: '疑似卡死', desktop_trust: '等待桌面信任', authentication: '需要重新认证',
-};
-export const activeRun = (status?: string) => ['running', 'starting', 'waiting_input', 'waiting_approval'].includes(status ?? '');
-export const workspaceKey = (value: string) => {
-  const normal = value.replaceAll('\\', '/').replace(/\/+$/, '');
-  return /^[a-z]:|^\/\//i.test(normal) ? normal.toLowerCase() : normal;
-};
+export type Host = Harness;
+export type RailMode = 'prioritized' | 'all' | 'bound';
 
 export interface FocusRow {
   key: string;
+  contextKey: string;
   host: Host;
   id: string;
   title: string;
   workspace: string;
-  status: DisplayStatus;
+  status: Tone;
   updated?: string;
   native?: SessionRow;
   binding?: WorkbenchBinding;
   controller?: boolean;
   activePeer?: boolean;
+  historical?: boolean;
   alerts: WorkbenchAttention[];
   runId?: string | null;
 }
 
-function runState(raw?: string): DisplayStatus {
-  if (raw === 'starting' || raw === 'running') return 'live';
-  if (raw === 'failed' || raw === 'waiting_approval' || raw === 'waiting_input') return 'err';
-  if (raw === 'exited' || raw === 'stopped') return 'ended';
-  return raw === 'idle' ? 'idle' : 'unknown';
-}
+const nativeKey = (host: Host, id: string) => `native:${host}:${id}`;
+export const workKey = (item: { workspace: string; session: string }) => `work:${workspaceKey(item.workspace)}:${item.session}`;
 
 export function collectRows(native: SessionRow[], wb?: Workbench): FocusRow[] {
   const rows = new Map<string, FocusRow>();
-  const indexed = new Map(native.map(s => [`${s.harness}:${s.id}`, s]));
+  const indexed = new Map(native.map(s => [nativeKey(s.harness, s.id), s]));
   for (const s of native) {
-    const key = `${s.harness}:${s.id}`;
-    rows.set(key, { key, host: s.harness, id: s.id, workspace: s.project, title: sessionName(s), updated: s.lastActivityAt, status: s.status, native: s, alerts: [] });
+    const key = nativeKey(s.harness, s.id);
+    rows.set(key, { key, contextKey: key, host: s.harness, id: s.id, workspace: s.project, title: sessionName(s),
+      updated: s.lastActivityAt, status: s.status, native: s, alerts: [] });
   }
+
   const bindings = new Map<string, WorkbenchBinding>();
-  const targetKey = (t: {workspace: string; session: string}) => JSON.stringify([workspaceKey(t.workspace), t.session]);
-  function boundRow(b: WorkbenchBinding, host: Host, id: string, controller: boolean, timestamp?: string, activePeer = false) {
-    const indexKey = host + ':' + id;
+  const { failures, intervention } = workbenchIssues(wb);
+  const attention = [...failures, ...intervention];
+  function boundRow(b: WorkbenchBinding, host: Host, id: string, kind: 'controller' | 'peer' | 'history', timestamp?: string) {
+    const contextKey = workKey(b);
+    const indexKey = nativeKey(host, id);
     const s = indexed.get(indexKey);
-    // A session may be a peer for more than one Wish binding. Its actions must keep that binding's address.
-    const key = JSON.stringify([targetKey(b), host, id]);
+    const controller = kind === 'controller';
+    const key = controller ? contextKey : `${kind}:${contextKey}:${host}:${id}`;
     rows.delete(indexKey);
-    const alerts = (wb?.attention ?? []).filter(a => targetKey(a) === targetKey(b) && (a.threadId === id || (controller && !a.threadId)));
+    const alerts = attention.filter(a => workKey(a) === contextKey && (controller || a.threadId === id));
     const updated = [s?.lastActivityAt, timestamp].filter((t): t is string => !!t).sort().at(-1);
-    const status = controller ? runState(b.status) : s?.status ?? 'unknown';
-    rows.set(key, { key, host, id, workspace: b.workspace, title: s ? sessionName(s) : controller ? b.session : id, updated,
-      native: s, binding: b, controller, activePeer, status: alerts.length ? 'err' : status, alerts, runId: controller ? b.runId : undefined });
+    const status = controller ? executionTone(b.status) : s?.status ?? (kind === 'history' ? 'ended' : 'unknown');
+    const title = controller ? readableTitle(s?.title, b.session || id.slice(0, 8))
+      : s ? sessionName(s) : id.slice(0, 8);
+    rows.set(key, { key, contextKey, host, id, workspace: b.workspace, title,
+      updated, native: s, binding: b, controller, activePeer: kind === 'peer', historical: kind === 'history',
+      status, alerts, runId: controller ? b.runId : undefined });
   }
+
   for (const b of wb?.bindings ?? []) {
-    bindings.set(targetKey(b), b);
+    const contextKey = workKey(b);
+    bindings.set(contextKey, b);
     const peer = b.active_wish_peer;
-    boundRow(b, 'codex', b.threadId, true, b.recentMessages.at(-1)?.ts ?? b.last_dispatcher?.dispatched_at, peer?.session_id === b.threadId && peer.kind === 'codex-desktop');
-    if (peer && peer.kind !== 'dsh' && peer.kind !== 'antigravity') {
-      const host = peer.kind === 'claude-code' ? 'claude' : 'codex';
-      if (host !== 'codex' || peer.session_id !== b.threadId) boundRow(b, host, peer.session_id, false, peer.updated_at, true);
+    boundRow(b, 'codex', b.threadId, 'controller', b.recentMessages.at(-1)?.ts ?? b.last_dispatcher?.dispatched_at);
+    for (const t of b.retiredThreads ?? []) boundRow(b, 'codex', t.threadId, 'history', t.retiredAt);
+    if (peer && (peer.kind === 'claude-code' || peer.kind === 'codex-desktop') && peer.session_id !== b.threadId) {
+      boundRow(b, peer.kind === 'claude-code' ? 'claude' : 'codex', peer.session_id, 'peer', peer.updated_at);
     }
   }
   for (const s of wb?.antigravitySessions ?? []) {
-    const binding = bindings.get(targetKey(s));
-    if (binding) boundRow(binding, 'antigravity', s.session_id, false, s.updated_at, s.active);
+    const binding = bindings.get(workKey(s));
+    if (binding) boundRow(binding, 'antigravity', s.session_id, s.active ? 'peer' : 'history', s.updated_at);
     else {
-      const key = JSON.stringify([targetKey(s), 'antigravity', s.session_id]);
-      rows.set(key, { key, host: 'antigravity', id: s.session_id, workspace: s.workspace, title: s.session_id, updated: s.updated_at, status: 'unknown', alerts: [] });
+      const key = nativeKey('antigravity', s.session_id);
+      if (!rows.has(key)) rows.set(key, { key, contextKey: key, host: 'antigravity', id: s.session_id, workspace: s.workspace,
+        title: s.session_id.slice(0, 8), updated: s.updated_at, status: 'unknown', alerts: [] });
     }
   }
-  // Registration failures have no thread yet. Audits and pending replacements can identify other threads.
-  for (const a of wb?.attention ?? []) {
-    if ([...rows.values()].some(r => r.alerts.includes(a))) continue;
+  for (const a of attention) {
+    const contextKey = workKey(a);
+    if (bindings.has(contextKey)) continue;
     const id = a.threadId ?? '';
-    const key = JSON.stringify(['attention', targetKey(a), id]);
+    const key = id ? nativeKey('codex', id) : contextKey;
     const previous = rows.get(key);
     if (previous) { previous.alerts.push(a); continue; }
-    const s = indexed.get('codex:' + id);
-    if (s) rows.delete('codex:' + id);
-    rows.set(key, { key, host: 'codex', id, title: s ? sessionName(s) : a.session, workspace: a.workspace, native: s, status: 'err', updated: s?.lastActivityAt,
-      alerts: [a], runId: a.runId });
+    rows.set(key, { key, contextKey: key, host: 'codex', id, title: a.session, workspace: a.workspace,
+      status: 'unknown', alerts: [a], runId: a.runId });
   }
-  return [...rows.values()].sort((a, b) => Number(!!b.binding) - Number(!!a.binding) || Number(b.controller ?? false) - Number(a.controller ?? false)
-    || Number(b.status === 'live') - Number(a.status === 'live') || (b.updated ?? '').localeCompare(a.updated ?? ''));
+  return [...rows.values()].sort((a, b) => Number(!!b.controller) - Number(!!a.controller)
+    || Number(!!b.activePeer) - Number(!!a.activePeer) || Number(!!a.historical) - Number(!!b.historical)
+    || Number(b.status === 'live') - Number(a.status === 'live') || Number(!!b.alerts.length) - Number(!!a.alerts.length)
+    || Number(!!a.native?.parentId) - Number(!!b.native?.parentId) || (b.updated ?? '').localeCompare(a.updated ?? ''));
+}
+
+export const isTemporary = (key: string) => /(?:^|\/)(?:wish-e2e-[^/]*|test-[^/]*|temp|tmp)(?:\/|$)/i.test(key);
+const recentDays = 7 * 24 * 60 * 60 * 1000;
+export function projectGroups(rows: FocusRow[], filter: string, mode: RailMode, now: number) {
+  const query = filter.trim().toLowerCase();
+  const grouped = new Map<string, { key: string; items: FocusRow[]; rank: number }>();
+  for (const row of rows) {
+    const key = workspaceKey(row.workspace);
+    const group = grouped.get(key) ?? { key, items: [], rank: 0 };
+    grouped.set(key, group);
+    const recent = row.updated && Date.parse(row.updated) >= now - recentDays;
+    group.rank = Math.max(group.rank, row.controller || row.activePeer ? 4 : row.status === 'live' ? 3 : row.alerts.length ? 2 : recent ? 1 : 0);
+    if (mode === 'bound' && !query && !row.binding) continue;
+    if (query && ![row.title, row.native?.title, row.workspace, row.id, row.host, row.binding?.session].some(
+      value => value?.toLowerCase().includes(query))) continue;
+    group.items.push(row);
+  }
+  const visible = [...grouped.values()].filter(group => group.items.length).sort((a, b) => b.rank - a.rank);
+  return {
+    primary: visible.filter(group => group.rank && !isTemporary(group.key)),
+    history: visible.filter(group => !group.rank || isTemporary(group.key)),
+  };
 }

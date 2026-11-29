@@ -7,8 +7,10 @@ import { localKey } from './evaluator.ts';
 import { reworkCount, sentinelState } from './loop.ts';
 import type { ActiveWishPeer, DesktopVisibility, RelayEntry } from './relay.ts';
 import { contractKey } from './trajectory.ts';
+import { pathIdentity } from './workspace.ts';
 
 type Binding = WishBridge['bindings'][string];
+type Audit = Binding['audits'][number];
 type AttentionType = 'circuit_open' | 'waiting_approval' | 'waiting_input' | 'audit_failed' | 'stalled' | 'desktop_trust' | 'authentication' | 'relay_failed';
 type Attention = { type: AttentionType; reason?: string; eventId?: string; workspace: string; session: string; threadId: string; runId: string | null };
 type ModelMessage = { runId: string; ts: string; text: string };
@@ -90,6 +92,15 @@ function relayView(wish: WishBridge, b: Binding) {
   }
 }
 
+function auditFreshness(b: Binding, target?: Audit) {
+  const audit = target?.auditSnapshot;
+  const status = audit?.result?.status;
+  if (status !== 'fresh') return status;
+  if (!audit?.sourceTurn || !audit.sourceRun || !b.turnId || !b.runId || audit.sourceContract && !b.contract) return 'unknown';
+  return audit.sourceTurn !== b.turnId || audit.sourceRun !== b.runId ||
+    (audit.sourceContract && b.contract && audit.sourceContract !== contractKey(b.contract)) ? 'stale' : 'fresh';
+}
+
 function attentionFor(wish: WishBridge, b: Binding, history: RelayEntry[], clean: (text: string) => string) {
   const items = new Map<string, Attention>();
   const add = (type: AttentionType, target: { threadId: string; runId?: string } = b) => {
@@ -109,10 +120,7 @@ function attentionFor(wish: WishBridge, b: Binding, history: RelayEntry[], clean
   if (human && human.turnId === b.turnId && (human.type !== 'authentication' || !recovered)) add(human.type);
   if (wish.loop.enabled && b.runId && wish.runs.get(b.runId)?.status === 'running' && wish.loop.isStalled(b.loop, b.turnId)) add('stalled');
   const latest = b.audits.at(-1);
-  const audit = latest?.auditSnapshot;
-  if (latest && audit?.result?.verdict === 'FAIL' && audit.result.status === 'fresh' &&
-      audit.sourceTurn === b.turnId && audit.sourceRun === b.runId &&
-      (!audit.sourceContract || b.contract && audit.sourceContract === contractKey(b.contract))) add('audit_failed', latest);
+  if (latest?.auditSnapshot?.result?.verdict === 'FAIL' && auditFreshness(b, latest) === 'fresh') add('audit_failed', latest);
   const last = history.at(-1);
   if (last?.sender === 'relay' && last.final) {
     const reason = last.terminal_code ?? last.reason;
@@ -151,6 +159,7 @@ export function workbenchBinding(wish: WishBridge, b: Binding, clean = credentia
   const { messages, tools } = recentEvents(wish, b, clean, runs.get(b.threadId) ?? []);
   const audit = b.audits.findLast(target => target.auditSnapshot?.result);
   const result = audit?.auditSnapshot?.result;
+  const freshness = auditFreshness(b, audit);
   const dispatcher = b.last_dispatcher;
   const peer = relay.peer;
   const binding = {
@@ -165,8 +174,14 @@ export function workbenchBinding(wish: WishBridge, b: Binding, clean = credentia
       ...(dispatcher.session_source && { session_source: dispatcher.session_source }), ...(dispatcher.deduplicated && { deduplicated: true }) } : null,
     active_wish_peer: peer ? { kind: peer.kind, session_id: peer.session_id, workspace: peer.workspace,
       updated_at: peer.updated_at, desktop_visibility: peer.desktop_visibility } : null, relayAvailable: relay.available,
-    latestAudit: audit && result ? { threadId: audit.threadId, runId: audit.runId ?? null, status: result.status, verdict: result.verdict } : null,
+    latestAudit: audit && result && freshness
+      ? { threadId: audit.threadId, runId: audit.runId ?? null, status: freshness, verdict: result.verdict } : null,
     recentMessages: messages,
+    handoff: b.handoffBoundary || b.priorArchiveId ? {
+      scheduled: !!b.handoffBoundary?.scheduled,
+      ...(b.handoffBoundary?.milestone !== undefined && { milestone: b.handoffBoundary.milestone }),
+      ...(b.priorArchiveId && { priorArchiveId: b.priorArchiveId }),
+    } : null,
   };
   return { binding, attention, tools, antigravitySessions: antigravitySessions(b, relay.history, relay.peer) };
 }
@@ -174,13 +189,30 @@ export function workbenchBinding(wish: WishBridge, b: Binding, clean = credentia
 export function wishWorkbench(wish: WishBridge) {
   const clean = credentialFilter(wish.rt.home);
   const runs = threadRuns(wish);
-  const views = Object.entries(wish.bindings).map(([key, b]) => {
-    const view = workbenchBinding(wish, b, clean, runs);
+  const keys = new Set([...Object.keys(wish.bindings), ...Object.keys(wish.pendingNewSessions), ...Object.keys(wish.pendingBindings)]);
+  const views = [...keys].map(key => {
+    const intent = wish.pendingNewSessions[key];
     const pending = wish.pendingBindings[key];
+    const target = intent ?? pending;
+    const b = wish.bindings[key] ?? { workspace: target.workspace, session: target.session, threadId: '', receipts: [], audits: [], bindingReady: !!intent };
+    const view = workbenchBinding(wish, b, clean, runs);
     const pendingSession = pending ? { threadId: pending.threadId, runId: pending.runId ?? null,
       status: pending.runId ? wish.runs.get(pending.runId)?.status ?? 'unknown' : 'idle' } : null;
     if (pending) view.attention.push(...attentionFor(wish, pending, [], clean));
-    return { ...view, binding: { ...view.binding, pendingSession } };
+    const retiredThreads = wish.retiredBindings.filter(entry => entry.binding_key
+      ? entry.binding_key === key
+      : entry.session === b.session && pathIdentity(entry.workspace) === pathIdentity(b.workspace))
+      .map(entry => ({
+        threadId: entry.threadId, retiredAt: entry.retiredAt,
+        ...(entry.retirement_kind && { retirementKind: entry.retirement_kind }),
+        ...(entry.replacement_reason && { replacementReason: clean(entry.replacement_reason) }),
+      }));
+    const pendingNewSession = intent ? {
+      prepared: true as const,
+      ...(intent.automaticHandoff !== undefined && { automaticHandoff: intent.automaticHandoff }),
+      ...(intent.replacementReason && { replacementReason: clean(intent.replacementReason) }),
+    } : null;
+    return { ...view, binding: { ...view.binding, pendingSession, pendingNewSession, retiredThreads } };
   });
   return { bindings: views.map(view => view.binding), attention: [...views.flatMap(view => view.attention), ...wish.registrationBlocks()],
     antigravitySessions: views.flatMap(view => view.antigravitySessions) };

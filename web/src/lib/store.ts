@@ -2,6 +2,7 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { IndexProgress, MemoryUpdatedEvent, ServerEvent } from './api.ts';
 import { queryClient } from './api.ts';
+import type { ConnectionPhase } from './statusModel.ts';
 
 function createStore<T>(initial: T) {
   let state = initial;
@@ -65,11 +66,12 @@ export const usePrefs = () => useSyncExternalStore(prefs.subscribe, prefs.get);
 
 interface Live {
   connected: boolean;
+  connection: ConnectionPhase;
   lastEventAt?: number;
   progress?: IndexProgress;
   events: number;
 }
-export const live = createStore<Live>({ connected: false, events: 0 });
+export const live = createStore<Live>({ connected: false, connection: 'reconnecting', events: 0 });
 export const useLive = () => useSyncExternalStore(live.subscribe, live.get);
 const memoryNotices = createStore<{ items: MemoryUpdatedEvent[] }>({ items: [] });
 export const useMemoryNotices = () => useSyncExternalStore(memoryNotices.subscribe, memoryNotices.get).items;
@@ -124,9 +126,9 @@ export function connectEvents(): () => void {
   let closed = false;
   const open = () => {
     es = new EventSource('/api/events');
-    es.onopen = () => live.set({ connected: true });
+    es.onopen = () => live.set({ connected: true, connection: 'connected' });
     es.onerror = () => {
-      live.set({ connected: false });
+      live.set({ connected: false, connection: !navigator.onLine || !live.get().connected ? 'disconnected' : 'reconnecting' });
       es?.close();
       if (!closed) retry = window.setTimeout(open, 3000);
     };
@@ -138,7 +140,7 @@ export function connectEvents(): () => void {
         return;
       }
       const prevPhase = live.get().progress?.phase;
-      live.set((s) => ({ ...s, connected: true, lastEventAt: Date.now(), events: s.events + 1, progress: ev.type === 'index_progress' ? ev.progress : s.progress }));
+      live.set((s) => ({ ...s, connected: true, connection: 'connected', lastEventAt: Date.now(), events: s.events + 1, progress: ev.type === 'index_progress' ? ev.progress : s.progress }));
       switch (ev.type) {
         case 'identity_updated':
           invalidate(['identities']);

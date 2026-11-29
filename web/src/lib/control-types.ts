@@ -40,6 +40,9 @@ export type WorkbenchBinding = WishTarget & {
   latestAudit: { threadId: string; runId: string | null; status: 'fresh' | 'stale' | 'unknown'; verdict: 'PASS' | 'FAIL' | null } | null;
   recentMessages: { runId: string; ts: string; text: string }[];
   pendingSession: { threadId: string; runId: string | null; status: RunStatus | 'idle' } | null;
+  retiredThreads: { threadId: string; retiredAt: string; retirementKind?: string; replacementReason?: string }[];
+  pendingNewSession: { prepared: true; automaticHandoff?: boolean; replacementReason?: string } | null;
+  handoff: { scheduled: boolean; milestone?: boolean; priorArchiveId?: string } | null;
 };
 export type Workbench = { bindings: WorkbenchBinding[]; attention: WorkbenchAttention[]; antigravitySessions: AntigravitySession[] };
 export type ColdSummary = { available: true; doing: string; next_or_blocker: string }
