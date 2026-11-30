@@ -432,6 +432,20 @@ export interface OverviewSidecarStatus {
   error?: string;
 }
 
+export interface WishLoopPolicy {
+  compaction_limit: number;
+  max_wakes: number;
+  max_rework: number;
+  sentinel_error_threshold: number;
+  sentinel_immediate_codes: readonly string[];
+}
+
+type SentinelPolicy = Pick<WishLoopPolicy, 'sentinel_error_threshold' | 'sentinel_immediate_codes'>;
+
+export function sentinelFaultTripsCircuit(policy: SentinelPolicy, consecutiveErrors: number, code?: string | null) {
+  return consecutiveErrors >= policy.sentinel_error_threshold || !!code && policy.sentinel_immediate_codes?.includes(code) === true;
+}
+
 export interface OverviewSystemStatus {
   backend: { ok: boolean; startedAt: string; uptimeSec: number; pid: number; managedByElectron: boolean; canRestart: boolean; port?: number };
   sidecar: OverviewSidecarStatus;
@@ -439,15 +453,18 @@ export interface OverviewSystemStatus {
     quotaStatus: 'ok' | 'rate_limited' | 'unknown'; note?: string }>;
   loop: {
     enabled: boolean;
+    policy?: WishLoopPolicy;
     activeBindings: number;
     runningTurns: number;
     circuitOpenCount: number;
     sentinel: { status: 'idle' | 'healthy' | 'sentinel_error' | 'keyless'; last_code?: string;
-      last_reason?: string; last_at?: string; consecutive_errors: number; last_action?: string };
+      last_reason?: string; last_at?: string; consecutive_errors: number; last_action?: string; alerting?: boolean };
     bindings: { workspace: string; session: string; status: string; taskStage: string | null;
+      runId?: string | null; runError?: string | null; runErrorAt?: string | null;
       loopEnabled: boolean; circuitOpen: boolean; reworkCount: number; wakeCount: number;
+      circuitReason?: string | null; circuitDetail?: WorkbenchCircuitDetail | null;
       sentinelStatus: OverviewSystemStatus['loop']['sentinel']['status']; lastAuditVerdict: 'PASS' | 'FAIL' | null;
-      relayFailed?: boolean; relayError?: string }[];
+      relayFailed?: boolean; relayError?: string; relayErrorDetail?: string; relayEventId?: string; relayErrorAt?: string }[];
   };
 }
 
@@ -598,16 +615,89 @@ export interface WorkbenchTurnInput extends WorkbenchSessionInput {
   contextPointers?: string[];
 }
 export interface WorkbenchCommandInput extends Omit<WorkbenchSessionInput, 'mode' | 'pluginId'> {
-  command: 'new' | 'handoff' | 'compact';
+  command: 'new' | 'handoff' | 'compact' | 'cancel_new';
+  createOnly?: boolean;
   mode?: WorkbenchSessionInput['mode'];
   pluginId?: string;
 }
-export interface WorkbenchTurnResult { session: string; sessionId: string | null; runId?: string; turnId?: string; status: string; result?: string }
+export interface WorkbenchTurnResult {
+  session: string; sessionId: string | null; runId?: string; turnId?: string; status: string; result?: string;
+  firstTurnState?: 'acknowledged' | 'rejected' | 'unknown';
+}
 export interface WorkbenchCommandResult {
   session: string;
   sessionId: string | null;
   archiveId: string | null;
-  outcome: 'prepared' | 'compacting';
+  outcome: 'prepared' | 'compacting' | 'cancelled';
+}
+export type HandoffReason = 'idle' | 'context' | 'audit_pass' | 'new' | 'handoff' | 'compact' | 'backend_changed';
+export interface WorkbenchStagedHandoff extends Pick<WorkbenchSessionInput, 'workspace' | 'mode' | 'pluginId'> {
+  session: string;
+  pluginLabel: string;
+  sessionId: string | null;
+  archiveId: string | null;
+  reason: HandoffReason;
+  goal: string | null;
+  remainingCount: number;
+  contextPointerCount: number;
+  firstTurnState?: Exclude<WorkbenchTurnResult['firstTurnState'], 'acknowledged'>;
+  firstTurnError?: { code: string; nativeCategory?: string; detail: string; ts: string; runId?: string };
+}
+export interface WorkbenchHandoffArchive {
+  version: 1;
+  archive_id: string;
+  prior: { workspace: string; session: string; session_id: string; run_id: string | null; archive_id: string | null; transcript_path?: string };
+  reason: HandoffReason;
+  goal: string;
+  autonomy: string;
+  acceptance: { criterion: string; state: 'unknown' | 'in_progress' | 'reported' | 'verified' | 'failed'; evidence: string | null }[];
+  remaining_or_unknown: string[];
+  git_head: string | null;
+  changed_files: string[] | null;
+  changed_files_incomplete: boolean;
+  context_pointers: string[];
+  memento: { progress: string[]; tried_strategies: string[]; pitfalls: string[]; new_memory_entries: string[] | null };
+  transcriptAvailable: boolean;
+}
+export interface WorkbenchHandoffPolicy {
+  enabled: boolean;
+  contextRatio: number;
+  idleMs: number;
+  onAuditPass: boolean;
+  fallbackTokenBudget: number;
+  fallbackMessageLimit: number;
+}
+export interface WorkbenchCircuitDetail {
+  code: string;
+  summary: string;
+  reason: string;
+  triggered_at: string;
+  wake_event_id: string | null;
+  pointers: string[];
+  counters?: Record<string, number>;
+  limits?: Record<string, number>;
+}
+
+export interface WorkbenchAttention {
+  type: 'circuit_open' | 'sentinel_error' | 'waiting_approval' | 'waiting_input' | 'audit_failed' | 'stalled' |
+    'desktop_trust' | 'authentication' | 'relay_failed';
+  workspace: string;
+  session: string;
+  threadId: string | null;
+  runId: string | null;
+  reason?: string;
+  eventId?: string;
+  code?: string;
+  summary?: string;
+  detail?: string | null;
+  pointers?: string[];
+  ts?: string | null;
+}
+
+export interface WorkbenchContinuityIndex {
+  handoffPolicy: WorkbenchHandoffPolicy;
+  /** Includes retired threads whose logical binding is no longer present. */
+  retiredThreadIds: string[];
 }
 export interface IdentityModelOption {
   id: string;

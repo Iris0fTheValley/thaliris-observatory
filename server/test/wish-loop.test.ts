@@ -19,15 +19,18 @@ import { auditFreshness, auditSnapshot } from '../src/wish/audit-snapshot.ts';
 import { WishBridge } from '../src/wish/bridge.ts';
 import { inlineAndSpill, parseAssessment, WishEvaluator } from '../src/wish/evaluator.ts';
 import type { Assessment, Evaluation, EvaluationInput, SentinelErrorCode, SentinelFailure } from '../src/wish/evaluator.ts';
-import type { SentinelState } from '../src/wish/loop.ts';
+import type { LoopState, SentinelState } from '../src/wish/loop.ts';
 import { NativeClient, NativeError } from '../src/wish/native.ts';
 import { defaultWishRules as wishRules } from '../src/wish/rules.ts';
 import { wishTools } from '../src/wish/tools.ts';
+import { trajectoryPacket } from '../src/wish/trajectory.ts';
 import { resolveWebhookSecret } from '../src/wish/webhook-secret.ts';
 import { WishWake, wishSessionKey } from '../src/wish/wake.ts';
 import type { WakeConfig, WakePacket } from '../src/wish/wake.ts';
 import type { RelayDriver, RelayKind, RelayPacket } from '../src/wish/relay.ts';
 import { independentCodexRelay } from '../src/wish/relay-codex.ts';
+import type { Overview } from '../../shared/api.ts';
+import type { wishWorkbench } from '../src/wish/workbench.ts';
 
 const contract = { goal: 'A single authorized milestone', acceptance: ['npm test'], autonomy: 'Continue within existing authority', context_pointers: ['server/src/x.ts:7'] };
 const wishProtocolLeak = /\b(?:WISH_[A-Z_]+|WAKE_WISH|wish_[a-z_]+)\b|许愿|\bWish\b/i;
@@ -35,8 +38,9 @@ const acceptanceMarker = (scope: typeof contract, index: number, state: string) 
   contract_sha256: createHash('sha256').update(JSON.stringify([scope.goal, scope.acceptance, scope.autonomy])).digest('hex'), index, state,
 });
 const assessment = (action: Assessment['action']): Evaluation => ({ assessment: action === 'WAKE_WISH'
-    ? { action, reason: 'Confirm the next milestone', category: 'next_milestone' }
+    ? { action, reason: 'A human decision is needed', category: 'ambiguity' }
     : { action, reason: 'Inspect current evidence' } });
+const nextMilestone: Evaluation = { assessment: { action: 'WAKE_WISH', reason: 'Confirm the next milestone', category: 'next_milestone' } };
 function sentinelFault(code: SentinelErrorCode, reason: string = code): SentinelFailure {
   if (code === 'keyless') return { unavailable: 'keyless', sentinel_error: true, code };
   if (code === 'packet_too_large') return { unavailable: 'packet_too_large', sentinel_error: true, code, error: reason, message: reason };
@@ -200,6 +204,38 @@ function finish(controller: LoopNative, run: any, text = 'Milestone completed.')
 const localFailure = 'FAIL repair.ts:1 requires correction.\nREWORK_FINDINGS ' + JSON.stringify({ kind: 'code', spec_conflict: false, in_scope: true, findings: [{ file: 'repair.ts', line: 1, issue: 'A locally reproducible mismatch needs the smallest source correction.' }] });
 const steerCalls = (n: LoopNative) => n.calls.filter((c) => c.method === 'turn/steer');
 
+function seedLoopPressure(state: LoopState, turn: string, code = 'rework_limit') {
+  state.circuit_open = code;
+  state.circuit_detail = { code, summary: 'Earlier circuit', reason: 'Earlier pressure', triggered_at: new Date().toISOString(),
+    wake_event_id: null, pointers: [] };
+  state.wake_count = 2;
+  state.rework_count = 3;
+  state.failed_audits = 4;
+  state.failed_steers = 1;
+  state.sentinel = { status: 'sentinel_error', last_code: 'timeout', consecutive_errors: 2 };
+  Object.assign(state.trajectory_rollup ??= {}, {
+    acceptance: { state: 'audit_failed', evidence: 'old audit' },
+    progress: ['Old progress'], failures: ['src/obsolete.ts:2'], steps: 9, compactions: 2, compaction_turns: [turn],
+    file_counts: { 'src/obsolete.ts': { count: 3, turns: 1, last_turn: turn } },
+    work_counts: { 'npm test': { count: 2, turns: 1, last_turn: turn } },
+    milestone: { turn: 'older-turn', evidence: ['old evidence'], next_milestone: true },
+  });
+}
+
+function assertPressureCleared(state: LoopState, progress?: string[]) {
+  assert.equal(state.circuit_open, undefined);
+  assert.equal(state.circuit_detail, undefined);
+  assert.equal(state.wake_count, undefined);
+  assert.equal(state.rework_count, undefined);
+  assert.equal(state.failed_audits, undefined);
+  assert.equal(state.failed_steers, undefined);
+  assert.equal(state.sentinel, undefined);
+  assert.deepEqual(state.trajectory_rollup?.progress, progress);
+  for (const field of ['file_counts', 'work_counts', 'failures', 'steps', 'compactions', 'compaction_turns', 'milestone'] as const) {
+    assert.equal(state.trajectory_rollup?.[field], undefined, field);
+  }
+}
+
 test('loop filters ordinary and unchanged events, batches important native shapes, and claims the tuple across restart', async () => {
   const x = world();
   try {
@@ -269,6 +305,8 @@ test('loop allows three WAKE_WISH events, preserves handoff packets, and clears 
     await x.bind();
     const run = await x.send();
     for (let i = 1; i <= 4; i++) {
+      if (i === 4) x.output.next = async () => ({ assessment: { action: 'WAKE_WISH', category: 'tradeoff',
+        reason: 'Choose the remaining approach.\nBearer fixture-only-token' } });
       emitFriction(x.controller, run, 'Decision ' + i);
       await until(() => x.delivered.length, (n) => n === i, 'wake or circuit notice');
     }
@@ -277,7 +315,17 @@ test('loop allows three WAKE_WISH events, preserves handoff packets, and clears 
     assert.deepEqual(packets.map((packet) => packet.wake_count), [1, 2, 3, 3]);
     assert.equal(x.bridge.wakeRecord(packets[0].event_id)?.packet.turn_id, run.turn_id);
     assert.match(JSON.stringify(packets[0].ds_assessment), /"session_mode":"new".*"memento"/);
-    assert.equal((await x.status()).loop.circuit_open, 'wake_limit');
+    const status = (await x.status()).loop;
+    assert.equal(status.circuit_open, 'wake_limit');
+    const detail = status.circuit_detail;
+    assert.equal(detail.code, 'wake_limit');
+    assert.equal(detail.reason, 'Choose the remaining approach. Bearer [redacted]');
+    assert.equal(detail.wake_event_id, packets[3].event_id);
+    assert.equal(detail.counters.wake_count, 3);
+    assert.equal(detail.limits.max_wakes, 3);
+    assert.deepEqual(detail.pointers, [`/api/runs/${run.evidence.run_id}/events`]);
+    assert.equal(x.bridge.wakeRecord(detail.wake_event_id)?.packet.ds_assessment?.reason, detail.reason);
+    assert.ok(Number.isFinite(Date.parse(detail.triggered_at)));
     assert.equal(x.controller.calls.filter((c) => c.method === 'thread/start').length, 1);
     assert.equal(packets[0].wish_session_key, packets[3].wish_session_key);
     assert.match(packets[0].wish_session_key, /^[a-f0-9]{64}$/);
@@ -289,6 +337,61 @@ test('loop allows three WAKE_WISH events, preserves handoff packets, and clears 
     assert.equal(next.loop.wake_count, 0);
     assert.equal(next.archived_sessions[0].runs.at(-1).status, 'running');
   } finally { x.cleanup(); }
+});
+
+test('wake payloads and circuit records redact credentials across nested free text', async () => {
+  const canonical = 'configured-canonical-loop-credential-0123456789abcdefgh';
+  const url = 'https://example.test/status?session=private-query-value';
+  const privateKey = '-----BEGIN PRIVATE KEY-----\nprivate-pem-payload\n-----END PRIVATE KEY-----';
+  const reason = `Review the status. api_key="fixture-unknown-value"\n${url}\n${privateKey}\n${canonical}`;
+  const decision: Evaluation = { assessment: { action: 'WAKE_WISH', category: 'new_session', session_mode: 'new', reason,
+    memento: { attempted: [`Inspect ${url}`], pitfalls: [privateKey, canonical], baseline_pointers: ['src/keep.ts:7'] } } };
+  const x = world(decision);
+  const oldKey = process.env.DEEPSEEK_API_KEY;
+  try {
+    process.env.DEEPSEEK_API_KEY = canonical;
+    x.w.rt.config.wish_loop!.max_wakes = 1;
+    await x.bind();
+    const run = await x.bridge.call('wish_send', { ...x.a, ...contract, context_pointers: [url, 'src/keep.ts:7'] });
+    const event = (method: string, params: object) => x.controller.event(run.thread_id, run.turn_id, method, params);
+    event('turn/plan/updated', { plan: [{ status: 'completed', step: `Check deployment ${privateKey}` }] });
+    event('item/completed', { item: { type: 'agentMessage', id: 'private-message',
+      text: 'Retain this observation. ' + 'X'.repeat(445) + ' ' + canonical } });
+    const state = x.bridge.relayBinding(x.a).loop!.trajectory_rollup!;
+    state.failures = [`src/keep.ts:7 ${privateKey}`];
+    state.work_counts = { ['Retry ' + url]: { count: 4, turns: 1, last_turn: run.turn_id } };
+    state.acceptance = { state: 'verification_failed', evidence: `Failed token=private-evidence-value` };
+    emitFriction(x.controller, run, 'Initial assessment');
+    const first = (await until(() => x.delivered[0], Boolean, 'first sanitized wake')).packet;
+    emitFriction(x.controller, run, 'Second assessment');
+    const second = (await until(() => x.delivered[1], Boolean, 'sanitized circuit wake')).packet;
+    const detail = (await x.status()).loop.circuit_detail;
+    const stored = (Object.values(JSON.parse(fs.readFileSync(x.bridge.file, 'utf8')).bindings)[0] as { loop: LoopState }).loop;
+    for (const value of [first, second, detail, stored.wakes, stored.circuit_detail]) {
+      assert.doesNotMatch(JSON.stringify(value), /fixture-unknown-value|private-query-value|private-pem-payload|configured-canonical-loop|private-evidence-value/);
+    }
+    assert.equal(first.type, 'WAKE_WISH');
+    assert.equal(second.type, 'circuit_open');
+    assert.equal(second.thread_id, run.thread_id);
+    assert.equal(second.turn_id, run.turn_id);
+    assert.equal(second.event_id, detail.wake_event_id);
+    assert.equal(first.wish_session_key, second.wish_session_key);
+    assert.equal(second.ds_assessment?.reason, detail.reason);
+    assert.match(second.report!, /Review the status/);
+    assert.match(first.last_3_messages.at(-1)!, /Retain this observation/);
+    assert.match(first.last_3_messages.at(-1)!, /\[redacted\]/);
+    assert.equal(first.trajectory_rollup?.acceptance.state, 'verification_failed');
+    assert.deepEqual(first.trajectory_rollup?.progress, ['Stage advanced: Check deployment [redacted]']);
+    assert.deepEqual(first.trajectory_rollup?.repeated_work, [{ work: 'Retry https://example.test/status?[redacted]', count: 4, turns: 1 }]);
+    assert.deepEqual(first.memento_draft?.failed_paths, ['src/keep.ts:7 [redacted]']);
+    assert.ok(first.context_pointers.includes('src/keep.ts:7'));
+    assert.ok(first.context_pointers.includes(`/api/runs/${run.evidence.run_id}/events`));
+    assert.equal(state.failures[0], `src/keep.ts:7 ${privateKey}`);
+  } finally {
+    if (oldKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = oldKey;
+    x.cleanup();
+  }
 });
 
 test('an in-flight route retains its first dispatcher while a new human send supersedes it', async () => {
@@ -321,7 +424,7 @@ test('an in-flight route retains its first dispatcher while a new human send sup
     const binding = Object.values(x.bridge.bindings)[0];
     const record = await until(() => binding.loop?.wakes?.[0], (value) => value?.delivery?.result === 'notified', 'route stopped after source changed');
     assert.equal(binding.loop?.wakes?.length, 1);
-    assert.equal(binding.loop?.wake_count, 1);
+    assert.equal(binding.loop?.wake_count, undefined);
     assert.deepEqual(record?.packet.last_dispatcher, first.last_dispatcher);
     assert.deepEqual(record?.delivery?.attempts?.map(({ client_kind, reason }) => [client_kind, reason]), [['dsh', 'http_403'], [undefined, 'routing_stopped']]);
     const saved = JSON.parse(fs.readFileSync(x.bridge.file, 'utf8')).bindings[Object.keys(x.bridge.bindings)[0]];
@@ -330,7 +433,7 @@ test('an in-flight route retains its first dispatcher while a new human send sup
   } finally { response.resolve(new Response(null, { status: 403 })); x.cleanup(); }
 });
 
-test('fresh acknowledged and reconciled milestones renew a long-lived wake budget while steers and rejected starts preserve it', async () => {
+test('acknowledged milestones and steers renew the wake budget while rejected starts preserve it', async () => {
   const x = world(assessment('WAKE_WISH'));
   try {
     x.w.rt.config.wish_loop!.max_wakes = 1;
@@ -349,16 +452,20 @@ test('fresh acknowledged and reconciled milestones renew a long-lived wake budge
       assert.equal(wake!.packet.wake_count, 1);
       const steer = await x.send('Correct the approach for milestone ' + milestone);
       assert.equal(steer.turn_id, run.turn_id);
-      assert.equal(steer.loop.wake_count, 1);
+      assert.equal(steer.loop.wake_count, 0);
       emitFriction(x.controller, steer, 'Repeated failure ' + milestone);
+      await until(() => x.delivered.filter(({ packet }) => packet.turn_id === run.turn_id && packet.type === 'WAKE_WISH').length,
+        (count) => count === 2, 'same turn has one fresh wake after steer');
+      emitFriction(x.controller, steer, 'Additional failure ' + milestone);
       await until(() => budgetPacket('circuit_open'), Boolean, 'same milestone reaches its wake limit');
-      const steerAtLimit = await x.send('Keep working on milestone ' + milestone);
-      assert.equal(steerAtLimit.turn_id, run.turn_id);
-      assert.equal(steerAtLimit.loop.wake_count, 1);
-      assert.equal(steerAtLimit.loop.circuit_open, 'wake_limit');
+      const constrained = await x.status();
+      assert.equal(constrained.loop.wake_count, 1);
+      assert.equal(constrained.loop.circuit_open, 'wake_limit');
+      assert.equal(constrained.loop.circuit_detail.limits.max_wakes, 1);
       finish(x.controller, run);
-      await until(() => x.delivered.find(({ packet }) => packet.turn_id === run.turn_id &&
+      const terminal = await until(() => x.delivered.find(({ packet }) => packet.turn_id === run.turn_id &&
         packet.type === 'WAKE_WISH' && packet.detail === 'completed'), Boolean, 'terminal notice is settled');
+      assert.equal(terminal!.packet.wake_count, 1);
       if (milestone === 1) {
         const before = (await x.status()).loop.wake_count;
         x.controller.startGate = async () => { throw new NativeError('start rejected', false); };
@@ -369,7 +476,7 @@ test('fresh acknowledged and reconciled milestones renew a long-lived wake budge
       }
     }
     const binding = x.bridge.relayBinding(x.a);
-    binding.loop!.circuit_open = 'rework_limit';
+    seedLoopPressure(binding.loop!, binding.turnId!);
     const before = binding.loop!.wake_count;
     x.controller.startFailure = 'unattributed';
     await assert.rejects(x.send('Milestone after a rework circuit'), /lost start result/);
@@ -385,8 +492,103 @@ test('fresh acknowledged and reconciled milestones renew a long-lived wake budge
     assert.equal(next.turn_id, 'reconciled-start');
     assert.equal(next.status, 'running');
     assert.equal(next.loop.wake_count, 0);
-    assert.equal(next.loop.circuit_open, 'rework_limit');
+    assertPressureCleared(binding.loop!);
     assert.equal(x.controller.calls.filter(({ method }) => method === 'thread/start').length, 1);
+  } finally { x.cleanup(); }
+});
+
+test('same-contract steer and Workbench start clear milestone pressure and retain audit history', async () => {
+  const x = world(assessment('WAKE_WISH'));
+  try {
+    x.w.rt.config.wish_loop!.cadence_steps = 4;
+    await x.bind();
+    const first = await x.send();
+    const binding = x.bridge.relayBinding(x.a);
+    for (let i = 0; i < 4; i++) x.controller.event(first.thread_id, first.turn_id, 'item/completed', {
+      item: { id: 'explore-' + i, type: 'commandExecution', command: 'git status', status: 'completed', exitCode: 0 },
+    });
+    assert.equal(x.bridge.loop.isStalled(binding.loop, first.turn_id), true);
+    await until(() => x.delivered[0], Boolean, 'initial stall observed');
+    assert.match(x.inputs[0].checkpoint, /Progress cadence at 4 observed steps/);
+    const patch = 'diff --git a/src/x.ts b/src/x.ts\n@@ change\n+milestone\n';
+    const emitDiff = () => x.controller.event(first.thread_id, first.turn_id, 'turn/diff/updated', { diff: patch });
+    emitDiff();
+    seedLoopPressure(binding.loop!, first.turn_id);
+    const beforeSteer = structuredClone(binding.loop!);
+    const steer = await x.bridge.call('wish_send', { ...x.a, ...contract, context_pointers: ['src/x.ts:2'] });
+    assert.equal(steer.turn_id, first.turn_id);
+    assert.equal(steer.loop.circuit_open, null);
+    assert.equal(steer.loop.circuit_detail, null);
+    assert.equal(steer.loop.wake_count, 0);
+    assert.equal(x.bridge.loop.isStalled(binding.loop, first.turn_id), false);
+    for (const field of ['work_counts', 'progress', 'steps', 'milestone'] as const) {
+      assert.equal(binding.loop?.trajectory_rollup?.[field], undefined, field);
+    }
+    for (const field of ['acceptance', 'acceptance_ledger', 'failures', 'file_counts', 'diff_file_digests',
+      'diff_fingerprint', 'last_diff_digest', 'seen_events'] as const) {
+      assert.deepEqual(binding.loop?.trajectory_rollup?.[field], beforeSteer.trajectory_rollup?.[field], field);
+    }
+    assert.deepEqual(binding.loop?.baseline, beforeSteer.baseline);
+    assert.deepEqual(binding.loop?.checkpoints, beforeSteer.checkpoints);
+    assert.deepEqual(binding.loop?.wakes, beforeSteer.wakes);
+    emitDiff();
+    assert.equal(binding.loop?.trajectory_rollup?.steps, undefined, 'same-turn diff replay does not advance the new cadence');
+    x.output.next = async () => assessment('CONTINUE_SILENT');
+    x.controller.event(first.thread_id, first.turn_id, 'turn/plan/updated', {
+      plan: Array.from({ length: 4 }, (_, index) => ({ step: 'Fresh step ' + index, status: 'completed' })),
+    });
+    const fresh = await until(() => x.inputs[1], Boolean, 'same-turn cadence is rearmed');
+    assert.match(fresh.checkpoint, /Progress cadence at 4 observed steps/);
+    assert.deepEqual(fresh.trajectory_rollup?.progress, Array.from({ length: 4 }, (_, index) => 'Stage advanced: Fresh step ' + index));
+    assert.deepEqual(fresh.trajectory_rollup?.repeated_work, []);
+    x.output.next = async () => assessment('WAKE_WISH');
+    const previousRun = first.evidence.run_id;
+    finish(x.controller, first);
+    await until(() => x.delivered.find(({ packet }) => packet.detail === 'completed'), Boolean, 'terminal wake before same-contract resume');
+    seedLoopPressure(binding.loop!, first.turn_id);
+    const pressure = structuredClone(binding.loop!);
+    const resumed = await x.bridge.workbenchTurn({ ...x.a, session: 'main', contextPointers: ['src/x.ts:3'] }, { text: 'Continue the current milestone', images: [] });
+    assert.notEqual(resumed.evidence.run_id, previousRun);
+    assert.equal(resumed.loop.wake_count, 0);
+    assert.equal(resumed.loop.circuit_open, null);
+    assert.equal(resumed.loop.circuit_detail, null);
+    assert.equal(resumed.loop.sentinel.status, 'idle');
+    assert.equal(binding.loop?.trajectory_rollup?.compactions, undefined);
+    assert.equal(binding.loop?.trajectory_rollup?.compaction_turns, undefined);
+    assert.equal(binding.loop?.rework_count, pressure.rework_count);
+    assert.equal(binding.loop?.failed_audits, pressure.failed_audits);
+    for (const field of ['acceptance', 'acceptance_ledger', 'failures', 'file_counts'] as const) {
+      assert.deepEqual(binding.loop?.trajectory_rollup?.[field], pressure.trajectory_rollup?.[field], field);
+    }
+    for (const field of ['work_counts', 'progress', 'steps', 'milestone'] as const) {
+      assert.equal(binding.loop?.trajectory_rollup?.[field], undefined, field);
+    }
+    assert.deepEqual(binding.loop?.wakes, pressure.wakes);
+    assert.equal(binding.loop?.baseline?.runId, resumed.evidence.run_id);
+    assert.deepEqual(x.bridge.resetLoop(x.a), { circuit_open: false });
+    assertPressureCleared(binding.loop!);
+  } finally { x.cleanup(); }
+});
+
+test('next-milestone reports can be delivered at an exhausted intervention budget', async () => {
+  const x = world(assessment('WAKE_WISH'));
+  try {
+    x.w.rt.config.wish_loop!.max_wakes = 1;
+    await x.bind();
+    const run = await x.send();
+    emitFriction(x.controller, run, 'Human decision needed');
+    await until(() => x.delivered[0], Boolean, 'intervention uses the budget');
+    x.output.next = async () => nextMilestone;
+    emitFriction(x.controller, run, 'Milestone report ready');
+    const report = await until(() => x.delivered[1], Boolean, 'next milestone reported');
+    assert.equal(report.packet.type, 'WAKE_WISH');
+    assert.equal(report.packet.wake_count, 1);
+    assert.equal((await x.status()).loop.circuit_open, null);
+    x.output.next = async () => assessment('WAKE_WISH');
+    emitFriction(x.controller, run, 'Another human decision needed');
+    const circuit = await until(() => x.delivered[2], Boolean, 'next intervention opens the circuit');
+    assert.equal(circuit.packet.type, 'circuit_open');
+    assert.equal(circuit.packet.wake_count, 1);
   } finally { x.cleanup(); }
 });
 
@@ -735,7 +937,7 @@ test('system relay rechecks the hot switch and source before sending fallback, w
       const user = await x.bridge.relaySend({ ...x.a, text: 'Human asks explicitly', switch_to: 'antigravity' });
       assert.equal(user.status, 'completed');
       assert.equal(seen.at(-1)?.relay.sender, 'user');
-      assert.equal(b.loop?.wake_count, 1);
+      assert.equal(b.loop?.wake_count ?? 0, change === 'switch' ? 1 : 0);
     } finally { finishPrimary.resolve(); x.cleanup(); }
   }
 });
@@ -856,6 +1058,15 @@ for (const wakeBudgetExhausted of [false, true]) test(`loop rework is readonly-a
     assert.equal(notice.packet.wake_count, 1);
     assert.equal(notice.force, wakeBudgetExhausted);
     assert.deepEqual(notice.packet.memento_draft?.failed_paths, ['repair.ts:1']);
+    const detail = (await x.status()).loop.circuit_detail;
+    assert.equal(detail.reason, 'repair.ts:1 A locally reproducible mismatch needs the smallest source correction.');
+    assert.equal(detail.wake_event_id, notice.packet.event_id);
+    assert.equal(detail.counters.failed_audits, 3);
+    assert.equal(detail.counters.rework_count, 2);
+    assert.equal(detail.counters.wake_count, notice.packet.wake_count);
+    assert.equal(detail.limits.max_rework, 2);
+    assert.ok(detail.pointers.includes('repair.ts:1'));
+    assert.match(notice.packet.report ?? '', /repair\.ts:1 A locally reproducible mismatch/);
     assert.equal(x.auditor.calls.filter((c) => c.method === 'thread/start').length, 3);
   } finally { x.cleanup(); }
 });
@@ -899,6 +1110,7 @@ for (const [terminal, status] of [['failed', 'failed'], ['interrupted', 'stopped
       assert.equal((await x.status()).status, status);
       const { packet } = await until(() => x.delivered[0], Boolean, 'required abnormal wake');
       assert.equal(packet.type, 'WAKE_WISH');
+      assert.equal(packet.wake_count, 0);
       assert.match(packet.ds_assessment!.reason, new RegExp(terminal + '.*Native diagnostic'));
       assert.ok(packet.memento_draft?.current_baseline.length);
       assert.equal(x.delivered.length, 1);
@@ -920,7 +1132,7 @@ for (const [result, change, reply, expected] of [
   [assessment('CONTINUE_SILENT'), true, 'Status report only: the current build is green.', 'WAKE_WISH'],
   [assessment('CONTINUE_SILENT'), true, 'Which option should we implement?', 'WAKE_WISH'],
   [assessment('CONTINUE_SILENT'), false, 'Which option should we implement?', 'WAKE_WISH'],
-  [assessment('WAKE_WISH'), true, 'Ready to proceed?', 'PASS then WAKE_WISH'],
+  [nextMilestone, true, 'Ready to proceed?', 'PASS then WAKE_WISH'],
 ] as const) {
   const classification = 'unavailable' in result ? 'sentinel_error:' + result.code : result.assessment.action;
   test(`completed turn (${classification}, ${change ? 'with changes' : 'unchanged'}) routes "${reply}" to ${expected}`, async () => {
@@ -962,7 +1174,7 @@ for (const [result, change, reply, expected] of [
   });
 }
 
-test('native context rollover starts the new session with idle Sentinel state', async () => {
+test('native context rollover starts clean and keeps the older pressure on its retired binding', async () => {
   const x = world(sentinelFault('incomplete_stop'));
   try {
     x.w.rt.config.handoff_enabled = true;
@@ -974,6 +1186,9 @@ test('native context rollover starts the new session with idle Sentinel state', 
     const previous = await x.status();
     assert.equal(previous.loop.sentinel.last_code, 'incomplete_stop');
     assert.equal(previous.loop.sentinel.consecutive_errors, 1);
+    const source = x.bridge.relayBinding(x.a);
+    seedLoopPressure(source.loop!, run.turn_id);
+    source.loop!.sentinel = previous.loop.sentinel;
     x.controller.event(run.thread_id, run.turn_id, 'thread/tokenUsage/updated', {
       tokenUsage: { last: { totalTokens: 80 }, modelContextWindow: 100 },
     });
@@ -983,7 +1198,12 @@ test('native context rollover starts the new session with idle Sentinel state', 
     assert.deepEqual(fresh.loop.sentinel, { status: 'idle', consecutive_errors: 0 });
     const retired = x.bridge.retiredBindings.find(binding => binding.threadId === run.thread_id);
     assert.deepEqual(retired?.loop?.sentinel, previous.loop.sentinel);
-    assert.deepEqual(x.bridge.relayBinding(x.a).loop?.baseline, retired?.loop?.baseline);
+    assert.equal(retired?.loop?.circuit_detail?.reason, 'Earlier pressure');
+    assert.deepEqual(retired?.loop?.trajectory_rollup?.failures, ['src/obsolete.ts:2']);
+    const current = x.bridge.relayBinding(x.a).loop!;
+    assertPressureCleared(current);
+    assert.equal(current.trajectory_rollup, undefined);
+    assert.deepEqual(current.baseline, retired?.loop?.baseline);
 
     x.output.next = async () => sentinelFault('connection_failed');
     finish(x.controller, fresh);
@@ -1028,6 +1248,18 @@ test('nonterminal sentinel errors preserve the outcome and alert on a streak or 
     assert.equal(overflow.last_reason, 'Fixture packet budget exceeded');
     assert.deepEqual(x.delivered.map(({ packet }) => [packet.type, packet.detail]),
       [['loop_error', 'sentinel_error:http_5xx'], ['loop_error', 'sentinel_error:packet_too_large']]);
+
+    x.w.rt.config.wish_loop!.sentinel_error_threshold = 3;
+    x.w.rt.config.wish_loop!.sentinel_immediate_codes = ['invalid_json'];
+    await inspect(7, assessment('CONTINUE_SILENT'), 'CONTINUE_SILENT');
+    await inspect(8, sentinelFault('packet_too_large'), 'sentinel_error:packet_too_large');
+    await inspect(9, sentinelFault('connection_failed'), 'sentinel_error:connection_failed');
+    assert.equal(x.delivered.length, 2);
+    await inspect(10, sentinelFault('http_5xx'), 'sentinel_error:http_5xx');
+    assert.equal(x.delivered[2].packet.detail, 'sentinel_error:http_5xx');
+    await inspect(11, assessment('CONTINUE_SILENT'), 'CONTINUE_SILENT');
+    await inspect(12, sentinelFault('invalid_json'), 'sentinel_error:invalid_json');
+    assert.equal(x.delivered[3].packet.detail, 'sentinel_error:invalid_json');
   } finally { x.cleanup(); }
 });
 
@@ -1397,7 +1629,7 @@ test('idle wait watchdog uses current-turn active subagents, ignores interaction
     const run = await x.send();
     const event = (method: string, item: object) => x.controller.event(run.thread_id, run.turn_id, method, { item });
     const work = (agentThreadId: string, kind: string) => event('item/completed', { type: 'subAgentActivity', agentThreadId, kind });
-    const wait = (id: string) => event('item/started', { type: 'collabAgentToolCall', tool: 'wait', id });
+    const wait = (id: string, receiverThreadIds = ['stopped']) => event('item/started', { type: 'collabAgentToolCall', tool: 'wait', id, receiverThreadIds });
     const outcomes = ['completed', 'failed', 'interrupted', 'stopped'];
     for (const outcome of outcomes) work(outcome, 'started');
     for (const outcome of outcomes.slice(0, 3)) work(outcome, outcome);
@@ -1430,7 +1662,8 @@ test('idle wait watchdog clears on progress and binding lifecycle changes, and a
         await x.bind();
         const run = await x.send();
         const event = (method: string, item: object) => x.controller.event(run.thread_id, run.turn_id, method, { item });
-        const wait = { type: 'collabAgentToolCall', tool: 'wait', id: 'idle' };
+        event('item/completed', { type: 'subAgentActivity', agentThreadId: 'finished', kind: 'completed' });
+        const wait = { type: 'collabAgentToolCall', tool: 'wait', id: 'idle', receiverThreadIds: ['finished'] };
         event('item/started', wait);
         if (change === 'wait completion') {
           event('item/completed', { ...wait, status: 'completed' });
@@ -1446,6 +1679,52 @@ test('idle wait watchdog clears on progress and binding lifecycle changes, and a
       } finally { x.cleanup(); }
     });
   }
+});
+
+test('idle wait watchdog preserves current spawns and treats missing child history as unknown', async () => {
+  const x = world(assessment('CONTINUE_SILENT'));
+  x.w.rt.config.wish_loop!.idle_wait_softlock_ms = 20;
+  try {
+    await x.bind();
+    const first = await x.send();
+    const event = (run: any, method: string, item: object) => x.controller.event(run.thread_id, run.turn_id, method, { item });
+    const wait = (run: any, id: string, receiverThreadIds?: string[]) =>
+      event(run, 'item/started', { type: 'collabAgentToolCall', tool: 'wait', id, receiverThreadIds });
+    event(first, 'item/completed', { type: 'subAgentActivity', agentThreadId: 'finished', kind: 'completed' });
+    for (const tool of ['spawnAgent', 'spawn', 'spawn_agent']) {
+      const spawn = { type: 'collabAgentToolCall', tool, id: 'call-' + tool };
+      event(first, 'item/started', spawn);
+      wait(first, 'pending-' + tool, ['finished']);
+      await pause(70);
+      assert.equal(x.delivered.length, 0);
+      event(first, 'item/completed', { ...spawn, status: 'completed', receiverThreadIds: [tool] });
+      wait(first, 'launched-' + tool, ['finished']);
+      await pause(70);
+      assert.equal(x.delivered.length, 0);
+      if (tool !== 'spawn_agent') event(first, 'item/completed', { type: 'subAgentActivity', agentThreadId: tool, kind: 'completed' });
+    }
+    wait(first, 'missing-targets');
+    await pause(70);
+    assert.equal(x.delivered.length, 0);
+    finish(x.controller, first);
+    await until(() => x.delivered[0], Boolean, 'terminal report settles');
+    const second = await x.bridge.workbenchTurn({ ...x.a, session: 'main', contextPointers: [] }, { text: 'Follow up', images: [] });
+    wait(second, 'cross-turn-child', ['spawn_agent']);
+    await pause(70);
+    assert.equal(x.delivered.length, 1);
+    event(second, 'item/completed', { type: 'subAgentActivity', agentThreadId: 'finished', kind: 'completed' });
+    x.controller.emit('transportError', 'Native connection dropped');
+    await x.bridge.call('wish_status', { ...x.a, refresh: true });
+    wait(second, 'reconnected-unknown-child', ['finished']);
+    await pause(70);
+    assert.equal(x.delivered.some(({ packet }) => packet.detail === 'idle_wait_softlock'), false);
+    event(second, 'item/completed', { type: 'subAgentActivity', agentThreadId: 'finished', kind: 'completed' });
+    x.restart();
+    await x.bridge.call('wish_status', { ...x.a, refresh: true });
+    wait(second, 'reattached-unknown-child', ['finished']);
+    await pause(70);
+    assert.equal(x.delivered.some(({ packet }) => packet.detail === 'idle_wait_softlock'), false);
+  } finally { x.cleanup(); }
 });
 
 test('native human callbacks block both routine and mandatory sentinel audit turn start', async () => {
@@ -1522,7 +1801,8 @@ test('evaluator accepts only strict action JSON and UTF-8 bounded excerpts, with
     return new Response('{}');
   }, () => 'mock-key');
   assert.deepEqual(await timeout.evaluate(input), sentinelFault('timeout'));
-  assert.deepEqual(await new WishEvaluator({}, async () => new Response('', { status: 503 }), () => 'mock-key').evaluate(input), sentinelFault('http_5xx'));
+  assert.deepEqual(await new WishEvaluator({}, async () => new Response('', { status: 503 }), () => 'mock-key').evaluate(input),
+    { ...sentinelFault('http_5xx'), message: 'HTTP 503' });
   assert.deepEqual(await new WishEvaluator({}, async () => Response.json({ choices: [{ finish_reason: 'length' }] }), () => 'mock-key').evaluate(input), sentinelFault('incomplete_stop'));
 });
 
@@ -1552,17 +1832,21 @@ const evaluatorReply = (assessment: object) => Response.json({
 });
 const evaluatorSentinel = { action: 'CONTINUE_SILENT', reason: 'Progress is on track.' };
 
-test('DS evaluator applies the 60000 ms timeout and brief reasoning prompt', async t => {
+test('DS evaluator applies the 15000 ms default, 60000 ms limit and brief reasoning prompt', async t => {
   const makeTimeout = AbortSignal.timeout;
   const timeout = t.mock.method(AbortSignal, 'timeout', (ms: number) => makeTimeout(ms));
   const evaluator = new WishEvaluator({ ds_timeout_ms: 60000 }, async (_endpoint, init) => {
-    assert.equal(init?.signal, timeout.mock.calls[0].result);
+    assert.equal(init?.signal, timeout.mock.calls.at(-1)?.result);
     const { messages } = JSON.parse(String(init?.body));
     assert.ok(messages[0].content.split('\n').includes('Keep internal reasoning brief and output only the single compact JSON object.'));
     return evaluatorReply(evaluatorSentinel);
   }, () => 'mock-key');
   assert.deepEqual(await evaluator.evaluate(evaluatorInput), { assessment: evaluatorSentinel });
-  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[60000]]);
+  evaluator.updateConfig({});
+  assert.deepEqual(await evaluator.evaluate(evaluatorInput), { assessment: evaluatorSentinel });
+  evaluator.updateConfig({ ds_timeout_ms: 60001 });
+  assert.deepEqual(await evaluator.evaluate(evaluatorInput), { assessment: evaluatorSentinel });
+  assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[60000], [15000], [15000]]);
 });
 
 function incompleteReply(finishReason: string, content?: unknown) {
@@ -1617,7 +1901,7 @@ test('DS incomplete fallback preserves response classification and the byte cap'
   assert.deepEqual(await measure.evaluate(input), { assessment: evaluatorSentinel });
   for (const [response, expected] of [
     [() => incompleteReply('length'), sentinelFault('incomplete_stop')],
-    [() => new Response('Diagnostic fixture', { status: 403 }), sentinelFault('http_4xx')],
+    [() => new Response('Diagnostic fixture', { status: 403 }), { ...sentinelFault('http_403'), message: 'HTTP 403' }],
   ] as const) {
     const bodies: string[] = [];
     const evaluator = new WishEvaluator({ ds_max_tokens: 999, max_packet_bytes: maxPacketBytes }, async (_endpoint, init) => {
@@ -1636,12 +1920,19 @@ test('DS incomplete fallback preserves response classification and the byte cap'
   }
 });
 
-test('DS retries HTTP 5xx once across request variants and respects abort during backoff', async () => {
+test('DS retries a dropped connection or HTTP 429 once across request variants and respects abort during backoff', async () => {
+  const httpFailure = (status: number, code: SentinelErrorCode) => ({ ...sentinelFault(code), message: `HTTP ${status}` });
   for (const [responses, expected] of [
+    [[429, 200], { assessment: evaluatorSentinel }],
+    [['connection', 200], { assessment: evaluatorSentinel }],
+    [['connection', 429], httpFailure(429, 'http_429')],
+    [[429, 'format', 'length', 'connection'], { ...sentinelFault('connection_failed'), message: 'fetch failed: ECONNRESET' }],
+    [[429, 'format', 'length', 'format'], { ...sentinelFault('invalid_json'), message: 'Expected a JSON response envelope' }],
+    [[429, 503, 200], { assessment: evaluatorSentinel }],
     [[503, 200], { assessment: evaluatorSentinel }],
-    [[503, 502], sentinelFault('http_5xx')],
-    [[503, 'format', 'length', 502], sentinelFault('http_5xx')],
-    [[503, 'format', 'length', 'format'], sentinelFault('invalid_json')],
+    [[503, 502], httpFailure(502, 'http_5xx')],
+    [[503, 'format', 'length', 502], httpFailure(502, 'http_5xx')],
+    [[503, 'format', 'length', 'format'], { ...sentinelFault('invalid_json'), message: 'Expected a JSON response envelope' }],
   ] as const) {
     const signals: (AbortSignal | null | undefined)[] = [];
     const times: number[] = [];
@@ -1653,27 +1944,30 @@ test('DS retries HTTP 5xx once across request variants and respects abort during
       if (response === 200) return evaluatorReply(evaluatorSentinel);
       if (response === 'format') return new Response('[]');
       if (response === 'length') return incompleteReply('length');
+      if (response === 'connection') throw new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } });
       assert.ok(response, 'no requests past the retry ceilings');
       return new Response(new ReadableStream({ cancel() { canceled++; } }), { status: response });
     }, () => 'mock-key');
     const result = await evaluator.evaluate(evaluatorInput);
-    assert.deepEqual(result, 'code' in expected && expected.code === 'invalid_json' ? { ...expected, message: 'Expected a JSON response envelope' } : expected);
+    assert.deepEqual(result, expected);
     assert.equal(signals.length, responses.length);
     assert.ok(signals.every(signal => signal === signals[0]));
-    assert.ok(times[1] - times[0] >= 150);
-    assert.equal(canceled, responses.filter(response => response === 503 || response === 502).length);
+    if (responses.length > 1) assert.ok(times[1] - times[0] >= 150);
+    assert.equal(canceled, responses.filter(response => response === 429 || response === 503 || response === 502).length);
   }
 
-  const signals: (AbortSignal | null | undefined)[] = [];
-  let canceled = false;
-  const evaluator = new WishEvaluator({ ds_timeout_ms: 50 }, async (_endpoint, init) => {
-    signals.push(init?.signal);
-    return new Response(new ReadableStream({ cancel() { canceled = true; } }), { status: 503 });
-  }, () => 'mock-key');
-  assert.deepEqual(await evaluator.evaluate(evaluatorInput), sentinelFault('timeout'));
-  assert.equal(signals.length, 1);
-  assert.equal(signals[0]?.aborted, true);
-  assert.equal(canceled, true);
+  for (const status of [429, 503]) {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    let canceled = false;
+    const evaluator = new WishEvaluator({ ds_timeout_ms: 50 }, async (_endpoint, init) => {
+      signals.push(init?.signal);
+      return new Response(new ReadableStream({ cancel() { canceled = true; } }), { status });
+    }, () => 'mock-key');
+    assert.deepEqual(await evaluator.evaluate(evaluatorInput), sentinelFault('timeout'));
+    assert.equal(signals.length, 1);
+    assert.equal(signals[0]?.aborted, true);
+    assert.equal(canceled, true);
+  }
 });
 
 test('DS provider base preserves its HTTPS path and refuses ambiguous or local authorities', async () => {
@@ -1793,10 +2087,16 @@ test('Wish bridge uses its runtime home for a read-only key fallback and prefers
 test('DS classifies response failures with sanitized metadata and compatible legacy fields', async () => {
   const key = 'redaction-fixture-key';
   const failures: [typeof fetch, SentinelFailure, number?][] = [
-    [async () => { throw new Error(`Provider rejected ${key}`); }, sentinelFault('connection_failed')],
-    [async () => { throw new DOMException(key, 'AbortError'); }, sentinelFault('connection_failed')],
-    [async () => new Response(key, { status: 401, headers: { 'x-provider-debug': key } }), sentinelFault('http_4xx')],
-    [async () => new Response(key, { status: 302 }), sentinelFault('unknown', 'http_3xx')],
+    [async () => { throw new Error(`Provider rejected ${key}`, { cause: Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }) }); },
+      { ...sentinelFault('connection_failed'), message: 'Provider rejected [redacted]: ECONNRESET: socket closed' }, 2],
+    [async () => { throw new Error('x'.repeat(600), { cause: { code: 'EHOSTUNREACH', message: 'apiKey="other-test-credential"' } }); },
+      { ...sentinelFault('connection_failed'), message: `${'x'.repeat(180)}: EHOSTUNREACH: apiKey=[redacted]` }, 2],
+    [async () => { throw new DOMException(key, 'AbortError'); }, { ...sentinelFault('connection_failed'), message: '[redacted]' }, 2],
+    [async () => new Response(key, { status: 401, statusText: `Rejected Bearer ${key}`, headers: { 'x-provider-debug': key } }),
+      { ...sentinelFault('http_401'), message: 'HTTP 401 Rejected Bearer [redacted]' }],
+    [async () => new Response(key, { status: 403, statusText: 'Forbidden' }), { ...sentinelFault('http_403'), message: 'HTTP 403 Forbidden' }],
+    [async () => new Response(key, { status: 400, statusText: 'Bad Request' }), { ...sentinelFault('http_4xx'), message: 'HTTP 400 Bad Request' }],
+    [async () => new Response(key, { status: 302 }), { ...sentinelFault('unknown', 'http_3xx'), message: 'HTTP 302' }],
     [async () => new Response(key), { ...sentinelFault('invalid_json'), message: 'Unexpected token' }, 2],
     [async () => evaluatorReply({ action: 'CONTINUE_SILENT', reason: `Echoed ${key}` }), sentinelFault('credential_leak', 'invalid_json')],
     [async () => evaluatorReply({ action: 'STEER', reason: 'Correction', steer: `${key}.` }),
@@ -1815,7 +2115,8 @@ test('DS classifies response failures with sanitized metadata and compatible leg
   assert.deepEqual(await failedKeyLookup.evaluate(evaluatorInput), sentinelFault('invalid_config'));
 });
 
-test('DS distinguishes a real HTTP connection drop from its own fetch timeout', async () => {
+test('DS distinguishes real HTTP connection drops and blocked redirects from its own fetch timeout', async () => {
+  let redirects = 0;
   const server = http.createServer((req, res) => {
     if (req.url === '/drop') {
       res.destroy();
@@ -1823,6 +2124,9 @@ test('DS distinguishes a real HTTP connection drop from its own fetch timeout', 
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.write('{');
       setTimeout(() => res.destroy(), 30).unref();
+    } else if (req.url === '/redirect') {
+      redirects++;
+      res.writeHead(302, { Location: '/drop' }).end();
     }
   });
   server.listen(0, '127.0.0.1');
@@ -1833,6 +2137,7 @@ test('DS distinguishes a real HTTP connection drop from its own fetch timeout', 
     for (const [route, expected] of [
       ['drop', sentinelFault('connection_failed')],
       ['body-drop', sentinelFault('connection_failed', 'invalid_json')],
+      ['redirect', sentinelFault('unknown', 'http_3xx')],
       ['stall', sentinelFault('timeout')],
     ] as const) {
       let signal: AbortSignal | null | undefined;
@@ -1840,9 +2145,16 @@ test('DS distinguishes a real HTTP connection drop from its own fetch timeout', 
         signal = init?.signal;
         return fetch(`http://127.0.0.1:${address.port}/${route}`, init);
       }, () => 'fixture-key');
-      assert.deepEqual(await evaluator.evaluate(evaluatorInput), expected, route);
+      const result = await evaluator.evaluate(evaluatorInput);
+      assert.ok('unavailable' in result);
+      const { message, ...failure } = result;
+      assert.deepEqual(failure, expected, route);
+      if (route === 'stall') assert.equal(message, undefined);
+      else if (route === 'redirect') assert.equal(message, 'fetch failed: unexpected redirect');
+      else assert.match(message ?? '', /(?:UND_ERR_SOCKET|ECONNRESET)/, route);
       assert.equal(signal?.aborted, route === 'stall');
     }
+    assert.equal(redirects, 1);
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -1970,7 +2282,7 @@ test('wish_status and HTTP workbench expose sentinel telemetry across bridge res
     base = 'http://127.0.0.1:' + await app.listen(0);
     await call('wish_bind', { thread_id: threadId });
     assert.deepEqual(await status(), idle);
-    assert.deepEqual(await workbench(), idle);
+    assert.deepEqual(await workbench(), { ...idle, alerting: false });
     await api('/api/wish/loop', { loop_enabled: true });
     const run = await call('wish_send', contract);
     const before = Date.now();
@@ -1979,7 +2291,7 @@ test('wish_status and HTTP workbench expose sentinel telemetry across bridge res
     assert.deepEqual(fault, { status: 'sentinel_error', last_code: 'invalid_config', last_reason: 'invalid_config',
       last_at: fault.last_at, consecutive_errors: 1 });
     assert.ok(fault.last_at && Date.parse(fault.last_at) >= before);
-    assert.deepEqual(await workbench(), fault);
+    assert.deepEqual(await workbench(), { ...fault, alerting: false });
     assert.deepEqual(persisted(), fault);
 
     await app.close();
@@ -1987,11 +2299,151 @@ test('wish_status and HTTP workbench expose sentinel telemetry across bridge res
     app = open();
     base = 'http://127.0.0.1:' + await app.listen(0);
     assert.deepEqual(await status(), fault);
-    assert.deepEqual(await workbench(), fault);
+    assert.deepEqual(await workbench(), { ...fault, alerting: false });
     await api('/api/wish/loop/reset', { ...args, confirm: true });
     assert.deepEqual(await status(), idle);
-    assert.deepEqual(await workbench(), idle);
+    assert.deepEqual(await workbench(), { ...idle, alerting: false });
     assert.equal(persisted(), undefined);
+  } finally { await app.close(); rmrf(w.root); }
+});
+
+test('real Sentinel responses preserve redacted failure telemetry and long wake-limit diagnostics', async () => {
+  const w = buildWorld({ loop_enabled: true, wish_loop: { ds_reason_max_bytes: 600, max_wakes: 1, wake: { mode: 'notify_only' } } });
+  const controller = new LoopNative(w.rt);
+  controller.projectRoot = w.workspace;
+  const app = createApp(w.rt, { token: 'fixture-token', passive: true, noProcesses: true,
+    wishClients: { controller, auditor: new LoopNative(w.rt, true) } });
+  const key = 'fixture/provider+key=';
+  const webhookSecret = 'fixture-webhook-resume-secret';
+  const failureFlag = 'dry~run';
+  const failureCode = 'fixture-provider-callback-code';
+  const reasonFlag = 'dry~run&keep!';
+  const reasonState = 'fixture-decision-callback-state';
+  const priorWebhookSecret = process.env.WISH_WAKE_WEBHOOK_SECRET;
+  const prefix = 'Choose which authorized approach should continue. '.repeat(14);
+  const tail = 'Keep the final branch decision.';
+  const rawReason = `relay/callback?${reasonFlag}&state=${reasonState} ?code=${failureCode} 回调?flag&code=${reasonState} /#code=${failureCode} #code=${reasonState} ${prefix}${webhookSecret} ${tail} ${'x'.repeat(3000)}`;
+  const reason = `relay/callback?[redacted] ?[redacted] 回调?[redacted] /#[redacted] #[redacted] ${prefix}[redacted] ${tail} ${'x'.repeat(3000)}`.slice(0, 3000);
+  const packets: string[] = [];
+  const evaluator = new WishEvaluator(w.rt.config.wish_loop, async (_endpoint, init) => {
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer ' + key);
+    packets.push(String(init?.body));
+    if (packets.length === 1) return new Response('private provider body', {
+      status: 401, statusText: `Rejected callback?${failureFlag}&code=${failureCode} Bearer ${key} ${encodeURIComponent(key)}`,
+    });
+    return evaluatorReply({ action: 'WAKE_WISH', category: 'tradeoff', reason: rawReason });
+  }, () => key, w.rt.home);
+  app.wish.loop.evaluator.evaluate = evaluator.evaluate.bind(evaluator);
+  process.env.WISH_WAKE_WEBHOOK_SECRET = webhookSecret;
+  try {
+    const base = 'http://127.0.0.1:' + await app.listen(0);
+    const api = async <T>(route: string, payload?: object): Promise<T> => {
+      const response = await fetch(base + route, { headers: { 'X-Observatory-Token': 'fixture-token', 'Content-Type': 'application/json' },
+        ...(payload && { method: 'POST', body: JSON.stringify(payload) }) });
+      assert.equal(response.status, 200, route);
+      return await response.json() as T;
+    };
+    const call = <T>(name: string, args: object = {}) => api<T>('/api/wish/call', { name, arguments: { workspace: w.workspace, ...args } });
+    const workbench = () => api<ReturnType<typeof wishWorkbench>>('/api/wish/workbench');
+    const stored = () => (Object.values(JSON.parse(fs.readFileSync(app.wish.file, 'utf8')).bindings)[0] as { loop: LoopState }).loop;
+    const wake = (id: string) => api<{ packet: WakePacket }>(`/api/wish/wakes/${id}`);
+    await call('wish_bind');
+    const run = await call<{ thread_id: string; turn_id: string }>('wish_send', contract);
+    emitFriction(controller, run, 'Provider failure');
+    const failure = await until(workbench, value => value.bindings[0].loop.sentinel.status === 'sentinel_error', 'provider failure reported');
+    const failureOverview = await api<Overview>('/api/overview');
+    const failureReason = 'HTTP 401 Rejected callback?[redacted] Bearer [redacted] [redacted]';
+    assert.equal(failure.bindings[0].loop.sentinel.last_reason, failureReason);
+    assert.equal(failureOverview.system!.loop.sentinel.last_reason, failureReason);
+    assert.equal((await call<{ loop: { sentinel: SentinelState } }>('wish_status', { refresh: false })).loop.sentinel.last_reason, failureReason);
+    assert.equal(stored().sentinel?.last_reason, failureReason);
+    const failureWake = await until(() => stored().wakes?.find(item => item.packet.type === 'loop_error'), Boolean, 'provider failure wake saved');
+    assert.equal(failureWake!.packet.detail, 'sentinel_error:http_401');
+
+    emitFriction(controller, run, 'First human decision');
+    const intervention = await until(() => stored().wakes?.find(item => item.packet.type === 'WAKE_WISH'), Boolean, 'first Sentinel wake saved');
+    assert.equal((await wake(intervention!.packet.event_id)).packet.ds_assessment?.reason, Buffer.from(reason).subarray(0, 600).toString('utf8'));
+    emitFriction(controller, run, 'Second human decision');
+    const opened = await until(workbench, value => !!value.bindings[0].loop.circuit_detail, 'wake limit triggered');
+    const detail = opened.bindings[0].loop.circuit_detail!;
+    const overview = await api<Overview>('/api/overview');
+    const record = await wake(detail.wake_event_id!);
+    assert.ok(reason.indexOf(tail) > 600);
+    assert.equal(detail.code, 'wake_limit');
+    assert.equal(detail.reason, reason);
+    assert.equal(detail.counters?.wake_count, 1);
+    assert.equal(overview.system!.loop.bindings[0].circuitDetail?.reason, reason);
+    assert.equal(opened.attention.find(item => item.type === 'circuit_open')?.detail, reason);
+    assert.equal(stored().circuit_detail?.reason, reason);
+    assert.equal(record.packet.ds_assessment?.reason, reason);
+    assert.ok(record.packet.report?.includes(tail));
+    assert.equal(packets.length, 3);
+    assert.ok(packets.every(packet => !packet.includes(tail)));
+    const exposed = JSON.stringify([failure, failureOverview, failureWake, opened, overview, stored(), record]);
+    for (const secret of [key, encodeURIComponent(key), webhookSecret, failureFlag, failureCode, reasonFlag, reasonState, 'private provider body']) {
+      assert.ok(!exposed.includes(secret));
+    }
+  } finally {
+    if (priorWebhookSecret === undefined) delete process.env.WISH_WAKE_WEBHOOK_SECRET;
+    else process.env.WISH_WAKE_WEBHOOK_SECRET = priorWebhookSecret;
+    await app.close();
+    rmrf(w.root);
+  }
+});
+
+test('an actual audit circuit preserves long redacted reasons in Workbench, Overview and wake records', async () => {
+  const w = buildWorld({ loop_enabled: true, wish_loop: { ds_base_url: 'http://invalid-provider.test',
+    ds_reason_max_bytes: 600, max_rework: 0, wake: { mode: 'notify_only' } } });
+  const workspace = path.join(w.root, 'project');
+  fs.mkdirSync(workspace);
+  gitIn(workspace, 'init', '-q');
+  fs.writeFileSync(path.join(workspace, 'repair.ts'), 'export const first = false;\nexport const second = false;\n');
+  gitIn(workspace, 'add', 'repair.ts');
+  gitIn(workspace, 'commit', '-qm', 'baseline');
+  const controller = new LoopNative(w.rt);
+  const auditor = new LoopNative(w.rt, true);
+  controller.projectRoot = workspace;
+  const app = createApp(w.rt, { token: 'fixture-token', passive: true, noProcesses: true, wishClients: { controller, auditor } });
+  try {
+    const base = 'http://127.0.0.1:' + await app.listen(0);
+    const api = async <T>(route: string, payload?: object): Promise<T> => {
+      const response = await fetch(base + route, { headers: { 'X-Observatory-Token': 'fixture-token', 'Content-Type': 'application/json' },
+        ...(payload && { method: 'POST', body: JSON.stringify(payload) }) });
+      assert.equal(response.status, 200, route);
+      return await response.json() as T;
+    };
+    const call = <T>(name: string, args: object = {}) => api<T>('/api/wish/call', { name, arguments: { workspace, ...args } });
+    await call('wish_bind');
+    const run = await call<{ thread_id: string; turn_id: string }>('wish_send', contract);
+    controller.event(run.thread_id, run.turn_id, 'turn/diff/updated', { diff: 'diff --git a/repair.ts b/repair.ts\n+changed' });
+    finish(controller, run);
+    const review = await until(() => call<{ status: string; thread_id: string; turn_id: string }>('wish_status', { audit: true, refresh: false })
+      .catch(() => null), status => status?.status === 'running', 'independent audit starts');
+    const secret = 'fixture-relative-callback-code';
+    const first = 'The first mode needs a local correction. '.repeat(10).trim();
+    const tail = 'Retain this final finding.';
+    const second = 'The second mode needs a local correction. '.repeat(8) + '/callback?code=' + secret + ' ' + tail;
+    auditor.complete(review!.thread_id, review!.turn_id, 'FAIL repair.ts:1 and repair.ts:2\nREWORK_FINDINGS ' +
+      JSON.stringify({ kind: 'code', spec_conflict: false, in_scope: true,
+        findings: [{ file: 'repair.ts', line: 1, issue: first }, { file: 'repair.ts', line: 2, issue: second }] }));
+    const workbench = await until(() => api<ReturnType<typeof wishWorkbench>>('/api/wish/workbench'),
+      value => !!value.bindings[0].loop.circuit_detail, 'Workbench circuit is projected');
+    const detail = workbench.bindings[0].loop.circuit_detail!;
+    const overview = await api<Overview>('/api/overview');
+    const stored = (Object.values(JSON.parse(fs.readFileSync(app.wish.file, 'utf8')).bindings)[0] as { loop: LoopState }).loop;
+    const wake = await api<{ packet: WakePacket }>(`/api/wish/wakes/${detail.wake_event_id}`);
+    const reason = `repair.ts:1 ${first} | repair.ts:2 ${second.replace('code=' + secret, '[redacted]')}`;
+    assert.ok(reason.indexOf(tail) > 600);
+    assert.equal(detail.code, 'rework_limit');
+    assert.equal(detail.reason, reason);
+    assert.equal(overview.system!.loop.bindings[0].circuitDetail?.reason, reason);
+    const attention = workbench.attention.find(item => item.type === 'circuit_open');
+    assert.equal(attention?.detail, reason);
+    assert.equal(attention?.eventId, detail.wake_event_id);
+    assert.equal(stored.circuit_detail?.reason, reason);
+    assert.equal(wake.packet.ds_assessment?.reason, reason);
+    assert.ok(wake.packet.report?.includes(tail));
+    assert.ok(!JSON.stringify([stored.circuit_detail, stored.wakes, workbench.attention, wake]).includes(secret));
   } finally { await app.close(); rmrf(w.root); }
 });
 
@@ -2139,10 +2591,11 @@ test('rules and docs share the short contract; isolated rules-only preserves adj
   } finally { rmrf(home); }
 });
 
-test('cadence, cross-turn hotspots and event replay survive legacy binding load and restart', async () => {
+test('milestone cadence, cross-turn file hotspots and event replay survive legacy binding load and restart', async () => {
   const x = world(undefined, true);
   try {
-    x.w.rt.config.wish_loop!.cadence_steps = 6;
+    x.w.rt.config.wish_loop!.cadence_steps = 2;
+    x.w.rt.config.wish_loop!.checkpoint_kinds = [];
     await x.bindExisting();
     const store = JSON.parse(fs.readFileSync(x.bridge.file, 'utf8'));
     const b: any = Object.values(store.bindings)[0];
@@ -2150,7 +2603,8 @@ test('cadence, cross-turn hotspots and event replay survive legacy binding load 
     fs.writeFileSync(x.bridge.file, JSON.stringify({ ...store, future_property: 'keep' }));
     x.restart();
     for (let turn = 1; turn <= 3; turn++) {
-      const run = await x.send('Same acceptance, turn ' + turn);
+      if (turn === 3) x.w.rt.config.wish_loop!.checkpoint_kinds = ['milestone'];
+      const run = await x.bridge.call('wish_send', { ...x.a, ...contract, context_pointers: [`src/one.ts:${turn}`] });
       const emit = (method: string, params: object) => x.controller.event(run.thread_id, run.turn_id, method, params);
       const diff = 'diff --git a/src/one.ts b/src/one.ts\n@@ clean change ' + turn;
       emit('turn/diff/updated', { diff });
@@ -2163,10 +2617,11 @@ test('cadence, cross-turn hotspots and event replay survive legacy binding load 
         await x.bridge.call('wish_status', { ...x.a, refresh: true });
         emit('item/completed', tool);
       }
+      assert.equal(x.bridge.relayBinding(x.a).loop?.trajectory_rollup?.steps, 2);
       if (turn === 3) {
         x.output.next = async () => ({ assessment: { action: 'WAKE_WISH', category: 'ineffective_correction',
-          reason: 'src/one.ts and npm test repeat across three turns without milestone progress.' } });
-        await until(() => x.delivered.find(({ packet }) => packet.ds_assessment?.reason.includes('repeat across')), Boolean, 'quiet repetition evidence wakes after cadence');
+          reason: 'src/one.ts changed across three turns.' } });
+        await until(() => x.delivered.find(({ packet }) => packet.ds_assessment?.reason.includes('changed across')), Boolean, 'file hotspot wakes after cadence');
       } else {
         assert.equal(x.inputs.filter((input) => !input.terminal).length, 0);
       }
@@ -2175,12 +2630,11 @@ test('cadence, cross-turn hotspots and event replay survive legacy binding load 
     const cadence = x.inputs.filter((input) => !input.terminal);
     assert.equal(cadence.length, 1);
     assert.deepEqual(cadence[0].trajectory_rollup?.file_hotspots, [{ file: 'src/one.ts', count: 3, turns: 3 }]);
-    assert.deepEqual(cadence[0].trajectory_rollup?.repeated_work, [{ work: 'npm test', count: 3, turns: 3 }]);
+    assert.deepEqual(cadence[0].trajectory_rollup?.repeated_work, []);
     assert.equal(cadence[0].trajectory_rollup?.acceptance.state, 'verification_passed');
-    assert.match(x.delivered.find(({ packet }) => packet.ds_assessment?.reason.includes('repeat across'))!.packet.ds_assessment!.reason, /repeat across three turns/);
     const updated = JSON.parse(fs.readFileSync(x.bridge.file, 'utf8'));
     assert.equal(updated.future_property, 'keep');
-    assert.deepEqual(Object.values(updated.bindings).map((entry: any) => [entry.loop.failed_steers, entry.loop.old_unknown_field]), [[1, { untouched: true }]]);
+    assert.deepEqual(Object.values(updated.bindings).map((entry: any) => [entry.loop.failed_steers, entry.loop.old_unknown_field]), [[undefined, { untouched: true }]]);
   } finally { x.cleanup(); }
 });
 
@@ -2327,13 +2781,21 @@ test('paired compaction events count once and distinct turns produce a structure
     await until(() => x.delivered[0], Boolean, 'first compaction reports promptly');
     assert.equal(x.delivered[0].packet.type, 'loop_error');
     assert.equal((await x.status()).loop.circuit_open, null);
-    x.controller.complete(first.thread_id, first.turn_id, 'What is the next action?');
-    const second = await x.send('Continue without changing scope');
+    x.output.next = async () => assessment('AUDIT');
+    x.controller.complete(first.thread_id, first.turn_id, 'The milestone is ready for review.');
+    const review = await until(() => x.status(true).catch(() => null), (s) => s?.status === 'running', 'independent compaction review');
+    x.auditor.complete(review.thread_id, review.turn_id, localFailure);
+    const second = await until(x.status, (s) => s?.status === 'running' && s.turn_id !== first.turn_id, 'automatic rework retains compaction evidence');
     x.controller.event(second.thread_id, second.turn_id, 'item/completed', { item: { type: 'contextCompaction', id: 'two' } });
     const notice = await until(() => x.delivered.find(({ packet }) => packet.type === 'circuit_open')!, Boolean, 'second compaction produces Memento');
     assert.equal(notice.packet.type, 'circuit_open');
     assert.match(notice.packet.memento_draft!.common_cause, /multiple turns/);
     assert.ok(notice.packet.memento_draft!.current_baseline.some((pointer) => pointer.startsWith('git:')));
+    const detail = (await x.status()).loop.circuit_detail;
+    assert.equal(detail.reason, '2 native context compactions observed across 2 turns.');
+    assert.equal(detail.wake_event_id, notice.packet.event_id);
+    assert.equal(detail.counters.compaction_turns, 2);
+    assert.equal(detail.limits.compactions, 2);
   } finally { x.cleanup(); }
 });
 
@@ -2451,7 +2913,7 @@ test('legacy internal review markers never replace independent audit, even when 
 
 test('fresh audit PASS verifies criteria and routes visual or sentinel next-milestone decisions', async () => {
   for (const variant of ['engineering', 'visual', 'next']) {
-    const x = world(assessment(variant === 'next' ? 'WAKE_WISH' : 'AUDIT'), true);
+    const x = world(variant === 'next' ? nextMilestone : assessment('AUDIT'), true);
     try {
       x.w.rt.config.wish_loop!.wake = { mode: 'webhook', url: 'http://127.0.0.1:1/wish', events: ['audit_pass'] };
       await x.bind();
@@ -2466,6 +2928,7 @@ test('fresh audit PASS verifies criteria and routes visual or sentinel next-mile
       x.auditor.complete(audit.thread_id, audit.turn_id, 'PASS');
       const result = await until(() => x.delivered[0], Boolean, 'routed PASS');
       assert.equal(result.packet.type, variant === 'engineering' ? 'audit_pass' : 'WAKE_WISH');
+      assert.equal(result.packet.wake_count, 0);
       assert.equal(result.force, variant === 'engineering');
       if (variant === 'engineering') assert.equal(result.packet.report, undefined);
       assert.ok(result.packet.context_pointers.some((pointer) => pointer.includes(audit.evidence.run_id)));
@@ -2488,6 +2951,24 @@ test('fresh audit PASS verifies criteria and routes visual or sentinel next-mile
       }
     } finally { x.cleanup(); }
   }
+});
+
+test('a fresh independent PASS clears an open circuit and records only fresh progress', async () => {
+  const x = world(assessment('AUDIT'), true);
+  try {
+    await x.bind();
+    const run = await x.send();
+    finish(x.controller, run);
+    const audit = await until(() => x.status(true).catch(() => null), (state) => state?.status === 'running', 'independent audit');
+    const state = x.bridge.relayBinding(x.a).loop!;
+    seedLoopPressure(state, run.turn_id);
+    x.auditor.complete(audit.thread_id, audit.turn_id, 'PASS');
+    const result = await until(() => x.delivered[0], Boolean, 'fresh audit PASS wakes after clearing prior pressure');
+    assert.equal(result.packet.type, 'audit_pass');
+    assert.deepEqual(result.packet.trajectory_rollup?.progress, ['Independent audit PASS.']);
+    assertPressureCleared(state, ['Independent audit PASS.']);
+    assert.deepEqual(state.trajectory_rollup?.acceptance, { state: 'audit_passed', evidence: `/api/runs/${audit.evidence.run_id}/events` });
+  } finally { x.cleanup(); }
 });
 
 test('fresh independent audit PASS delivers the report and native evidence to the last dispatcher in both closed-loop modes', async () => {
@@ -2687,6 +3168,16 @@ test('legacy subdirectory and canonical root compute one wake key while distinct
   } finally { x.cleanup(); }
 });
 
+test('hotspots require multiple turns or high repetition in one turn', () => {
+  const count = (occurrences: number, turns = 1) => ({ count: occurrences, turns, last_turn: 'current-turn' });
+  const packet = trajectoryPacket({
+    file_counts: { 'normal.ts': count(4), 'repeated.ts': count(5), 'cross-turn.ts': count(2, 2) },
+    work_counts: { 'npm test': count(3), 'npm run check': count(4), 'pytest': count(2, 2) },
+  }, contract);
+  assert.deepEqual(packet.file_hotspots, [{ file: 'cross-turn.ts', count: 2, turns: 2 }, { file: 'repeated.ts', count: 5, turns: 1 }]);
+  assert.deepEqual(packet.repeated_work, [{ work: 'pytest', count: 2, turns: 2 }, { work: 'npm run check', count: 4, turns: 1 }]);
+});
+
 test('cumulative diff revisions count files only when their own patch changes', async () => {
   const x = world();
   try {
@@ -2703,7 +3194,180 @@ test('cumulative diff revisions count files only when their own patch changes', 
     x.controller.event(run.thread_id, run.turn_id, 'item/completed', { item: { id: 'green', type: 'commandExecution', command: 'npm test', exitCode: 0 } });
     assert.equal(x.inputs.length, 1);
     await until(() => x.inputs[1], Boolean, 'sixth effective step reaches cadence');
-    assert.deepEqual(x.inputs[1].trajectory_rollup?.file_hotspots, [{ file: 'src/a.ts', count: 3, turns: 1 }]);
+    assert.deepEqual(x.inputs[1].trajectory_rollup?.file_hotspots, []);
+    emit(patch('a.ts', 'four') + patch('b.ts') + patch('c.ts'));
+    emit(patch('a.ts', 'five') + patch('b.ts') + patch('c.ts'));
+    emitFriction(x.controller, run, 'Retained high-count hotspot');
+    await until(() => x.inputs[2], Boolean, 'fifth file revision reaches the hotspot threshold');
+    assert.deepEqual(x.inputs[2].trajectory_rollup?.file_hotspots, [{ file: 'src/a.ts', count: 5, turns: 1 }]);
+  } finally { x.cleanup(); }
+});
+
+test('a legacy cumulative diff resets same-turn work repetition on the first edit beyond the saved patches', async () => {
+  const x = world();
+  try {
+    x.w.rt.config.wish_loop!.checkpoint_kinds = ['friction'];
+    x.w.rt.config.wish_loop!.stalled_tools = 10000;
+    await x.bind();
+    const run = await x.send();
+    const emit = (diff: string) => x.controller.event(run.thread_id, run.turn_id, 'turn/diff/updated', { diff });
+    const patch = (filename: string, content: string) => `diff --git a/src/${filename} b/src/${filename}\n@@ changes\n+${content}\n`;
+    const unchanged = Array.from({ length: 130 }, (_, index) => patch(`file-${index}.ts`, 'unchanged'));
+    const initial = unchanged.join('') + patch('tail.ts', 'first edit');
+    emit(initial);
+    const command = (i: number) => {
+      x.controller.event(run.thread_id, run.turn_id, 'item/completed', {
+        item: { type: 'commandExecution', id: `same-test-${i}`, command: 'npm test', status: 'completed', exitCode: 0 },
+      });
+    };
+    for (let i = 0; i < 4; i++) command(i);
+    const legacy = JSON.parse(fs.readFileSync(x.bridge.file, 'utf8'));
+    const legacyRollup = (Object.values(legacy.bindings)[0] as { loop: LoopState }).loop.trajectory_rollup!;
+    const originalFingerprint = legacyRollup.diff_fingerprint;
+    delete legacyRollup.diff_fingerprint;
+    fs.writeFileSync(x.bridge.file, JSON.stringify(legacy));
+    x.restart();
+    await x.bridge.call('wish_status', { ...x.a, refresh: true });
+    const rollup = x.bridge.relayBinding(x.a).loop!.trajectory_rollup!;
+    assert.equal(rollup.diff_fingerprint, undefined);
+    emitFriction(x.controller, run, 'Work repeats before the first new diff');
+    const before = await until(() => x.inputs[0], Boolean, 'cumulative repeat reaches the evaluator');
+    assert.deepEqual(before.trajectory_rollup?.repeated_work, [{ work: 'npm test', turns: 1, count: 4 }]);
+    assert.equal(Object.keys(rollup.diff_file_digests!).length, 128);
+    assert.ok(!Object.hasOwn(rollup.diff_file_digests!, 'src/tail.ts'));
+    const changed = unchanged.join('') + patch('tail.ts', 'second edit');
+    emit(changed);
+    emitFriction(x.controller, run, 'Only an unsampled patch section changed');
+    const after = await until(() => x.inputs[1], Boolean, 'substantive tail edit reaches the evaluator');
+    assert.deepEqual(after.trajectory_rollup?.repeated_work, []);
+    assert.equal(rollup.work_counts?.['npm test'].count, 4);
+    assert.notEqual(rollup.diff_fingerprint, originalFingerprint);
+    const stored = (Object.values(JSON.parse(fs.readFileSync(x.bridge.file, 'utf8')).bindings)[0] as { loop: LoopState }).loop;
+    assert.equal(Object.keys(stored.trajectory_rollup!.diff_file_digests!).length, 128);
+    const migrated = stored.trajectory_rollup!.diff_fingerprint!;
+    assert.match(migrated, /^[a-f0-9]{64}$/);
+    for (let i = 4; i < 8; i++) command(i);
+    const priorSteps = rollup.steps;
+    delete rollup.diff_fingerprint;
+    emit(changed);
+    assert.equal(rollup.diff_fingerprint, migrated, 'an identical legacy replay backfills the fingerprint');
+    assert.equal(rollup.steps, priorSteps, 'an identical replay does not advance cadence');
+    emit([unchanged[1], unchanged[0], ...unchanged.slice(2)].join('') + patch('tail.ts', 'second edit'));
+    assert.equal(rollup.diff_fingerprint, migrated);
+    assert.equal(rollup.work_counts?.['npm test'].since_edit, 4, 'reordering patch sections preserves the work count');
+  } finally { x.cleanup(); }
+});
+
+test('a completed native edit resets tool stall and starts a fresh test comparison', async () => {
+  const x = world();
+  try {
+    x.w.rt.config.wish_loop!.stalled_tools = 2;
+    x.w.rt.config.wish_loop!.checkpoint_kinds = ['friction'];
+    await x.bind();
+    const run = await x.send();
+    const binding = x.bridge.relayBinding(x.a);
+    const item = (value: object) => x.controller.event(run.thread_id, run.turn_id, 'item/completed', { item: value });
+    const command = (id: string, command = 'npm test', exitCode = 0) => item({
+      type: 'commandExecution', id, command, status: 'completed', exitCode,
+    });
+    const edit = (id: string, status = 'completed') => item({ type: 'fileChange', id, status, changes: [{ path: 'src/a.ts' }] });
+    command('explore-1', 'git status');
+    command('explore-2', 'git status');
+    assert.equal(x.bridge.loop.isStalled(binding.loop, run.turn_id), true);
+    await until(() => x.inputs[0], Boolean, 'initial tools are stalled');
+    edit('rejected-edit', 'failed');
+    assert.equal(x.bridge.loop.isStalled(binding.loop, run.turn_id), true);
+    edit('effective-edit');
+    assert.equal(x.bridge.loop.isStalled(binding.loop, run.turn_id), false);
+    command('first-green');
+    command('repeated-green');
+    edit('next-edit');
+    command('tdd-green');
+    command('other-green', 'npm run check');
+    command('same-command-one');
+    assert.equal(x.bridge.loop.isStalled(binding.loop, run.turn_id), false);
+    command('same-command-two');
+    assert.equal(x.bridge.loop.isStalled(binding.loop, run.turn_id), true);
+    command('same-command-three');
+    await until(() => x.inputs[1], Boolean, 'same commands between edits are stalled');
+    assert.deepEqual(x.inputs[1].trajectory_rollup?.repeated_work, [{ work: 'npm test', turns: 1, count: 4 }]);
+  } finally { x.cleanup(); }
+});
+
+test('edit-test-fix cycles reset same-turn work repetition and automatic rework retains cross-turn counts', async () => {
+  const x = world(undefined, true);
+  try {
+    x.w.rt.config.wish_loop!.checkpoint_kinds = ['friction', 'outcome'];
+    await x.bind();
+    const first = await x.send();
+    const command = (run: typeof first, id: string) => x.controller.event(run.thread_id, run.turn_id, 'item/completed', {
+      item: { type: 'commandExecution', id, command: 'npm test', status: 'completed', exitCode: 0 },
+    });
+    const diff = (revision: number) => x.controller.event(first.thread_id, first.turn_id, 'turn/diff/updated', {
+      diff: `diff --git a/a.ts b/a.ts\n@@ changes\n+revision ${revision}\n`,
+    });
+    for (let i = 0; i < 5; i++) {
+      if (i % 2 === 0) diff(i);
+      else x.controller.event(first.thread_id, first.turn_id, 'item/completed', {
+        item: { type: 'fileChange', id: `edit-${i}`, status: 'completed', changes: [{ path: 'a.ts' }] },
+      });
+      command(first, `test-${i}`);
+    }
+    emitFriction(x.controller, first, 'Review completed edit-test cycles');
+    const observed = await until(() => x.inputs[0], Boolean, 'edit-test cycles reach the evaluator');
+    assert.deepEqual(observed.trajectory_rollup?.repeated_work, []);
+    x.output.next = async () => assessment('AUDIT');
+    finish(x.controller, first);
+    const audit = await until(() => x.status(true).catch(() => null), (status) => status?.status === 'running', 'completed turn is audited');
+    x.auditor.complete(audit.thread_id, audit.turn_id, localFailure);
+    const second = await until(x.status, (status) => status.status === 'running' && status.turn_id !== first.turn_id, 'automatic rework keeps the milestone');
+    x.output.next = async () => assessment('CONTINUE_SILENT');
+    command(second, 'test-next-turn');
+    emitFriction(x.controller, second, 'Review work across both turns');
+    const later = await until(() => x.inputs.filter(({ terminal }) => !terminal)[1], Boolean, 'next turn reaches the evaluator');
+    assert.deepEqual(later.trajectory_rollup?.repeated_work, [{ work: 'npm test', turns: 2, count: 6 }]);
+  } finally { x.cleanup(); }
+});
+
+test('an explicit same-turn steer clears compaction pressure and preserves the active worktree baseline', async () => {
+  const x = world(sentinelFault('keyless'), true);
+  try {
+    await x.bind();
+    const run = await x.send();
+    const loop = x.bridge.relayBinding(x.a).loop!;
+    const baseline = structuredClone(loop.baseline);
+    assert.ok(baseline?.snapshot.git_head);
+    fs.writeFileSync(path.join(x.a.workspace, 'base.txt'), 'changed after the initial baseline');
+    const itemSignal = (id: string) => x.controller.event(run.thread_id, run.turn_id, 'item/completed', {
+      item: { type: 'contextCompaction', id },
+    });
+    itemSignal('first');
+    await until(() => x.delivered[0], Boolean, 'first compaction emits a loop notice');
+    itemSignal('second');
+    const circuit = (await until(() => x.delivered[1], Boolean, 'second compaction opens the circuit')).packet;
+    assert.equal(circuit.detail, 'repeated_compaction');
+    assert.equal(loop.trajectory_rollup?.compaction_alias?.id, 'second');
+    const steer = await x.bridge.call('wish_send', { ...x.a, ...contract, context_pointers: ['src/updated.ts:2'] });
+    assert.equal(steer.turn_id, run.turn_id);
+    assert.equal(steer.evidence.run_id, run.evidence.run_id);
+    assert.equal(steer.loop.circuit_open, null);
+    assert.equal(steer.loop.circuit_detail, null);
+    assert.equal(steer.loop.wake_count, 0);
+    assert.equal(loop.trajectory_rollup?.compactions, undefined);
+    assert.equal(loop.trajectory_rollup?.compaction_turns, undefined);
+    assert.equal(loop.trajectory_rollup?.compaction_alias, undefined);
+    assert.deepEqual(loop.baseline, baseline);
+    itemSignal('second');
+    assert.equal(loop.trajectory_rollup?.compactions, undefined);
+    itemSignal('third');
+    const notice = (await until(() => x.delivered[2], Boolean, 'post-steer compaction reaches its checkpoint')).packet;
+    assert.equal(notice.type, 'loop_error');
+    assert.equal(loop.trajectory_rollup?.compactions, 1);
+    assert.equal((await x.status()).loop.circuit_open, null);
+    itemSignal('fourth');
+    const reopened = (await until(() => x.delivered[3], Boolean, 'next compaction opens a new circuit')).packet;
+    assert.equal(reopened.detail, 'repeated_compaction');
+    assert.notEqual(reopened.event_id, circuit.event_id);
   } finally { x.cleanup(); }
 });
 
@@ -2723,6 +3387,30 @@ test('two distinct native compaction item IDs in one turn escalate even with ano
     threadSignal();
     const notice = await until(() => x.delivered[1], Boolean, 'second actual compaction escalates');
     assert.equal(notice.packet.detail, 'repeated_compaction');
+  } finally { x.cleanup(); }
+});
+
+test('the configured compaction limit controls escalation and its reported limit', async () => {
+  const x = world(sentinelFault('keyless'));
+  try {
+    x.w.rt.config.wish_loop!.compaction_limit = 3;
+    await x.bind();
+    const run = await x.send();
+    for (let count = 1; count <= 3; count++) {
+      x.controller.event(run.thread_id, run.turn_id, 'item/completed', { item: { type: 'contextCompaction', id: `compaction-${count}` } });
+      const { packet } = await until(() => x.delivered[count - 1], Boolean, `compaction ${count} produces a notice`);
+      const detail = (await x.status()).loop.circuit_detail;
+      if (count < 3) {
+        assert.equal(packet.type, 'loop_error');
+        assert.equal(detail, null);
+      } else {
+        assert.equal(packet.type, 'circuit_open');
+        assert.equal(detail.code, 'repeated_compaction');
+        assert.equal(detail.counters.compactions, 3);
+        assert.equal(detail.counters.compaction_turns, 1);
+        assert.equal(detail.limits.compactions, 3);
+      }
+    }
   } finally { x.cleanup(); }
 });
 

@@ -7,8 +7,10 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { wishLoopTunable } from '../config.ts';
 import type { Config } from '../config.ts';
 import type { WishContract } from './bridge.ts';
+import { credentialFilter } from './handoff.ts';
 import { clip, trajectoryPacket } from './trajectory.ts';
 import type { TrajectoryRollup } from './trajectory.ts';
+import { diagnosticText, redactDiagnosticText } from './wake.ts';
 
 export { clip } from './trajectory.ts';
 
@@ -139,10 +141,10 @@ export function parseAssessment(json: string, config?: Config['wish_loop']): Ass
   return assessmentOf(parseResponseObject(json), config);
 }
 
-function assessmentOf(value: Record<string, unknown>, config: Config['wish_loop']): Assessment {
+function assessmentOf(value: Record<string, unknown>, config: Config['wish_loop'], clean?: (text: string) => string): Assessment {
   const { action, reason, category } = value;
   if (typeof reason !== 'string' || !reason.trim()) throw new ResponseFormatError('DS reason must be a nonempty string');
-  const clippedReason = clipUtf8(reason.trim(), wishLoopTunable(config, 'ds_reason_max_bytes'));
+  const clippedReason = clipUtf8(redactDiagnosticText(reason, clean).trim(), wishLoopTunable(config, 'ds_reason_max_bytes'));
   if (action === 'CONTINUE_SILENT' || action === 'AUDIT') return { action, reason: clippedReason };
   if (action !== 'WAKE_WISH') throw new ResponseFormatError('Unsupported DS action');
   const wakeReason = wakeReasons.find(kind => kind === category);
@@ -164,16 +166,49 @@ function assessmentOf(value: Record<string, unknown>, config: Config['wish_loop'
     memento: { attempted: items('attempted'), pitfalls: items('pitfalls'), baseline_pointers: items('baseline_pointers') } };
 }
 
-export type SentinelErrorCode = 'timeout' | 'http_4xx' | 'http_5xx' | 'invalid_json' | 'incomplete_stop' |
+export type SentinelErrorCode = 'timeout' | 'http_401' | 'http_403' | 'http_429' | 'http_4xx' | 'http_5xx' | 'invalid_json' | 'incomplete_stop' |
   'connection_failed' | 'invalid_config' | 'credential_leak' | 'keyless' | 'packet_too_large' | 'unknown';
 export type SentinelFailure = { sentinel_error: true; code: SentinelErrorCode; message?: string } & (
   { unavailable: 'keyless' | 'timeout' | 'failed'; reason?: string } | { unavailable: 'packet_too_large'; error: string }
 );
-export type Evaluation = { assessment: Assessment } | SentinelFailure;
+export type Evaluation = { assessment: Assessment; diagnostic_reason?: string } | SentinelFailure;
 
 function unavailable(code: SentinelErrorCode, reason: string = code, message?: string): SentinelFailure {
   if (code === 'keyless') return { unavailable: 'keyless', sentinel_error: true, code };
   return { unavailable: code === 'timeout' ? 'timeout' : 'failed', reason, sentinel_error: true, code, ...(message && { message }) };
+}
+
+function diagnosticMessage(message: unknown, key: string, redact: (text: string) => string, budget = 500) {
+  if (typeof message !== 'string') return undefined;
+  const clean = redactDiagnosticText(message, redact)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim();
+  return clean && !clean.includes(key) ? clipUtf8(clean, budget) : undefined;
+}
+
+function httpFailure(response: Response, key: string, redact: (text: string) => string) {
+  const { status, statusText } = response;
+  const family = Math.floor(status / 100);
+  const code = status === 401 ? 'http_401' : status === 403 ? 'http_403' : status === 429 ? 'http_429' :
+    family === 4 ? 'http_4xx' : family === 5 ? 'http_5xx' : 'unknown';
+  // Error bodies can echo private request content. Retain only the HTTP status line.
+  void response.body?.cancel().catch(() => {});
+  return unavailable(code, code === 'unknown' ? `http_${family}xx` : code,
+    diagnosticMessage(`HTTP ${status} ${statusText}`, key, redact));
+}
+
+function transportFailure(error: unknown, key: string, redact: (text: string) => string, reason = 'connection_failed') {
+  const failure = responseObject(error) ? error : { message: error };
+  const cause = responseObject(failure.cause) ? failure.cause : undefined;
+  const details = [diagnosticMessage(failure.message, key, redact, 180), diagnosticMessage(failure.code, key, redact, 64),
+    diagnosticMessage(cause?.code, key, redact, 64), diagnosticMessage(cause?.message ?? failure.cause, key, redact, 180)]
+    .filter(Boolean);
+  const message = [...new Set(details)].join(': ');
+  // Node fetch rejects HTTP redirects before exposing a Response in redirect-error mode.
+  if (reason === 'connection_failed' && cause?.message === 'unexpected redirect') {
+    return unavailable('unknown', 'http_3xx', message);
+  }
+  return unavailable('connection_failed', reason, message);
 }
 
 export function completionEndpoint(base: unknown): string | undefined {
@@ -249,24 +284,36 @@ export class WishEvaluator {
       const rawKey = this.key();
       const key = typeof rawKey === 'string' ? rawKey.trim() : '';
       if (!/^[A-Za-z0-9._~+/-]+=*$/.test(key)) return unavailable('keyless');
+      const homeFilter = this.home ? credentialFilter(this.home) : undefined;
+      const encodedKey = encodeURIComponent(key);
+      const redact = (text: string) => {
+        const safe = text.replaceAll(encodedKey, '[redacted]').replaceAll(key, '[redacted]');
+        return homeFilter ? homeFilter(safe) : safe;
+      };
       const request = async (requestBody: string): Promise<Evaluation | { incomplete: true; length: boolean }> => {
         timeout.throwIfAborted();
         phase = 'connection_failed';
-        const response = await this.fetcher(endpoint, {
-          method: 'POST', redirect: 'error', signal: timeout,
-          headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
-          body: requestBody,
-        });
-        timeout.throwIfAborted();
-        if (!response.ok) {
-          const family = Math.floor(response.status / 100);
-          const code = family === 4 ? 'http_4xx' : family === 5 ? 'http_5xx' : 'unknown';
-          if (family === 5) void response.body?.cancel().catch(() => {});
-          return unavailable(code, 'http_' + family + 'xx');
+        let response: Response;
+        try {
+          response = await this.fetcher(endpoint, {
+            method: 'POST', redirect: 'error', signal: timeout,
+            headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+            body: requestBody,
+          });
+        } catch (error) {
+          timeout.throwIfAborted();
+          return transportFailure(error, key, redact);
         }
+        timeout.throwIfAborted();
+        if (!response.ok) return httpFailure(response, key, redact);
         phase = 'invalid_json';
-        const responseBody = await response.text().catch(() => undefined);
-        if (responseBody === undefined) return timeout.aborted ? unavailable('timeout') : unavailable('connection_failed', 'invalid_json');
+        let responseBody: string;
+        try {
+          responseBody = await response.text();
+        } catch (error) {
+          timeout.throwIfAborted();
+          return transportFailure(error, key, redact, 'invalid_json');
+        }
         timeout.throwIfAborted();
         try {
           let payload: unknown;
@@ -278,9 +325,11 @@ export class WishEvaluator {
             return { incomplete: true, length: choice?.finish_reason === 'length' };
           }
           const value = parseResponseObject(content);
-          const assessment = assessmentOf(value, config);
+          const assessment = assessmentOf(value, config, redact);
           if (JSON.stringify(value).includes(key) || JSON.stringify(assessment).includes(key)) return unavailable('credential_leak', 'invalid_json');
-          return { assessment };
+          // Circuit diagnostics have their own cap. Ordinary wake reasons still use the assessment budget.
+          const diagnostic_reason = assessment.action === 'WAKE_WISH' ? diagnosticText(value.reason, redact) : null;
+          return { assessment, ...(diagnostic_reason && diagnostic_reason.length > assessment.reason.length && { diagnostic_reason }) };
         } catch (error) {
           if (!(error instanceof ResponseFormatError)) throw error;
           const message = error.message.includes(key) ? undefined : error.message;
@@ -289,7 +338,8 @@ export class WishEvaluator {
       };
       const withRetries = async () => {
         let formatRetries = wishLoopTunable(config, 'ds_format_retries');
-        let retriedHttp = false;
+        let retriedTransport = false;
+        let retriedServerError = false;
         let retriedIncomplete = false;
         let requestBody = body(packet, original);
         for (;;) {
@@ -301,8 +351,11 @@ export class WishEvaluator {
             requestBody = Buffer.byteLength(fallbackBody) <= maxBytes ? fallbackBody : body(pack(fallback), fallback);
           } else if ('assessment' in result) {
             return result;
-          } else if (result.code === 'http_5xx' && !retriedHttp) {
-            retriedHttp = true;
+          } else if ((result.code === 'connection_failed' || result.code === 'http_429') && !retriedTransport) {
+            retriedTransport = true;
+            await pause(200, undefined, { signal: timeout });
+          } else if (result.code === 'http_5xx' && !retriedServerError) {
+            retriedServerError = true;
             await pause(200, undefined, { signal: timeout });
           } else if (result.code === 'invalid_json' && formatRetries > 0) {
             formatRetries--;

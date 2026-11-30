@@ -13,7 +13,15 @@ export interface BackendTurn extends Pick<OpenSessionOptions, 'mode' | 'model' |
   text: string;
   attachments: WorkbenchUpload[];
   contextPointers: string[];
+  onLateFirstTurn?: (outcome: WorkbenchTurnResult | FirstTurnRejected) => void;
 }
+
+export class FirstTurnRejected extends Error {
+  readonly code: string;
+  constructor(message: string, code = 'first_turn_rejected') { super(message); this.code = code; }
+}
+
+export type BackendTurnReceipt = WorkbenchTurnResult & { firstTurnFailure?: { code: string; detail?: string } };
 
 export interface BackendSession extends OpenSessionOptions {
   sessionId: string | null;
@@ -24,9 +32,9 @@ export interface BackendSession extends OpenSessionOptions {
 
 export interface BackendPlugin {
   openSession(opts: OpenSessionOptions): Promise<BackendSession>;
-  sendTurn(session: BackendSession, turn: BackendTurn): Promise<WorkbenchTurnResult>;
+  sendTurn(session: BackendSession, turn: BackendTurn): Promise<BackendTurnReceipt>;
   streamEvents(session: BackendSession, onEvent: (event: RunStreamEvent) => void): () => void;
-  closeSession(session: BackendSession): Promise<void>;
+  closeSession(session: BackendSession, releaseOwnedTransport?: boolean): Promise<void>;
   compactSession?(session: BackendSession): Promise<void>;
   openNative?(session: BackendSession): Promise<unknown>;
 }

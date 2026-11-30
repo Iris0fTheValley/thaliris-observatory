@@ -1,4 +1,5 @@
 import { DEFAULT_LOOPBACK_HOST, DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
+import { redactDiagnosticQuery } from '../../../shared/diagnostic-query.ts';
 import { spawn } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
 import path from 'node:path';
@@ -27,6 +28,7 @@ export type WakeConfig = {
 };
 export interface WakePacket {
   event_id: string;
+  ts?: string;
   type: WakeType;
   workspace: string;
   session: string;
@@ -55,7 +57,7 @@ export function wishSessionKey(workspace: string, session: string) {
   return createHash('sha256').update(JSON.stringify([pathIdentity(path.resolve(workspace)), session])).digest('hex');
 }
 
-type TransportResult = { result: 'delivered' | 'failed' | 'timeout'; reason?: string; exit_code?: number | null; http_status?: number };
+type TransportResult = { result: 'delivered' | 'failed' | 'timeout'; reason?: string; detail?: string; exit_code?: number | null; http_status?: number };
 type Attempt = Omit<TransportResult, 'result'> & {
   client_kind?: ClientKind;
   mode: 'command' | 'webhook' | 'gui' | 'notify_only' | 'unconfigured';
@@ -66,7 +68,7 @@ type Attempt = Omit<TransportResult, 'result'> & {
   finished_at?: string;
 };
 export type Delivery = { mode: 'notify_only' | 'webhook' | 'command' | 'last_dispatcher' | 'relay'; result: TransportResult['result'] | 'notified' | 'sending'; exit_code?: number | null; attempts?: Attempt[]; relay_status?: 'accepted' | 'completed' | 'failed' | 'blocked' | 'unknown' };
-export interface WakeRecord { packet: WakePacket; delivery?: Delivery; desktop_ack_at?: string }
+export interface WakeRecord { packet: WakePacket; ts?: string; delivery?: Delivery; desktop_ack_at?: string }
 export function isDispatcherWake(type: WakeType) {
   return type === 'WAKE_WISH' || type === 'audit_pass';
 }
@@ -79,6 +81,42 @@ export function requiresDesktopAck(record: WakeRecord) {
     hasRelayNotification(delivery));
 }
 type RoutingHooks = { progress(delivery: Delivery): void; canRoute(): boolean; relay?(): Promise<Delivery> };
+
+const unsafeDiagnosticCharacters = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g;
+const unsafePointerCharacters = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/;
+const diagnosticPointerLimit = 4096;
+
+export function redactDiagnosticText(text: string, clean = (value: string) => value): string {
+  const sanitized = clean(text)
+    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi, '[redacted]')
+    .replace(/\b([a-z][a-z\d+.-]*:\/\/)[^/\s@?#]+@/gi, '$1[redacted]@');
+  return redactDiagnosticQuery(sanitized)
+    .replace(/\b((?:Bearer|Basic)\s+)(?:\[redacted\]|[^\s,;"'()}\]]+)/gi, '$1[redacted]')
+    .replace(/(?<![\w./\\-])(["']?(?:[\w.-]*(?:api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|password|passwd|authorization|credential|secret|token|signature)|(?:set[-_])?cookie)["']?\s*[:=]\s*)(?:\[redacted\]|(?:Bearer|Basic)\s+\[redacted\]|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;}&\]]+)/gi, '$1[redacted]')
+    .replace(/\b(?:sk-[\w-]{8,}|gh[pousr]_[\w-]{8,}|github_pat_[\w-]{8,}|xox[bpars]-[\w-]{8,}|AKIA[0-9A-Z]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)(?![\w-])/g, '[redacted]')
+    .replace(unsafeDiagnosticCharacters, ' ')
+    .toWellFormed();
+}
+
+export function diagnosticText(value: unknown, clean?: (text: string) => string) {
+  if (typeof value !== 'string') return null;
+  const text = redactDiagnosticText(value, clean).trim();
+  return text ? text.slice(0, DEFAULT_WISH_LOOP.diagnosticBodyLimit).toWellFormed() : null;
+}
+
+export function diagnosticPointer(value: unknown, clean?: (text: string) => string) {
+  if (typeof value !== 'string' || value.length > diagnosticPointerLimit || unsafePointerCharacters.test(value)) return null;
+  const pointer = redactDiagnosticText(value, clean).trim();
+  if (!pointer || pointer.length > diagnosticPointerLimit || /^(?:javascript|vbscript|data):/i.test(pointer)) return null;
+  return pointer;
+}
+
+export function relayErrorDetail(error: unknown, clean?: (text: string) => string) {
+  if (!(error instanceof Error)) return diagnosticText(error, clean) ?? undefined;
+  const cause = error.cause instanceof Error ? error.cause as NodeJS.ErrnoException : undefined;
+  const code = (error as NodeJS.ErrnoException).code;
+  return diagnosticText([...new Set([error.message, code, cause?.message, cause?.code].filter(Boolean))].join(' · '), clean) ?? undefined;
+}
 
 const guiClients = new Set<ClientKind>(['claude-desktop', 'codex-desktop', 'antigravity']);
 const validArgument = (value: unknown): value is string => typeof value === 'string' && value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(value);
@@ -144,7 +182,16 @@ export class WishWake {
     const dispatch = !forceNotify && isDispatcherWake(packet.type);
     if (dispatch && (mode === 'relay' || mode === 'last_dispatcher') && routing?.relay) {
       routing.progress({ mode: 'relay', result: 'sending' });
-      const delivery = await routing.relay();
+      let delivery: Delivery;
+      try { delivery = await routing.relay(); }
+      catch (error) {
+        const now = new Date().toISOString();
+        const secret = this.secret();
+        const detail = relayErrorDetail(error, secret ? text => text.replaceAll(secret, '[redacted]') : undefined);
+        delivery = { mode: 'relay', result: 'failed', relay_status: 'unknown', attempts: [{
+          mode: 'notify_only', result: 'notified', reason: 'relay_outcome_unknown', ...(detail && { detail }), started_at: now, finished_at: now,
+        }] };
+      }
       routing.progress(delivery);
       if (delivery.result === 'notified' || hasRelayNotification(delivery)) this.notify(packet);
       return delivery;

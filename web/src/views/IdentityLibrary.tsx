@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import type { ReactNode } from 'react';
 import { Link, useLocation, useSearch } from 'wouter';
 import { identityItems } from '../../../shared/api.ts';
 import { Shell } from '../components/Shell.tsx';
+import { Markdown } from '../components/Markdown.tsx';
 import { Empty, ErrorBox, Loading, Seg, Sens } from '../components/ui.tsx';
 import { amendIdentity, draftIdentity, useIdentities, useIdentityDetail, useIdentityModels } from '../lib/api.ts';
 import type { IdentityDetail, IdentityDraftInput, IdentityDraftSelection, IdentityProvider, IdentityState } from '../lib/api.ts';
@@ -13,68 +13,6 @@ const statusLabels: Record<IdentityState, string> = {
   ABSENT: '未建立', CURRENT: '当前', DRIFTED: '存在漂移', INVALID: '需核对',
 };
 const href = (workspace: string) => '/identities?workspace=' + encodeURIComponent(workspace);
-
-function inline(text: string) {
-  return text.split(/(\x60[^\x60]+\x60|\*\*[^*]+\*\*|\*[^*]+\*)/g).map((part, i) => {
-    if (i % 2 === 0) return part;
-    if (part.startsWith('\x60')) return <code key={i}>{part.slice(1, -1)}</code>;
-    if (part.startsWith('**')) return <strong key={i}>{part.slice(2, -2)}</strong>;
-    return <em key={i}>{part.slice(1, -1)}</em>;
-  });
-}
-
-function Markdown({ text }: { text: string }) {
-  const blocks: ReactNode[] = [];
-  const lines = text.split(/\r\n|\n|\r/);
-  const heading = /^ {0,3}(#{1,6})[ \t]+(.+?)\s*$/;
-  const fence = /^ {0,3}(\x60{3,}|~{3,})/;
-  const bullet = /^\s*[-+*]\s+/;
-  const numbered = /^\s*\d+[.)]\s+/;
-  const quote = /^ {0,3}> ?/;
-  const rule = /^ {0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
-  const special = [heading, fence, bullet, numbered, quote, rule];
-  let index = 0;
-  const take = (match: (line: string) => boolean) => {
-    const group = [];
-    while (index < lines.length && match(lines[index])) group.push(lines[index++]);
-    return group;
-  };
-  while (index < lines.length) {
-    const key = index;
-    const line = lines[index];
-    const h = heading.exec(line);
-    const f = fence.exec(line);
-    if (!line.trim()) index++;
-    else if (h) {
-      index++;
-      const Tag = (['h2', 'h3', 'h4', 'h5', 'h6', 'h6'] as const)[h[1].length - 1];
-      blocks.push(<Tag key={key}>{inline(h[2].replace(/[ \t]+#+$/, ''))}</Tag>);
-    } else if (f) {
-      index++;
-      const marker = f[1];
-      const close = new RegExp('^ {0,3}' + marker[0] + '{' + marker.length + ',}\\s*$');
-      const content = take(row => !close.test(row));
-      if (index < lines.length) index++;
-      blocks.push(<pre key={key}><code>{content.join('\n')}</code></pre>);
-    } else if (bullet.test(line) || numbered.test(line)) {
-      const ordered = numbered.test(line);
-      const Tag = ordered ? 'ol' : 'ul';
-      const marker = ordered ? numbered : bullet;
-      blocks.push(<Tag key={key}>{take(row => marker.test(row)).map((row, i) =>
-        <li key={i}>{inline(row.replace(marker, ''))}</li>)}</Tag>);
-    } else if (quote.test(line)) {
-      blocks.push(<blockquote key={key}>{inline(take(row => quote.test(row)).map(row => row.replace(quote, '')).join('\n'))}</blockquote>);
-    } else if (rule.test(line)) {
-      index++;
-      blocks.push(<hr key={key} />);
-    } else {
-      index++;
-      const rest = take(row => !!row.trim() && !special.some(pattern => pattern.test(row)));
-      blocks.push(<p key={key}>{inline([line, ...rest].join('\n'))}</p>);
-    }
-  }
-  return <article className="identity-markdown sensitive">{blocks}</article>;
-}
 
 const initialAnswers = { coreGoal: '', boundaries: '', evolvingDirections: '' };
 const prompts = {
@@ -268,7 +206,7 @@ function WorkspaceIdentity({ workspace }: { workspace: string }) {
     {query.error && <div className="card-body"><ErrorBox error={query.error} /></div>}
     {savedVersion !== undefined && <SavedIdentity version={savedVersion} />}
     {base ? <IdentityEditor base={base} onCancel={() => setBase(undefined)} onSaved={version => { setSavedVersion(version); setBase(undefined); }} />
-      : detail?.text ? <Markdown text={detail.text} />
+      : detail?.text ? <Markdown className="identity-markdown sensitive" text={detail.text} />
       : detail && <Empty title={detail.state === 'ABSENT' ? '当前仓库尚未建立项目身份' : '当前仓库没有可显示的身份正文'} />}
   </section>;
 }

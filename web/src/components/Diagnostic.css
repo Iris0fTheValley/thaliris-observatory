@@ -1,0 +1,14 @@
+.diagnostic { min-width: 0; max-width: 100%; overflow-wrap: anywhere; color: var(--ink-2); font-size: 12px; }
+.diagnostic-summary { margin: 0; }
+.diagnostic-log { margin-block: 3px; }
+.diagnostic-log summary, .diagnostic-button { color: var(--accent-ink); cursor: pointer; font-size: inherit; }
+.diagnostic-log summary { width: fit-content; max-width: 100%; }
+.diagnostic-button { background: transparent; border: 0; padding: 0; text-align: start; }
+.diagnostic-button:hover { text-decoration: underline; }
+.diagnostic-controls { display: flex; flex-wrap: wrap; gap: 3px 9px; margin-block: 5px; }
+.diagnostic-log pre { margin: 4px 0; max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.diagnostic .diagnostic-evidence { display: flex; flex-wrap: wrap; gap: 3px 10px; margin: 5px 0 0; padding: 0; list-style: none; }
+.diagnostic .diagnostic-evidence > li { min-width: 0; padding: 0; background: none; }
+.diagnostic-evidence button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.diagnostic-private { color: var(--ink-3); }
+.wb-alert-row > .diagnostic, .ov-alerts li > .diagnostic { flex-basis: 100%; }

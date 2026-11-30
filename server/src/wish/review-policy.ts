@@ -31,7 +31,8 @@ function eligibleLocation(file: unknown, line: unknown): file is string {
     Number.isSafeInteger(line) && Number(line) > 0;
 }
 
-export async function classifyAuditFailure(workspace: string, excerpt: string): Promise<{ rework?: Rework; locations: string[] }> {
+export async function classifyAuditFailure(workspace: string, excerpt: string, cleanIssue = (issue: string) => issue):
+  Promise<{ rework?: Rework; locations: string[] }> {
   const data = marker(excerpt, 'REWORK_FINDINGS');
   const locations = new Set<string>();
   for (const match of excerpt.matchAll(/(?:^|[\s\x60("'“])([\p{L}\d_.-]+(?:[\\/][\p{L}\d_. -]+)*\.[A-Za-z0-9]+):([1-9]\d*)/gmu)) {
@@ -57,7 +58,7 @@ export async function classifyAuditFailure(workspace: string, excerpt: string): 
         allValid = false;
         continue;
       }
-      findings.push({ file: normalized, line, issue: issue.slice(0, 500).toWellFormed() });
+      findings.push({ file: normalized, line, issue: cleanIssue(issue).slice(0, 500).toWellFormed() });
     } catch { allValid = false; }
   }
   return { ...(allValid && { rework: { kind: data.kind, findings } }), locations: [...locations] };

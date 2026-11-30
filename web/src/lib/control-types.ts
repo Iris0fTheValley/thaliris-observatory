@@ -1,4 +1,4 @@
-import type { CollectorStatus, IndexProgress, RunStatus } from '../../../shared/api.ts';
+import type { CollectorStatus, HandoffReason, IndexProgress, RunStatus, WishLoopPolicy, WorkbenchContinuityIndex, WorkbenchStagedHandoff } from '../../../shared/api.ts';
 
 export type WishTarget = { workspace: string; session: string };
 export type RelayKind = 'claude-code' | 'antigravity' | 'codex-desktop' | 'dsh';
@@ -34,17 +34,33 @@ export type WishReleaseResult = WishTarget & { thread_id: string; controller_thr
 export type WorkbenchAttention = WishTarget & { threadId: string | null; runId: string | null;
   reason?: string; eventId?: string; type: 'relay_failed' | 'circuit_open' | 'waiting_approval' | 'waiting_input' | 'audit_failed' | 'stalled' | 'desktop_trust' | 'authentication' };
 export type AntigravitySession = WishTarget & { session_id: string; updated_at: string; active: boolean; desktop_visibility: DesktopVisibility };
+export type WorkbenchAudit = { runId: string | null; status: 'fresh' | 'stale' | 'unknown'; verdict: 'PASS' | 'FAIL' | null };
+export type WorkbenchRetiredThread = {
+  threadId: string; retiredAt: string; retirementKind: 'new-session' | 'failed-new-session' | 'failed-empty';
+  replacementReason: string | null; runId: string | null; priorArchiveId: string | null; handoffArchiveId: string | null;
+  goal: string | null; latestAudit: WorkbenchAudit | null;
+};
+export type WorkbenchPendingNewSession = {
+  prepared: true; automaticHandoff: boolean; replacementReason: string | null; archiveId: string | null;
+  reason: HandoffReason | null; goal: string | null; remainingCount: number; contextPointerCount: number; newMemoryCount: number;
+  pluginId: string | null; firstTurnFailure: { threadId: string; reason: string } | null;
+};
 export type WorkbenchBinding = WishTarget & {
   threadId: string; runId: string | null; status: RunStatus | 'idle'; binding_ready: boolean; loop: LoopState; release: Release | null;
   last_dispatcher: Dispatcher | null; active_wish_peer: ActivePeer | null; relayAvailable: boolean;
-  latestAudit: { threadId: string; runId: string | null; status: 'fresh' | 'stale' | 'unknown'; verdict: 'PASS' | 'FAIL' | null } | null;
+  latestAudit: (WorkbenchAudit & { threadId: string }) | null;
   recentMessages: { runId: string; ts: string; text: string }[];
   pendingSession: { threadId: string; runId: string | null; status: RunStatus | 'idle' } | null;
-  retiredThreads: { threadId: string; retiredAt: string; retirementKind?: string; replacementReason?: string }[];
-  pendingNewSession: { prepared: true; automaticHandoff?: boolean; replacementReason?: string } | null;
-  handoff: { scheduled: boolean; milestone?: boolean; priorArchiveId?: string } | null;
+  retiredThreads: WorkbenchRetiredThread[];
+  pendingNewSession: WorkbenchPendingNewSession | null;
+  handoff: { scheduled: boolean; reason: HandoffReason | null; milestone: boolean; priorArchiveId: string | null;
+    contextTokens: number | null; contextWindow: number | null; completedAt: number | null;
+    compacting: boolean; memoryAtStart: string[] | null } | null;
+  contract: { goal: string; acceptanceTotal: number; acceptanceVerified: number; acceptanceFailed: number;
+    acceptanceUnknown: number; contextPointers: string[] } | null;
 };
-export type Workbench = { bindings: WorkbenchBinding[]; attention: WorkbenchAttention[]; antigravitySessions: AntigravitySession[] };
+export type Workbench = WorkbenchContinuityIndex & { loopPolicy?: WishLoopPolicy; bindings: WorkbenchBinding[]; attention: WorkbenchAttention[]; antigravitySessions: AntigravitySession[];
+  stagedHandoffs: WorkbenchStagedHandoff[] };
 export type ColdSummary = { available: true; doing: string; next_or_blocker: string }
   | { available: false; reason: 'keyless' | 'timeout' | 'failed' | 'binding_not_found' };
 
@@ -58,8 +74,8 @@ export type PromptKey = 'wishRules' | 'dsSentinel' | 'coldSummary' | 'wakeReport
 type PromptInfo = { key: PromptKey; label: string; value: string; defaultValue: string; isCustomized: boolean;
   applyMode: 'external' | 'hot'; storagePath: string };
 export type CheckpointKind = 'scope' | 'milestone' | 'friction' | 'outcome';
-export type LoopSettings = { loop_enabled: boolean; checkpoint_kinds: CheckpointKind[]; skip_cold_audit_on_internal_review: boolean;
-  cadence_steps: number; batch_ms: number; cross_module_files: number; stalled_tools: number; max_rework: number; max_wakes: number; max_packet_bytes: number };
+export type LoopSettings = WishLoopPolicy & { loop_enabled: boolean; checkpoint_kinds: CheckpointKind[]; skip_cold_audit_on_internal_review: boolean;
+  cadence_steps: number; batch_ms: number; cross_module_files: number; stalled_tools: number; max_packet_bytes: number };
 export type WakeMode = 'notify_only' | 'webhook' | 'command' | 'last_dispatcher' | 'relay';
 export type WakeRelaySettings = { wake: { mode: WakeMode }; fallback_order: ClientKind[]; antigravity_url: string;
   dsh_url: string; claude_executable: string; timeout_ms: number; desktop_notifications_enabled: boolean };

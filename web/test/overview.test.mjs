@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { workbenchIssues } from '../src/lib/statusModel.ts';
-import { liveRows, loopStatus, nativeQuota, overviewAlerts, sentinelStatus, taskStage } from '../src/views/overviewModel.ts';
+import { attentionDiagnostic, attentionWhy, shouldAlertSentinel, workbenchDiagnosticIssues, workbenchIssues } from '../src/lib/statusModel.ts';
+import { liveRows, loopStatus, nativeQuota, overviewAlertDiagnostic, overviewAlerts, sentinelStatus, taskStage } from '../src/views/overviewModel.ts';
 
 const at = '2026-01-01T01:00:00Z';
 const now = Date.parse(at);
@@ -34,7 +34,107 @@ test('overview surfaces each sentinel failure once and never converts it into a 
   assert.deepEqual(overviewAlerts({ attention: [relay, attention], bindings: [binding] }, loop), [relay, attention]);
   assert.deepEqual(overviewAlerts({ attention: [relay], bindings: [binding] }, loop).map(a => a.type), ['relay_failed', 'sentinel_error']);
   assert.equal(overviewAlerts(undefined, loop).length, 1);
-  assert.deepEqual(sentinelStatus(failed, now), { label: '哨兵异常', dot: 'err', note: '错误码：timeout · 连续 2 次' });
+  const status = sentinelStatus(failed, now);
+  assert.equal(status.label, '哨兵异常');
+  assert.equal(status.diagnosis.summary, '哨兵评估请求超时。');
+  assert.equal(status.diagnosis.facts, '连续异常 2 次');
+  assert.equal(status.diagnosis.info.code, 'timeout');
+});
+
+test('overview queues global sentinel failures at the binding threshold and keeps transient card diagnostics', () => {
+  assert.deepEqual(overviewAlerts(undefined, undefined), []);
+  assert.deepEqual(overviewAlerts(undefined, {}), []);
+
+  const timeout = { status: 'sentinel_error', last_code: 'timeout', last_reason: 'Request timed out', consecutive_errors: 1 };
+  assert.deepEqual(overviewAlerts(undefined, { sentinel: timeout }), []);
+  assert.deepEqual(sentinelStatus(timeout, now).diagnosis, {
+    info: { code: 'timeout', detail: 'Request timed out', ts: undefined },
+    summary: '哨兵评估请求超时。',
+    facts: '连续异常 1 次',
+  });
+
+  const escalated = [
+    { ...timeout, consecutive_errors: 2 },
+    ...['http_401', 'http_403', 'packet_too_large'].map(last_code => ({ ...timeout, last_code })),
+  ];
+  for (const sentinel of escalated) {
+    const alerts = overviewAlerts(undefined, { sentinel });
+    assert.deepEqual(alerts.map(({ type, code }) => ({ type, code })),
+      [{ type: 'sentinel_error', code: sentinel.last_code }]);
+  }
+  assert.deepEqual(overviewAlerts(undefined, { sentinel: { ...escalated[1], status: 'healthy' } }), []);
+});
+
+test('the first transient Sentinel failure retains a localized card diagnostic and only escalates at the threshold', () => {
+  const localized = new Set();
+  for (const code of ['http_401', 'http_403', 'http_429', 'http_4xx', 'http_5xx', 'timeout', 'connection_failed',
+    'invalid_json', 'incomplete_stop', 'packet_too_large', 'keyless', 'invalid_config', 'credential_leak', 'unknown']) {
+    const immediate = ['http_401', 'http_403', 'packet_too_large'].includes(code);
+    const sentinel = { status: 'sentinel_error', last_code: code, last_reason: 'Fixture diagnosis', consecutive_errors: 1 };
+    const status = sentinelStatus(sentinel, now);
+    const wb = { bindings: [{ threadId: 't', loop: { sentinel } }], attention: [] };
+    assert.equal(workbenchDiagnosticIssues(wb).intervention.length, Number(immediate), code);
+    assert.equal(status.diagnosis.info.detail, 'Fixture diagnosis');
+    assert.equal(status.diagnosis.summary, attentionWhy('sentinel_error', code));
+    assert.match(status.diagnosis.summary, /\p{Script=Han}/u);
+    localized.add(status.diagnosis.summary);
+    sentinel.consecutive_errors = 2;
+    assert.equal(workbenchDiagnosticIssues(wb).intervention.length, 1, code);
+  }
+  assert.equal(localized.size, 14);
+});
+
+test('Overview and Workbench use the projected Sentinel threshold and replacement immediate codes', () => {
+  const policy = { compaction_limit: 4, max_wakes: 3, max_rework: 3, sentinel_error_threshold: 3,
+    sentinel_immediate_codes: ['http_429'] };
+  for (const [code, count, queued] of [['timeout', 2, false], ['timeout', 3, true], ['http_401', 1, false],
+    ['packet_too_large', 1, false], ['http_429', 1, true]]) {
+    const sentinel = { status: 'sentinel_error', last_code: code, consecutive_errors: count };
+    const workbench = { loopPolicy: policy, attention: [], bindings: [{ threadId: 't', loop: { sentinel } }] };
+    assert.equal(workbenchDiagnosticIssues(workbench).intervention.length, Number(queued), code);
+    assert.equal(overviewAlerts(undefined, { policy, sentinel }).length, Number(queued), code);
+    assert.equal(shouldAlertSentinel({ ...sentinel, alerting: queued }), queued, code);
+  }
+});
+
+test('Workbench and Overview preserve full circuit diagnostic text beyond 600 characters', () => {
+  const workspace = 'C:/example';
+  const session = 'demo';
+  const reason = ['Acceptance issue 1 ' + 'a'.repeat(390), 'Acceptance issue 2 ' + 'b'.repeat(390), 'final audit evidence'].join('\n');
+  const circuit = { code: 'rework_limit', reason, triggered_at: at, pointers: ['repo/evidence.ts:21'],
+    wake_event_id: 'wake-1', counters: { rework_count: 3 }, limits: { max_rework: 3 } };
+  const binding = { workspace, session, threadId: 'controller', loop: { circuit_open: circuit.code, circuit_detail: circuit } };
+  const workbench = { attention: [], bindings: [binding] };
+  const loop = { bindings: [{ workspace, session, circuitOpen: true, circuitReason: circuit.code, circuitDetail: circuit }] };
+  const [workbenchAlert] = workbenchDiagnosticIssues(workbench).intervention;
+  const [overviewAlert] = overviewAlerts(undefined, loop);
+  for (const diagnostic of [attentionDiagnostic(workbenchAlert, binding), overviewAlertDiagnostic(overviewAlert, undefined, loop)]) {
+    assert.equal(diagnostic.info.reason, reason);
+    assert.equal(diagnostic.info.eventId, 'wake-1');
+    assert.deepEqual(diagnostic.info.pointers, ['repo/evidence.ts:21']);
+    assert.equal(diagnostic.facts, '返工 3 / 3');
+  }
+});
+
+test('Workbench and Overview use the effective compaction limit when a circuit has no recorded limit', () => {
+  const workspace = 'C:/example';
+  const session = 'demo';
+  const policy = { compaction_limit: 4, max_wakes: 3, max_rework: 3, sentinel_error_threshold: 2, sentinel_immediate_codes: [] };
+  for (const code of ['multi_turn_compaction', 'repeated_compaction']) {
+    for (const limits of [undefined, { compactions: 2 }]) {
+      const circuit = { code, triggered_at: at, counters: { compactions: 5, compaction_turns: 2 }, limits };
+      const binding = { workspace, session, threadId: 'controller', loop: { circuit_open: code, circuit_detail: circuit } };
+      const workbench = { attention: [], bindings: [binding], loopPolicy: policy };
+      const loop = { enabled: true, policy, bindings: [{ workspace, session, circuitOpen: true, circuitReason: code, circuitDetail: circuit }] };
+      const [workbenchAlert] = workbenchDiagnosticIssues(workbench).intervention;
+      const [overviewAlert] = overviewAlerts(undefined, loop);
+      const expected = `上下文压缩 5 / ${limits?.compactions ?? policy.compaction_limit} · 发生压缩的回合 2 次`;
+      assert.equal(attentionDiagnostic(workbenchAlert, binding, workbench.loopPolicy).facts, expected);
+      assert.equal(overviewAlertDiagnostic(overviewAlert, undefined, loop).facts, expected);
+      assert.equal(overviewAlertDiagnostic(workbenchAlert, workbench, undefined).facts, expected);
+      assert.equal(loopStatus(loop, undefined).diagnosis.facts, expected);
+    }
+  }
 });
 
 test('overview reports task stage and loop status from active telemetry', () => {

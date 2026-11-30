@@ -29,29 +29,63 @@ import type {
   TimelineEvent,
   ToolsResponse,
   UsagePoint,
+  WorkbenchAttention,
+  WorkbenchCircuitDetail,
   WorkbenchCommandInput,
   WorkbenchCommandResult,
+  WorkbenchHandoffArchive,
   WorkbenchMention,
   WorkbenchTurnInput,
   WorkbenchTurnResult,
   WorkbenchUpload,
 } from '../../../shared/api.ts';
 import { fallbackHosts } from './control-types.ts';
+import { diagnosticText } from './diagnostics.ts';
 import type {
   ColdSummary, ConfigCenterData, ConfigPatches, ConfigReceipt, ProbeResult, PromptKey,
-  RelayDesktopResult, RelayHistory, RelaySendInput, RelaySendResult, RulesReceipt, WishReleaseResult, WishTarget, Workbench,
+  RelayDesktopResult, RelayHistory, RelaySendInput, RelaySendResult, RulesReceipt, WishReleaseResult, WishTarget,
+  Workbench as WorkbenchData, WorkbenchBinding as WorkbenchBindingData,
 } from './control-types.ts';
 
 export type * from '../../../shared/api.ts';
 export type * from './control-types.ts';
+export type { WorkbenchAttention } from '../../../shared/api.ts';
+export type WorkbenchBinding = WorkbenchBindingData & {
+  runError?: string | null;
+  runErrorAt?: string | null;
+  loop: WorkbenchBindingData['loop'] & { circuit_detail?: WorkbenchCircuitDetail | null };
+};
+export type Workbench = Omit<WorkbenchData, 'bindings' | 'attention'> & {
+  bindings: WorkbenchBinding[];
+  attention: WorkbenchAttention[];
+};
 export { fallbackHosts };
 
 export class ApiError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
+  readonly status: number;
+  readonly detail?: string;
+  readonly code?: string;
+  readonly ts?: string;
+  constructor(status: number, message: string, detail?: string, code?: string, ts?: string) {
     super(message);
     this.status = status;
+    this.detail = detail;
+    this.code = code;
+    this.ts = ts;
   }
+}
+
+export function errorDiagnostic(error: unknown) {
+  if (error instanceof ApiError) return {
+    reason: diagnosticText(error.message),
+    detail: diagnosticText(error.detail),
+    code: diagnosticText(error.code) ?? 'HTTP ' + error.status,
+    ts: error.ts,
+  };
+  return {
+    reason: diagnosticText(error instanceof Error ? error.message : error),
+    code: error instanceof Error ? diagnosticText(error.name) : undefined,
+  };
 }
 
 /** The server injects a per-process token into index.html; the Vite dev server gets it from env. */
@@ -63,13 +97,20 @@ export function token(): string {
 async function handle<T>(r: Response): Promise<T> {
   if (!r.ok) {
     let msg = `${r.status} ${r.statusText}`;
+    let detail: string | undefined;
+    let code: string | undefined;
+    let ts = r.headers.get('Date') ?? undefined;
     try {
       const b = await r.json();
-      if (b?.error || b?.reason) msg = String(b.error ?? b.reason);
+      const failure = b?.error && typeof b.error === 'object' ? b.error : b;
+      msg = diagnosticText(b?.error) ?? diagnosticText(failure?.message) ?? diagnosticText(failure?.reason) ?? msg;
+      detail = diagnosticText(failure?.detail) ?? diagnosticText(b?.reason);
+      code = diagnosticText(failure?.code) ?? diagnosticText(b?.code);
+      ts = diagnosticText(failure?.ts) ?? diagnosticText(b?.ts) ?? ts;
     } catch {
       /* not json */
     }
-    throw new ApiError(r.status, msg);
+    throw new ApiError(r.status, msg, detail, code, ts);
   }
   return r.json() as Promise<T>;
 }
@@ -259,6 +300,11 @@ const historyKey = (target: WishTarget | null) => ['relayHistory', target?.works
 export const useWorkbench = () => useQuery({
   queryKey: workbenchKey, queryFn: ({ signal }) => authGet<Workbench>('/api/wish/workbench', signal), refetchInterval: 15_000,
 });
+export const useHandoffArchive = (archiveId: string | null | undefined) => useQuery({
+  queryKey: ['handoffArchive', archiveId],
+  queryFn: archiveId ? ({ signal }) => authGet<WorkbenchHandoffArchive>(`/api/wish/handoffs/${encodeURIComponent(archiveId)}`, signal) : skipToken,
+  retry: false,
+});
 export const usePlugins = () => useQuery({
   queryKey: ['plugins'], queryFn: ({ signal }) => get<{ plugins: BackendPluginInfo[] }>('/api/plugins', signal),
   select: data => data.plugins,
@@ -278,14 +324,15 @@ export async function sendWorkbenchTurn(input: WorkbenchTurnInput) {
   try {
     return await post<WorkbenchTurnResult>('/api/workbench/turn', input);
   } finally {
-    void refresh(workbenchKey, ['relayHistory'], ['runs']);
+    await refresh(workbenchKey);
+    void refresh(['relayHistory'], ['runs']);
   }
 }
 export async function runWorkbenchCommand(input: WorkbenchCommandInput) {
   try {
     return await post<WorkbenchCommandResult>('/api/workbench/command', input);
   } finally {
-    void refresh(workbenchKey);
+    await refresh(workbenchKey);
   }
 }
 export const useConfigCenter = () => useQuery({
@@ -316,28 +363,31 @@ async function latestTimeline(harness: Harness, id: string, filter: 'chat' | 'to
   const events: TimelineEvent[] = [];
   const count = filter === 'chat' ? 3 : 12;
   let pageSize = filter === 'chat' ? 16 : count;
-  while (end > 0 && events.length < count) {
+  while (end > 0) {
     const start = Math.max(0, end - pageSize);
     const batch = end === 1 ? head : await page(start, end - start);
-    const matches = filter === 'chat'
-      ? batch.timeline.filter(event => event.kind === 'assistant' && event.text?.trim())
-      : batch.timeline;
+    const matches = filter === 'chat' ? batch.timeline.filter((event, index) => event.text?.trim() &&
+      (event.kind === 'assistant' || event.kind === 'user' && !events.length && end === head.timelineMatched && index >= batch.timeline.length - 12)) : batch.timeline;
     events.unshift(...matches);
     end = start;
     pageSize = Math.min(pageSize * 2, 128);
+    if (filter === 'chat' && events.filter(event => event.kind === 'assistant' && event.text?.trim()).length < count) continue;
+    break;
   }
-  return events.slice(-count);
+  return events;
 }
 
-export const useWorkbenchTimeline = (harness: Harness, id: string, enabled = true) => useQuery({
+export const useWorkbenchTimeline = (harness: Harness, id: string, enabled = true, live = false) => useQuery({
   queryKey: [...sessionKey(harness, id), 'workbenchTimeline'], enabled: enabled && !!id,
   queryFn: async ({ signal }) => {
-    const [messages, tools] = await Promise.all([
+    const [chat, tools] = await Promise.all([
       latestTimeline(harness, id, 'chat', signal), latestTimeline(harness, id, 'tools', signal),
     ]);
-    return { messages, tools };
+    const messages = chat.filter(event => event.kind === 'assistant' && event.text?.trim()).slice(-3);
+    const visible = new Set(messages);
+    return { messages, chat: chat.filter(event => event.kind === 'user' || visible.has(event)), tools: tools.slice(-12) };
   },
-  refetchInterval: q => isNotFound(q.state.error) ? 4_000 : false,
+  refetchInterval: q => live || isNotFound(q.state.error) ? 4_000 : false,
 });
 
 async function refresh(...keys: (readonly unknown[])[]) {

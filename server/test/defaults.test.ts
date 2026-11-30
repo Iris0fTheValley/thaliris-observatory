@@ -11,7 +11,7 @@ import {
   DEFAULT_OBSERVATORY_DIRNAME, DEFAULT_OBSERVATORY_PORT, DEFAULT_SESSION_WINDOWS, DEFAULT_SIDECAR_PORT, DEFAULT_SIDECAR_URL,
   DEFAULT_VITE_ORIGIN, DEFAULT_VITE_PORT, DEFAULT_WISH_LOOP, defaultAntigravityExecutable, resolveObservatoryHome,
 } from '../../shared/defaults.mjs';
-import { defaultConfig, loadRuntime } from '../src/config.ts';
+import { defaultConfig, effectiveWishLoopPolicy, loadRuntime } from '../src/config.ts';
 import { completionEndpoint, evaluationPacketBytes } from '../src/wish/evaluator.ts';
 import { rmrf, tmpDir } from './helpers.ts';
 
@@ -43,10 +43,12 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
   assert.equal(DEFAULT_DEEPSEEK_MODEL, 'deepseek-flash');
   assert.deepEqual(DEFAULT_SESSION_WINDOWS, { liveMs: 120_000, idleMs: 1_800_000, transcriptTailBytes: 4 * 1024 * 1024 });
   assert.deepEqual(DEFAULT_WISH_LOOP, {
-    batchMs: 8_000, cadenceSteps: 10, crossModuleFiles: 5, stalledTools: 12, idleWaitSoftlockMs: 30_000, maxRework: 3, maxWakes: 3,
+    batchMs: 8_000, cadenceSteps: 10, crossModuleFiles: 5, stalledTools: 12, fileHotspotSingleTurnCount: 5, repeatedWorkSingleTurnCount: 4,
+    idleWaitSoftlockMs: 30_000, maxRework: 3, maxWakes: 3, compactionLimit: 2, diagnosticBodyLimit: 3_000,
+    sentinelErrorThreshold: 2, sentinelImmediateCodes: ['http_401', 'http_403', 'packet_too_large'],
     maxPacketBytes: 24_576, statusCooldownMs: 15_000, frontendWishClients: ['antigravity', 'claude-code', 'claude-desktop'],
     dsReasonMaxBytes: 500, dsMementoItemMaxBytes: 140, dsMementoMaxItems: 3, dsFormatRetries: 1, summaryFieldMaxChars: 160,
-    dsTimeoutMs: 5_000, dsMaxTokensDisabled: 384, dsMaxTokensReasoning: 2_048,
+    dsTimeoutMs: 15_000, dsMaxTokensDisabled: 384, dsMaxTokensReasoning: 2_048,
     contextPrepEnabled: true, contextPrepTimeoutMs: 3_000, contextPrepMaxIndexBytes: 32 * 1024,
     memoryMaintenanceEnabled: true, memoryMaintenanceTimeoutMs: 10_000, memoryMaintenanceMinChangedLines: 15,
     summaryMaxTokensDisabled: 1_536, wakeTimeoutMs: 5_000, relayTimeoutMs: 125_000, sidecarLockTtlMs: 240_000,
@@ -96,6 +98,21 @@ test('shared defaults are identical through ESM and synchronous CommonJS and dri
   assert.equal(path.join(runtime.home, runtime.config.upload_dir_name!), path.join(process.env.OBSERVATORY_HOME, 'uploads'));
   const override = path.join(root, 'override');
   assert.equal(loadRuntime({}, override).home, override);
+});
+
+test('loop policy bounds invalid file values and preserves deliberate empty Sentinel overrides', () => {
+  const defaults = effectiveWishLoopPolicy(undefined);
+  assert.deepEqual(defaults, {
+    compaction_limit: 2, max_wakes: 3, max_rework: 3, sentinel_error_threshold: 2,
+    sentinel_immediate_codes: ['http_401', 'http_403', 'packet_too_large'],
+  });
+  assert.deepEqual(effectiveWishLoopPolicy({
+    compaction_limit: 1.5, max_wakes: Infinity, max_rework: -1, sentinel_error_threshold: 1001,
+    sentinel_immediate_codes: ['timeout', 'unknown_code'],
+  }), defaults);
+  assert.deepEqual(effectiveWishLoopPolicy({
+    compaction_limit: 1, max_rework: 0, sentinel_error_threshold: 1000, sentinel_immediate_codes: [],
+  }), { ...defaults, compaction_limit: 1, max_rework: 0, sentinel_error_threshold: 1000, sentinel_immediate_codes: [] });
 });
 
 test('server version reads root package metadata at module initialization', async t => {

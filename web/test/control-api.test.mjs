@@ -26,6 +26,25 @@ function mockRequests(t, reply) {
   return t.mock.method(globalThis, 'fetch', async (path, options) => reply(new URL(path, 'http://localhost'), options));
 }
 
+test('HTTP and fetch failures retain concrete diagnostics with credentials redacted', async t => {
+  const at = '2026-10-22T13:09:05.123Z';
+  mockRequests(t, url => {
+    if (url.pathname === '/api/health') throw new TypeError('Failed to fetch, authorization=network-secret');
+    return Response.json({ error: 'Index read failed for ' + fixtureToken, reason: 'upstream returned Bearer auth-secret',
+      code: 'index_unavailable', ts: at }, { status: 503 });
+  });
+  await assert.rejects(api.get('/api/sessions'), error => {
+    assert.equal(error.status, 503);
+    assert.deepEqual(api.errorDiagnostic(error), { reason: 'Index read failed for [redacted]',
+      detail: 'upstream returned Bearer [redacted]', code: 'index_unavailable', ts: at });
+    return true;
+  });
+  await assert.rejects(api.get('/api/health'), error => {
+    assert.deepEqual(api.errorDiagnostic(error), { reason: 'Failed to fetch, authorization=[redacted]', code: 'TypeError' });
+    return true;
+  });
+});
+
 test('config and wish requests send the token, target and exact method; disabled summary stays silent', async t => {
   const requests = [];
   mockRequests(t, (url, options) => {
@@ -92,5 +111,6 @@ test('workbench fetches the latest three assistant replies after long stretches 
   });
   const { data: result } = await mount(() => api.useWorkbenchTimeline('codex', 'fixture')).refetch({ throwOnError: true });
   assert.deepEqual(result.messages.map(e => e.id), replies.map(String));
+  assert.deepEqual(result.chat.map(e => e.id), [...replies, ...Array.from({ length: 12 }, (_, i) => 688 + i)].map(String));
   assert.deepEqual(result.tools, tools.slice(-12));
 });

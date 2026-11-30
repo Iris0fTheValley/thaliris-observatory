@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
+import { DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
 import type { WishContract } from './bridge.ts';
 
-type Count = { count: number; turns: number; last_turn: string };
+type Count = { count: number; turns: number; last_turn: string; since_edit?: number };
+const { fileHotspotSingleTurnCount, repeatedWorkSingleTurnCount } = DEFAULT_WISH_LOOP as typeof DEFAULT_WISH_LOOP & {
+  fileHotspotSingleTurnCount: number;
+  repeatedWorkSingleTurnCount: number;
+};
 type Acceptance = {
   state: 'in_progress' | 'verification_passed' | 'verification_failed' | 'milestone_reported' | 'audit_passed' | 'audit_failed';
   evidence?: string;
@@ -35,6 +40,7 @@ export interface TrajectoryState {
   event_turn?: string;
   seen_events?: string[];
   diff_file_digests?: Record<string, string>;
+  diff_fingerprint?: string;
   last_diff_digest?: string;
   steps?: number;
 }
@@ -98,6 +104,26 @@ export function recordProgress(state: TrajectoryState, text: string) {
   if (message && state.progress?.at(-1) !== message) state.progress = [...(state.progress ?? []).slice(-7), message];
 }
 
+export function clearMilestonePressure(state: TrajectoryState) {
+  delete state.progress;
+  delete state.work_counts;
+  delete state.steps;
+  delete state.milestone;
+  delete state.compaction_turns;
+  delete state.compactions;
+  delete state.compaction_alias;
+}
+
+export function clearTrajectoryPressure(state: TrajectoryState) {
+  clearMilestonePressure(state);
+  delete state.file_counts;
+  delete state.acceptance;
+  delete state.failures;
+  delete state.diff_file_digests;
+  delete state.diff_fingerprint;
+  delete state.last_diff_digest;
+}
+
 export function recordCount(counts: Record<string, Count>, key: string, turn: string) {
   const entry = Object.hasOwn(counts, key) ? counts[key] : undefined;
   if (!entry && Object.keys(counts).length >= 128) {
@@ -108,20 +134,31 @@ export function recordCount(counts: Record<string, Count>, key: string, turn: st
     count: (entry?.count ?? 0) + 1,
     turns: (entry?.turns ?? 0) + Number(entry?.last_turn !== turn),
     last_turn: turn,
+    ...(entry?.since_edit !== undefined && { since_edit: (entry.last_turn === turn ? entry.since_edit : 0) + 1 }),
   } });
 }
 
+export function advanceWorkAfterEdit(state: TrajectoryState, turn: string) {
+  for (const entry of Object.values(state.work_counts ?? {})) {
+    if (entry.last_turn === turn) entry.since_edit = 0;
+  }
+}
+
 export function trajectoryPacket(state: TrajectoryState, contract: WishContract): TrajectoryRollup {
-  const rank = (counts: Record<string, Count> | undefined, min: number) => Object.entries(counts ?? {})
-    .filter(([, value]) => value.count >= min).sort(([, a], [, b]) => b.turns - a.turns || b.count - a.count).slice(0, 8);
+  const rank = (counts: Record<string, Count> | undefined, singleTurnMin: number, sameTurnCount = (value: Count) => value.count) =>
+    Object.entries(counts ?? {})
+      .map(([key, value]) => ({ key, turns: value.turns, count: value.turns >= 2 ? value.count : sameTurnCount(value) }))
+      .filter(({ turns, count }) => turns >= 2 || count >= singleTurnMin)
+      .sort((a, b) => b.turns - a.turns || b.count - a.count).slice(0, 8);
   const ledger = ledgerFor(state, contract);
   const acceptance: Acceptance = state.acceptance && state.acceptance.state !== 'milestone_reported'
     ? state.acceptance : { state: 'in_progress' };
   const evidence_pointers = [...new Set(ledger.items.flatMap(({ evidence }) => evidence ? [evidence] : []))];
   return {
     progress: (state.progress ?? []).slice(-8),
-    file_hotspots: rank(state.file_counts, 3).map(([file, { count, turns }]) => ({ file, count, turns })),
-    repeated_work: rank(state.work_counts, 2).map(([work, { count, turns }]) => ({ work, count, turns })),
+    file_hotspots: rank(state.file_counts, fileHotspotSingleTurnCount).map(({ key: file, count, turns }) => ({ file, count, turns })),
+    repeated_work: rank(state.work_counts, repeatedWorkSingleTurnCount, ({ since_edit, count }) => since_edit ?? count)
+      .map(({ key: work, count, turns }) => ({ work, count, turns })),
     acceptance: {
       ...acceptance, contract_sha256: ledger.contract_sha256,
       items: ledger.items.map(({ id, state, evidence }) => ({ id, state, ...(evidence && { evidence: evidence_pointers.indexOf(evidence) }) })),

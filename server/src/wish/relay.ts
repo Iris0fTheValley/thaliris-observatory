@@ -4,7 +4,8 @@ import path from 'node:path';
 import { sessionId } from './dispatcher.ts';
 import type { LastDispatcher } from './dispatcher.ts';
 import { pathIdentity } from './workspace.ts';
-import { wishSessionKey } from './wake.ts';
+import { credentialFilter } from './handoff.ts';
+import { diagnosticText, relayErrorDetail, wishSessionKey } from './wake.ts';
 import type { WakePacket } from './wake.ts';
 
 export type RelayKind = 'claude-code' | 'antigravity' | 'codex-desktop' | 'dsh';
@@ -19,7 +20,7 @@ export type RelayPacket = Omit<WakePacket, 'last_dispatcher'> & {
   relay: Pick<RelayInput, 'sender' | 'text'>; target_session_id?: string;
   fallback_from?: NonNullable<WakePacket['fallback_from']> & { may_have_executed?: true };
 };
-export type RelayFailure = { status: 'failed' | 'unknown' | 'blocked'; reason: string; http_status?: number; terminal_code?: string; blocking_event_id?: string };
+export type RelayFailure = { status: 'failed' | 'unknown' | 'blocked'; reason: string; detail?: string; http_status?: number; terminal_code?: string; blocking_event_id?: string };
 export type RelayCompletion = { status: 'completed' | 'accepted'; session_id: string; result: string; desktop_visibility: DesktopVisibility };
 export type RelayOutcome = RelayFailure | RelayCompletion;
 export type RelayOpen = {
@@ -34,7 +35,7 @@ export type RelayEntry = RelayEventBase & (
   | { sender: RelayInput['sender']; text: string; switch_to?: RelayKind; turn_id?: string | null; source_sequence?: number; wish_session_key?: string; retry_of?: string }
   | { sender: 'fallback'; from: RelayKind; to: RelayKind; reason: string; fallback_reason?: string; may_have_executed?: true }
   | { sender: 'peer'; kind: RelayKind; session_id: string; text: string; desktop_visibility: DesktopVisibility; source_sequence?: number; superseded?: true; delivery_state?: 'accepted' }
-  | { sender: 'relay'; kind?: RelayKind; target_session_id?: string; status: 'sending' | RelayFailure['status']; reason?: string; http_status?: number; terminal_code?: string; blocking_event_id?: string; final?: true }
+  | { sender: 'relay'; kind?: RelayKind; target_session_id?: string; status: 'sending' | RelayFailure['status']; reason?: string; detail?: string; http_status?: number; terminal_code?: string; blocking_event_id?: string; source_sequence?: number; final?: true }
 );
 export type RelayResult = RelayOutcome & { event_id: string; kind?: RelayKind; deduplicated?: true };
 
@@ -188,8 +189,10 @@ export class WishRelay {
       git_head: null, ds_assessment: null, audit_verdict: null, last_3_messages: [], context_pointers: [], rework_count: 0, wake_count: 0,
     };
     const history = this.history(binding);
+    const clean = credentialFilter(this.home);
     const record = (entry: Omit<Extract<RelayEntry, { sender: 'relay' }>, keyof RelayEventBase | 'sender'>) =>
-      this.append(binding, { ...entry, sender: 'relay', event_id, ts: new Date().toISOString() });
+      this.append(binding, { ...entry, ...(entry.detail !== undefined && { detail: diagnosticText(entry.detail, clean) ?? undefined }),
+        sender: 'relay', event_id, ts: new Date().toISOString() });
     const prior = history.filter((entry) => entry.event_id === event_id);
     const request = prior.find((entry) => entry.sender === 'user' || entry.sender === 'system');
     if (request?.sender === 'user' || request?.sender === 'system') {
@@ -198,8 +201,9 @@ export class WishRelay {
       if (reply) return { ...completed(reply), deduplicated: true };
       const last = prior.at(-1);
       if (last?.sender === 'relay' && last.status !== 'sending') {
+        const detail = diagnosticText(last.detail, clean);
         return { event_id, status: last.status, kind: last.kind, reason: last.reason ?? 'delivery_failed', http_status: last.http_status,
-          terminal_code: last.terminal_code, deduplicated: true };
+          terminal_code: last.terminal_code, ...(detail && { detail }), deduplicated: true };
       }
       return { event_id, status: 'unknown', reason: 'prior_dispatch_outcome_unknown', deduplicated: true };
     }
@@ -252,7 +256,7 @@ export class WishRelay {
         else if ((!current && !remembered || newerSource) && kind === 'claude-code' && source?.client_kind === 'claude-desktop' && !input.switch_to) {
           outcome = { status: 'failed', reason: 'claude_desktop_route_unavailable' };
         } else outcome = await this.hooks.dispatch(binding, () => driver.send(packet, canSend));
-      } catch { outcome = { status: 'unknown', reason: 'driver_outcome_unknown' }; }
+      } catch (error) { outcome = { status: 'unknown', reason: 'driver_outcome_unknown', detail: relayErrorDetail(error, clean) }; }
       const lockedByOther = !delivered(outcome) && outcome.reason === 'key_delivery_unknown' &&
         outcome.status === 'failed' && outcome.http_status === 503 && !!sessionId(outcome.blocking_event_id) && outcome.blocking_event_id !== event_id;
       let retried = false;
@@ -277,9 +281,10 @@ export class WishRelay {
             record({ status: 'sending', kind, ...(target && { target_session_id: target }) });
             outcome = await this.hooks.dispatch(binding, () => driver.send(packet, canSend));
           }
-        } catch {
-          if (!delivered(outcome) && outcome.reason === 'key_delivery_unknown' && !retried) outcome = { ...outcome, reason: 'sidecar_unlock_failed' };
-          else outcome = { status: 'unknown', reason: 'driver_outcome_unknown' };
+        } catch (error) {
+          const detail = relayErrorDetail(error, clean);
+          if (!delivered(outcome) && outcome.reason === 'key_delivery_unknown' && !retried) outcome = { ...outcome, reason: 'sidecar_unlock_failed', detail: detail ?? outcome.detail };
+          else outcome = { status: 'unknown', reason: 'driver_outcome_unknown', detail };
         }
       }
       if (delivered(outcome)) {
@@ -308,9 +313,12 @@ export class WishRelay {
       if (lockedByOther || mayHaveExecuted || !fallbackReason) break;
       previous = { client_kind: kind, reason: outcome.reason };
     }
-    if (mayHaveExecuted && last.status === 'failed') last = { status: 'unknown', reason: 'prior_attempt_may_have_executed' };
-    record({ ...last, ...(lastKind && { kind: lastKind }), final: true });
-    return { ...last, event_id, ...(lastKind && { kind: lastKind }) };
+    if (mayHaveExecuted && last.status === 'failed') last = { status: 'unknown', reason: 'prior_attempt_may_have_executed', detail: last.detail };
+    const { detail: rawDetail, ...terminal } = last;
+    const detail = diagnosticText(rawDetail, clean);
+    const failure = { ...terminal, ...(detail && { detail }), ...(lastKind && { kind: lastKind }) };
+    record({ ...failure, source_sequence: sourceSequence, final: true });
+    return { ...failure, event_id };
   }
 
   unlockRetry(binding: RelayBinding, expectedEvent: string | undefined, packetFor: (event: string, sender: RelayInput['sender']) => WakePacket | undefined, currentTurn?: () => string | undefined) {

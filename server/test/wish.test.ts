@@ -385,16 +385,21 @@ test('wish: rejected thread or first real turn retains the old binding until a s
     x.controller.failure = new NativeError('native start rejected');
     await assert.rejects(x.bridge.call('wish_send', { ...x.a, ...contract }), /start rejected/);
     assert.deepEqual(stored().bindings, before);
+    assert.deepEqual(stored().retiredBindings, []);
     x.controller.failure = undefined;
     x.controller.turnFailure = new NativeError('turn rejected');
     await assert.rejects(x.bridge.call('wish_send', { ...x.a, ...contract }), /turn rejected/);
     assert.deepEqual(stored().bindings, before);
     assert.deepEqual(stored().pendingBindings, {});
-    assert.deepEqual(stored().retiredBindings, []);
+    const failed = stored().retiredBindings[0];
+    assert.notEqual(failed.threadId, work.thread_id);
+    assert.equal(failed.retirement_kind, 'failed-new-session');
+    assert.match(failed.replacement_reason, /rejected .*first turn/i);
     assert.equal((await x.bridge.call('wish_status', { ...x.a, refresh: false })).thread_id, work.thread_id);
     x.controller.turnFailure = undefined;
     assert.notEqual((await x.bridge.call('wish_send', { ...x.a, ...contract })).thread_id, work.thread_id);
-    assert.equal(stored().retiredBindings.length, 1);
+    assert.deepEqual(stored().retiredBindings.map((binding: any) => [binding.threadId, binding.retirement_kind]),
+      [[failed.threadId, 'failed-new-session'], [work.thread_id, 'new-session']]);
   } finally { x.cleanup(); }
 });
 test('wish: UNKNOWN first turn survives restart, ignores unrelated history and promotes exact native evidence once', async () => {

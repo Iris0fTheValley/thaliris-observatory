@@ -1,5 +1,6 @@
 import os from 'node:os';
 import path from 'node:path';
+import { DEFAULT_SENTINEL_POLICY } from './wish-policy.mjs';
 
 export const DEFAULT_LOOPBACK_HOST = '127.0.0.1';
 export const DEFAULT_OBSERVATORY_PORT = 7842;
@@ -65,9 +66,15 @@ export const DEFAULT_WISH_LOOP = Object.freeze({
   cadenceSteps: 10,
   crossModuleFiles: 5,
   stalledTools: 12,
+  fileHotspotSingleTurnCount: 5,
+  repeatedWorkSingleTurnCount: 4,
   idleWaitSoftlockMs: 30_000,
   maxRework: 3,
   maxWakes: 3,
+  compactionLimit: 2,
+  sentinelErrorThreshold: DEFAULT_SENTINEL_POLICY.sentinel_error_threshold,
+  sentinelImmediateCodes: DEFAULT_SENTINEL_POLICY.sentinel_immediate_codes,
+  diagnosticBodyLimit: 3_000,
   maxPacketBytes: 24_576,
   statusCooldownMs: 15_000,
   frontendWishClients: Object.freeze(['antigravity', 'claude-code', 'claude-desktop']),
@@ -76,7 +83,7 @@ export const DEFAULT_WISH_LOOP = Object.freeze({
   dsMementoMaxItems: 3,
   dsFormatRetries: 1,
   summaryFieldMaxChars: 160,
-  dsTimeoutMs: 5_000,
+  dsTimeoutMs: 15_000,
   contextPrepEnabled: true,
   contextPrepTimeoutMs: 3_000,
   contextPrepMaxIndexBytes: 32 * 1024,

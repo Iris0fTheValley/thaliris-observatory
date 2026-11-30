@@ -45,6 +45,8 @@ test('HTTP config protects every section, validates before touching bytes, prese
       ['provider', { ds_base_url: 'https://127.0.0.1/' }], ['provider', { ds_timeout_ms: 60001 }], ['loop', { max_packet_bytes: 4095 }],
       ['loop', { ds_format_retries: -1 }], ['loop', { ds_format_retries: 2 }], ['loop', { status_cooldown_ms: -1 }],
       ['loop', { idle_wait_softlock_ms: -1 }], ['loop', { idle_wait_softlock_ms: 2_147_483_648 }],
+      ['loop', { compaction_limit: 0 }], ['loop', { sentinel_error_threshold: 1001 }],
+      ['loop', { sentinel_immediate_codes: ['timeout', 'timeout'] }], ['loop', { sentinel_immediate_codes: ['invalid'] }],
       ['loop', { ds_memento_max_items: 0 }], ['loop', { summary_field_max_chars: 0 }], ['loop', { frontend_wish_clients: ['unknown'] }],
       ['wakeRelay', { antigravity_url: 'http://example.com' }], ['prompts', { dsSentinel: ' ', wakeReport: 'hello' }],
       ['environment', {}], ['harnessRoles', { claude: {} }]] as const) assert.equal((await section(key, body)).status, 400);
@@ -75,7 +77,8 @@ test('HTTP config protects every section, validates before touching bytes, prese
     assert.equal(initialLoop.status_cooldown_ms, 15_000);
     assert.equal(initialLoop.idle_wait_softlock_ms, 30_000);
     const tunables = { status_cooldown_ms: 40, idle_wait_softlock_ms: 0, frontend_wish_clients: ['gemini-cli'], ds_reason_max_bytes: 17,
-      ds_memento_item_max_bytes: 16, ds_memento_max_items: 2, ds_format_retries: 0, summary_field_max_chars: 34 };
+      ds_memento_item_max_bytes: 16, ds_memento_max_items: 2, ds_format_retries: 0, summary_field_max_chars: 34,
+      compaction_limit: 5, sentinel_error_threshold: 3, sentinel_immediate_codes: ['http_429'] };
     assert.equal((await section('loop', { loop_enabled: true, checkpoint_kinds: ['scope', 'outcome'], max_packet_bytes: 4096, ...tunables })).status, 200);
     assert.equal(app.wish.loop.enabled, true);
     assert.equal(rt.config.wish_loop?.max_packet_bytes, 4096);
@@ -216,7 +219,7 @@ test('provider probes use saved defaults or candidate keys, sidecar stays on loo
   const failed = await service.probeProvider({ apiKey: 'candidate-fixture', ds_timeout_ms: 60000 });
   assert.ok('status' in failed); assert.equal(failed.status, 403); assert.ok(!JSON.stringify(failed).includes('fixture'));
   assert.equal(calls[1].init?.redirect, 'error');
-  assert.deepEqual(timeouts.mock.calls.map(call => call.arguments), [[5000], [60000]]);
+  assert.deepEqual(timeouts.mock.calls.map(call => call.arguments), [[15000], [60000]]);
   assert.equal(calls[1].init?.signal, timeouts.mock.calls[1].result);
   assert.equal(new Headers(calls[1].init?.headers).get('Authorization'), 'Bearer candidate-fixture');
   await assert.rejects(service.probeProvider({ ds_timeout_ms: 60001 }), /ds_timeout_ms/);

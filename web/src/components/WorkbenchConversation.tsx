@@ -1,23 +1,30 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { useLocation } from 'wouter';
+import type { ReactNode } from 'react';
+import { Link, useLocation } from 'wouter';
 import type { BackendPluginInfo, RelayEntry, RelayKind, TimelineEvent, WorkbenchBinding, WorkbenchCommandInput,
-  WorkbenchMention, WorkbenchSessionInput } from '../lib/api.ts';
-import { fetchWorkbenchMentions, runWorkbenchCommand, sendWorkbenchTurn, uploadWorkbenchFile,
+  WorkbenchMention, WorkbenchSessionInput, WorkbenchStagedHandoff } from '../lib/api.ts';
+import { errorDiagnostic, fetchWorkbenchMentions, runWorkbenchCommand, sendWorkbenchTurn, uploadWorkbenchFile,
   useColdSummary, usePlugins, useWorkbenchTimeline } from '../lib/api.ts';
-import { baseName, dateTime } from '../lib/format.ts';
+import { baseName, clock, dateTime } from '../lib/format.ts';
 import { withReturnContext } from '../lib/returnContext.ts';
 import { usePrefs } from '../lib/store.ts';
-import { ErrorBox, HarnessTag, Sens } from './ui.tsx';
+import { HarnessTag, Sens } from './ui.tsx';
 import { IconBrain, IconSend, IconTerminal, IconX } from './icons.tsx';
+import { CopyText, Markdown } from './Markdown.tsx';
+import { Diagnostic } from './Diagnostic.tsx';
+import { diagnosticText, safeFilePointer, safeRunId } from '../lib/diagnostics.ts';
+import type { DiagnosticInfo } from '../lib/diagnostics.ts';
+import { correlateRelayDeliveries, foldWorkbenchTools, parseRelayEvent, parseWishDispatch, parseWorkbenchEvent } from './workbenchEvents.ts';
 import type { FocusRow } from './workbenchModel.ts';
+import '../workbench-conversation.css';
 
 const delivery = { accepted: '已送达', completed: '已完成', blocked: '阻塞', unknown: '未知', failed: '失败', sending: '发送中…' };
 function relayMatchesDriver(kind: string, driver: string) {
   return kind === driver || kind.startsWith(driver + '-');
 }
 function RelayHost({kind, plugins}: {kind?: RelayKind; plugins?: BackendPluginInfo[]}) {
-  const plugin = kind && plugins?.find(item => relayMatchesDriver(kind, item.driver));
-  return <>{plugin?.label ?? kind ?? '中继'}</>;
+  const plugin = kind && plugins?.find(item => item.id === kind) || kind && plugins?.find(item => relayMatchesDriver(kind, item.driver));
+  return <>{plugin?.label ?? (kind === 'antigravity' ? 'Antigravity' : kind) ?? '中继'}</>;
 }
 
 export function ColdLayer({ binding, statusKey }: {binding?: WorkbenchBinding; statusKey: string}) {
@@ -31,101 +38,217 @@ export function ColdLayer({ binding, statusKey }: {binding?: WorkbenchBinding; s
   }, [key]);
   const target = binding && key === settled ? {workspace: binding.workspace,session: binding.session} : null;
   const summary = useColdSummary(target, statusKey);
-  if (!target || !summary.data?.available) return null;
+  if (!target) return null;
+  if (summary.isError) return <Diagnostic info={errorDiagnostic(summary.error)} summary="会话总结读取失败" origin="workbench" alert />;
+  if (!summary.data?.available) {
+    const reason = summary.data?.reason;
+    if (!reason || reason === 'keyless') return null;
+    return <Diagnostic info={{ code: reason }} summary={reason === 'timeout' ? '会话总结请求超时' :
+      reason === 'binding_not_found' ? '会话总结未找到当前绑定' : '后端生成会话总结失败'} origin="workbench" alert />;
+  }
   return <section className="wb-summary" aria-label="会话总结"><IconBrain /><div>
     <p>当前在做：<Sens>{summary.data.doing}</Sens></p><p>阻塞 / 下一步：<Sens>{summary.data.next_or_blocker}</Sens></p>
   </div></section>;
 }
 
-interface Chat { key: string; ts: string; text: string; requestId?: string }
-function hotMessages(row: FocusRow, timeline: TimelineEvent[], history?: RelayEntry[]): Chat[] {
-  const fromTimeline = timeline.filter(e => e.kind === 'assistant' && e.text?.trim()).map(e => ({
-    key: e.id, ts: e.ts, text: e.text!, requestId: e.requestId,
-  }));
-  const wish = row.controller ? row.binding?.recentMessages ?? [] : (history ?? []).flatMap(e =>
-    e.sender === 'peer' && e.delivery_state !== 'accepted' && e.session_id === row.id && relayMatchesDriver(e.kind, row.host) ? [{ ts: e.ts, text: e.text }] : []);
-  const matches = new Set<number>();
-  const additional: Chat[] = [];
-  for (const [i, m] of wish.entries()) {
-    if (!m.text.trim()) continue;
-    // Match copies one-to-one, preserving repeated identical messages within a source.
-    const index = fromTimeline.findIndex((e, j) => !matches.has(j) && e.text.trim() === m.text.trim());
-    if (index < 0) additional.push({ key: 'wish:' + i, text: m.text, ts: m.ts }); else matches.add(index);
-  }
-  return [...fromTimeline, ...additional].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts)).slice(-3);
+type RelayRow = ReturnType<typeof correlateRelayDeliveries>[number];
+type EventSummary = NonNullable<ReturnType<typeof parseWorkbenchEvent>>;
+type Chat = { key: string; ts: string; text: string; requestId?: string; mine?: boolean; dispatch?: ReturnType<typeof parseWishDispatch> };
+type StreamItem = { key: string; ts: string; content: ReactNode };
+
+function Time({ ts, compact = false }: { ts: string; compact?: boolean }) {
+  return <time dateTime={ts}>{compact && Number.isFinite(Date.parse(ts)) ? clock(ts, false) : dateTime(ts)}</time>;
 }
 
-function ToolOutput({ event }: {event: TimelineEvent}) {
-  const tool = event.tool;
-  const output = tool?.output ?? event.text;
-  if (!output) return null;
-  const name = tool?.name || '工具';
-  const long = output.length > 160 || /[\r\n]/.test(output);
-  const body = <pre><Sens>{output}</Sens></pre>;
-  return long ? <details className="wb-tool"><summary>工具输出 · <Sens>{name}</Sens>（点击展开）</summary>{body}</details> :
-    <div className="wb-tool"><span>工具输出 · <Sens>{name}</Sens></span>{body}</div>;
-}
-
-export function ConversationLog({ row, history, loading, error }: {
-  row: FocusRow; history?: RelayEntry[]; loading: boolean; error: unknown;
+function Message({ ts, label, mine, text, status, attachments, children }: {
+  ts: string; label: ReactNode; mine?: boolean; text: string; status?: 'accepted' | 'completed'; attachments?: string[]; children?: ReactNode;
 }) {
-  const timeline = useWorkbenchTimeline(row.host, row.id, !!row.native);
-  const messages = hotMessages(row, timeline.data?.messages ?? [], history);
-  const events = timeline.data?.tools ?? [];
-  const results = new Set(events.filter(e => e.kind === 'tool_result').map(e => e.tool?.id));
-  const tools = events.filter(e => e.kind === 'tool_result' ? e.tool?.output || e.text :
-    e.kind === 'tool_call' && e.tool?.output && !results.has(e.tool.id));
-  const attached = new Map<string, TimelineEvent[]>();
-  for (const e of tools) {
-    // A tool result with a request id belongs to that request. Without one, use the nearest preceding model turn.
-    const match = (e.requestId && messages.findLast(m => m.requestId === e.requestId))
-      || messages.findLast(m => (!e.requestId || !m.requestId) && Date.parse(m.ts) <= Date.parse(e.ts));
-    if (match) attached.set(match.key, [...(attached.get(match.key) ?? []), e]);
-  }
-  return <>
-    <section className="wb-log-section" aria-label="最近 3 条模型消息">
-      <h3><IconTerminal />最近 3 条模型消息</h3>
-      {messages.map(m => <article className="wb-message" key={m.key}><header><HarnessTag h={row.host} /><time>{dateTime(m.ts)}</time></header>
-        <div className="wb-bubble"><Sens>{m.text}</Sens>{attached.get(m.key)?.map(e => <ToolOutput key={e.id} event={e} />)}</div></article>)}
-      {!messages.length && <p className="wb-empty-note">{timeline.isFetching ? '正在读取会话…' : '暂无模型消息'}</p>}
-      {timeline.error && <ErrorBox error={timeline.error} />}
-    </section>
-    <RelayLog entries={history} loading={loading} error={error} bound={!!row.binding} />
-    <TurnReceipts row={row} messages={messages} history={history} />
-  </>;
-}
-
-function RelayBubble({entry, plugins}: {entry: RelayEntry; plugins?: BackendPluginInfo[]}) {
-  const right = entry.sender === 'user';
-  let label, content, state;
-  switch (entry.sender) {
-    case 'user': label = '我'; content = entry.text; break;
-    case 'system': label = '系统'; content = entry.text; break;
-    case 'peer': label = <RelayHost kind={entry.kind} plugins={plugins} />; content = entry.text; state = entry.delivery_state ?? 'completed' as const; break;
-    case 'fallback': label = <RelayHost kind={entry.to} plugins={plugins} />; content = <>备用接力 · <RelayHost kind={entry.from} plugins={plugins} /> → <RelayHost kind={entry.to} plugins={plugins} /> <Sens>{entry.reason}</Sens></>; break;
-    case 'relay': label = <RelayHost kind={entry.kind} plugins={plugins} />; content = entry.terminal_code ?? entry.reason; state = entry.status; break;
-  }
-  return <article className={`wb-message wb-relay-message ${right ? 'mine' : ''}`}>
-    <header>{label}{state && <span className={`wb-result ${state}`}>{delivery[state]}</span>}<time>{dateTime(entry.ts)}</time></header>
-    {content && <div className="wb-bubble">{typeof content === 'string' ? <Sens>{content}</Sens> : content}</div>}
+  const { privacy } = usePrefs();
+  return <article className={'wb-message' + (mine ? ' wb-relay-message mine' : '')}>
+    <header>{label}{status && <span className={`wb-result ${status}`}>{delivery[status]}</span>}<Time ts={ts} /></header>
+    <div className="wb-bubble">
+      {text && (mine || privacy ? <Sens>{text}</Sens> : <Markdown text={text} className="wb-markdown sensitive" copyCode />)}
+      {!!attachments?.length && <div>附件：<Sens>{attachments.join('、')}</Sens></div>}
+      {children}
+    </div>
   </article>;
 }
 
-function RelayLog({ entries, loading, error, bound }: {entries?: RelayEntry[]; loading: boolean; error: unknown; bound: boolean}) {
+export function DispatchEvidence({ dispatch }: { dispatch: NonNullable<Chat['dispatch']> }) {
+  const { continuity, rework } = dispatch;
+  const items = (values: string[]) => <ul>{values.map((value, i) => <li key={i}><Sens>{value}</Sens></li>)}</ul>;
+  return <details className="wb-event-raw wb-dispatch-evidence">
+    <summary>{continuity.length ? '查看任务与交接证据' : '查看任务与证据'}</summary>
+    <dl>
+      {dispatch.goal && dispatch.goal !== dispatch.text && <><dt>任务目标</dt><dd><Sens>{dispatch.goal}</Sens></dd></>}
+      {dispatch.autonomy && <><dt>授权边界</dt><dd><Sens>{dispatch.autonomy}</Sens></dd></>}
+      {!!dispatch.acceptance.length && <><dt>验收条目</dt><dd>{items(dispatch.acceptance)}</dd></>}
+      {!!dispatch.pointers.length && <><dt>上下文指针</dt><dd>{items(dispatch.pointers)}</dd></>}
+      {!!rework?.findings.length && <><dt>审查发现</dt><dd><ul>{rework.findings.map(({ file, line, issue }, i) =>
+        <li key={i}><Sens>{`${file}:${line} · ${issue}`}</Sens></li>)}</ul></dd></>}
+    </dl>
+    {continuity.map(packet => {
+      const pointers = packet.pointers.filter(pointer => !dispatch.pointers.includes(pointer));
+      const acceptance = packet.acceptance.filter(criterion => !dispatch.acceptance.includes(criterion));
+      return <dl key={packet.archiveId}>
+        <dt>交接来源</dt><dd>原线程 <Sens>{packet.priorSessionId}</Sens> · 归档 <Sens>{packet.archiveId}</Sens></dd>
+        {packet.goal !== dispatch.goal && <><dt>继承目标</dt><dd><Sens>{packet.goal}</Sens></dd></>}
+        {packet.autonomy !== dispatch.autonomy && <><dt>继承授权边界</dt><dd><Sens>{packet.autonomy}</Sens></dd></>}
+        {!!acceptance.length && <><dt>继承验收条目</dt><dd>{items(acceptance)}</dd></>}
+        {!!packet.remaining.length && <><dt>未决工作</dt><dd>{items(packet.remaining)}</dd></>}
+        {!!pointers.length && <><dt>交接上下文指针</dt><dd>{items(pointers)}</dd></>}
+      </dl>;
+    })}
+  </details>;
+}
+
+export function EventCard({ event, ts, children, route }: { event: EventSummary; ts: string; children?: ReactNode; route?: ReactNode }) {
+  const { privacy } = usePrefs();
+  const reason = privacy ? undefined : diagnosticText(event.reason);
+  const raw = privacy ? undefined : diagnosticText(event.raw);
+  const evidence = privacy ? [] : event.evidence.filter(chip => chip.kind === 'run' ?
+    safeRunId(chip.href.slice('/runs/'.length)) : safeFilePointer(chip.text));
+  return <article className="wb-stream-event" data-kind={event.kind}>
+    <header><span className="wb-event-badge">{event.badge}</span>{route && <span className="wb-event-route">{route}</span>}<Time ts={ts} /></header>
+    <strong>{event.conclusion}</strong>
+    {reason && <p className="wb-event-reason"><Sens>{reason}</Sens></p>}
+    {event.impact && <p>{event.impact}</p>}
+    {children}
+    {!!evidence.length && <ul className="wb-event-evidence" aria-label="证据">
+      {evidence.map(chip => <li key={chip.kind === 'run' ? chip.href : chip.text}>
+        {chip.kind === 'run' ? <Link className="wb-event-chip" href={withReturnContext(chip.href, 'workbench')} title={chip.href}>{chip.text}</Link> :
+          <CopyText className="wb-event-chip" text={chip.text} label={chip.text} />}
+      </li>)}
+    </ul>}
+    {raw && <details className="wb-event-raw">
+      <summary>查看原始诊断原文（可复制）</summary>
+      <CopyText text={raw} label="复制诊断原文" className="wb-link" />
+      <pre><code>{raw}</code></pre>
+    </details>}
+  </article>;
+}
+
+function ToolCard({ tool }: { tool: ReturnType<typeof foldWorkbenchTools>[number] }) {
+  return <details className="wb-tool" data-state={tool.state}>
+    <summary><span className="wb-tool-name">工具 · <Sens>{tool.name}</Sens></span><span className="wb-tool-state">{tool.state}</span><Time ts={tool.ts} /></summary>
+    {tool.input !== undefined && <div><span>输入</span><pre><Sens>{typeof tool.input === 'string' ? tool.input : JSON.stringify(tool.input, null, 2)}</Sens></pre></div>}
+    {tool.output !== undefined && <div><span>输出{tool.truncated ? '（已截断）' : ''}</span><pre><Sens>{tool.output}</Sens></pre></div>}
+    {tool.input === undefined && tool.output === undefined && <p>{tool.state === '运行中' ? '等待工具输出。' : '暂无可查看的输入或输出。'}</p>}
+  </details>;
+}
+
+function DeliveryLine({ entry, plugins }: { entry: RelayRow['deliveries'][number]; plugins?: BackendPluginInfo[] }) {
+  return <div className="wb-delivery-line"><RelayHost kind={entry.kind} plugins={plugins} /> · 已送达 <Time ts={entry.ts} compact /></div>;
+}
+
+function RelayContent({ row, plugins }: { row: RelayRow; plugins?: BackendPluginInfo[] }) {
+  const { entry } = row;
+  const receipts = row.deliveries.map((item, index) => <DeliveryLine key={`${item.event_id}:${index}`} entry={item} plugins={plugins} />);
+  if (entry.sender === 'peer') return row.receiptOnly ? <DeliveryLine entry={entry} plugins={plugins} /> :
+    <Message ts={entry.ts} label={<RelayHost kind={entry.kind} plugins={plugins} />} text={entry.text} status="completed" />;
+  if (entry.sender === 'user') return <Message ts={entry.ts} label="我" text={entry.text} mine>{receipts}</Message>;
+  if (entry.sender === 'system') {
+    const event = parseWorkbenchEvent(entry.text, true);
+    return event && <EventCard event={event} ts={entry.ts}>{receipts}</EventCard>;
+  }
+  if (entry.sender !== 'fallback' && entry.sender !== 'relay') return null;
+  const route = entry.sender === 'fallback' ? <><RelayHost kind={entry.from} plugins={plugins} /> → <RelayHost kind={entry.to} plugins={plugins} /></> :
+    <RelayHost kind={entry.kind} plugins={plugins} />;
+  return <EventCard event={parseRelayEvent(entry)} ts={entry.ts} route={route}>{receipts}</EventCard>;
+}
+
+function nativeMessages(events: TimelineEvent[], binding?: WorkbenchBinding): Chat[] {
+  const messages: Chat[] = events.flatMap(e => {
+    if (!e.text?.trim()) return [];
+    const mine = e.kind === 'user';
+    const dispatch = mine ? parseWishDispatch(e.text) : undefined;
+    return [{ key: `native:${e.id}`, ts: e.ts, text: dispatch?.text ?? e.text, mine, requestId: e.requestId, dispatch }];
+  });
+  const matched = new Set<string>();
+  for (const [index, recent] of (binding?.recentMessages ?? []).entries()) {
+    const copy = messages.find(item => !item.mine && !matched.has(item.key) && item.text.trim() === recent.text.trim());
+    if (copy) matched.add(copy.key);
+    else if (recent.text.trim()) messages.push({ key: `indexed:${recent.runId}:${index}`, ...recent, mine: false, requestId: undefined });
+  }
+  return messages;
+}
+
+function NativeMessage({ message, assistantLabel, userLabel = '我' }: {
+  message: Chat; assistantLabel: ReactNode; userLabel?: string;
+}) {
+  const { dispatch, mine } = message;
+  return <Message ts={message.ts} mine={mine && !dispatch?.automatic}
+    label={dispatch?.rework ? '审查返工' : dispatch?.automatic ? '交接接续' : mine ? userLabel : assistantLabel} text={message.text}>
+    {dispatch && <DispatchEvidence dispatch={dispatch} />}
+  </Message>;
+}
+
+export function HistoricalMessageRows({ timeline }: { timeline: TimelineEvent[] }) {
+  const messages = nativeMessages(timeline.filter(event => event.kind === 'user' || event.kind === 'assistant'));
+  return messages.length ? <div className="wb-history-transcript">
+    {messages.map(message => <NativeMessage key={message.key} message={message} userLabel="用户" assistantLabel="模型" />)}
+  </div> : <p>旧线程没有可显示的对话原文。</p>;
+}
+
+export function ConversationLog({ row, history, loading, error, nativeOnly = false }: {
+  row: FocusRow; history?: RelayEntry[]; loading: boolean; error: unknown; nativeOnly?: boolean;
+}) {
+  const tracked = !!row.native && !nativeOnly && !row.historical;
+  const timeline = useWorkbenchTimeline(row.host, row.id, !!row.native, tracked && row.status === 'live');
+  const nativeKey = tracked ? `${row.host}:${row.id}` : undefined;
+  const revision = tracked ? JSON.stringify([row.runId, row.status, row.native?.lastActivityAt]) : undefined;
+  const lastNative = useRef({ key: nativeKey, revision });
+  const refetchTimeline = timeline.refetch;
+  useEffect(() => {
+    const previous = lastNative.current;
+    lastNative.current = { key: nativeKey, revision };
+    if (nativeKey && previous.key === nativeKey && previous.revision !== revision) void refetchTimeline();
+  }, [nativeKey, revision, refetchTimeline]);
   const plugins = usePlugins();
-  const visible = useMemo(() => {
-    const data = entries ?? [];
-    // The intermediate sending marker is superseded by its terminal receipt.
-    const settled = new Set(data.filter(e => e.sender === 'peer' || (e.sender === 'relay' && e.final)).map(e => e.event_id));
-    return data.filter(e => !(e.sender === 'relay' && e.status === 'sending' && settled.has(e.event_id)));
-  }, [entries]);
-  return <section className="wb-log-section wb-relay-log" aria-label="跨端中继记录"><h3>跨端中继记录</h3>
-    {error ? <ErrorBox error={error} /> : !visible.length && <p className="wb-empty-note">{loading ? '正在读取中继记录…' : bound ? '暂无跨端中继记录，可在下方直接发消息介入。' : '当前会话未绑定跨端中继。'}</p>}
-    {visible.map((entry, i) => <RelayBubble key={entry.event_id + ':' + i} entry={entry} plugins={plugins.data} />)}
+  const receipts = useSyncExternalStore(subscribeDraft, () => readDraft(row.contextKey).receipts);
+  const relayRows = useMemo(() => !nativeOnly && history ? correlateRelayDeliveries(history) : [], [history, nativeOnly]);
+  const messages = nativeMessages(timeline.data?.chat ?? timeline.data?.messages ?? [], !nativeOnly && row.controller ? row.binding : undefined);
+  const rows: StreamItem[] = [];
+  const copies = new Set<string>();
+
+  for (const relayRow of relayRows) {
+    const entry = relayRow.entry;
+    if (entry.sender === 'peer' && !relayRow.receiptOnly && entry.session_id === row.id && relayMatchesDriver(entry.kind, row.host)) {
+      const copy = messages.find(message => !message.mine && !copies.has(message.key) && message.text.trim() === entry.text.trim());
+      if (copy) { copies.add(copy.key); continue; }
+    }
+    rows.push({ key: `relay:${relayRow.key}`, ts: entry.ts, content: <RelayContent row={relayRow} plugins={plugins.data} /> });
+  }
+
+  for (const message of messages) {
+    const event = message.mine && !message.dispatch ? parseWorkbenchEvent(message.text) : undefined;
+    rows.push({ key: message.key, ts: message.ts, content: event ? <EventCard event={event} ts={message.ts} /> :
+      <NativeMessage message={message} assistantLabel={<HarnessTag h={row.host} />} /> });
+  }
+  rows.push(...foldWorkbenchTools(timeline.data?.tools ?? []).map(tool => ({
+    key: `tool:${tool.key}`, ts: tool.ts, content: <ToolCard tool={tool} />,
+  })));
+  if (!row.historical && !nativeOnly) rows.push(...localReceiptItems(row, receipts, messages, history));
+  rows.sort((a, b) => (Date.parse(a.ts) || 0) - (Date.parse(b.ts) || 0));
+
+  const timelineLoading = !!row.native && timeline.isPending;
+  const timelineError = timeline.error;
+  const relayError = !nativeOnly && error;
+  const pending = timelineLoading || !nativeOnly && loading;
+  const title = nativeOnly ? '底层原生线程 · 最近对话' : row.historical ? '历史线程 · 最近对话，完整轨迹见「完整时间线」' :
+    '当前活跃线程 · 最近对话，完整轨迹见「完整时间线」';
+  return <section className="wb-log-section wb-conversation" aria-label="最近对话">
+    <h3><IconTerminal />{title}</h3>
+    {timelineError && <Diagnostic info={errorDiagnostic(timelineError)} summary="无法读取原生线程对话" origin="workbench" alert />}
+    {!!relayError && <Diagnostic info={errorDiagnostic(relayError)} summary="无法读取中继记录" origin="workbench" alert />}
+    {!rows.length && pending && <p className="wb-empty-note" role="status">正在读取最近对话…</p>}
+    {!rows.length && !pending && !timelineError && !relayError && <p className="wb-empty-note" role="status">{nativeOnly ? '此线程暂无对话。' : '当前线程暂无对话。'}</p>}
+    {rows.map(item => <div className="wb-stream-row" key={item.key}>{item.content}</div>)}
   </section>;
 }
 
 type Mode = WorkbenchSessionInput['mode'];
+type Selection = Pick<WorkbenchSessionInput, 'mode' | 'pluginId' | 'model' | 'reasoningEffort'>;
 type Command = WorkbenchCommandInput['command'] | 'identity';
 type Target = Pick<WorkbenchSessionInput, 'workspace' | 'session'>;
 type Pointer = { start: number; text: string; path: string };
@@ -151,12 +274,13 @@ interface Draft {
   attachments: Attachment[];
   receipts: TurnReceipt[];
   sending: boolean;
-  error?: string;
+  error?: string | DiagnosticInfo;
   notice?: string;
   mode?: Mode;
   pluginId?: string;
   model?: string;
   effort?: string;
+  lastSend?: Selection;
 }
 // Async replies always update the draft that began the operation.
 const emptyDraft: Draft = { text: '', pointers: [], attachments: [], receipts: [], sending: false };
@@ -171,41 +295,47 @@ function subscribeDraft(fn: () => void) {
 function readDraft(key: string) {
   return drafts.get(key) ?? emptyDraft;
 }
+export function useWorkbenchSending(key: string) {
+  return useSyncExternalStore(subscribeDraft, () => readDraft(key).sending);
+}
 function updateDraft(key: string, patch: Partial<Draft>) {
   drafts.set(key, { ...readDraft(key), ...patch });
   draftListeners.forEach(fn => fn());
 }
-function TurnReceipts({ row, messages, history }: {row: FocusRow; messages: Chat[]; history?: RelayEntry[]}) {
-  const receipts = useSyncExternalStore(subscribeDraft, () => readDraft(row.contextKey).receipts);
-  if (row.historical) return null;
+export function selectWorkbenchRoute(contextKey: string, route: Pick<Selection, 'mode' | 'pluginId'>) {
+  const { lastSend } = readDraft(contextKey);
+  const previous = lastSend?.mode === route.mode && lastSend.pluginId === route.pluginId ? lastSend : undefined;
+  updateDraft(contextKey, { ...route, model: previous?.model, effort: previous?.reasoningEffort });
+}
+function localReceiptItems(row: FocusRow, receipts: TurnReceipt[], messages: Chat[], history?: RelayEntry[]): StreamItem[] {
   const copies = new Set<string>();
-  return receipts.map(receipt => {
-    const relaySent = receipt.turnId && history?.some(entry => entry.sender === 'user' &&
-      entry.event_id === receipt.turnId && entry.text.trim() === receipt.text);
+  const retired = row.binding?.retiredThreads?.map(thread => thread.retiredAt).sort().at(-1);
+  const items: StreamItem[] = [];
+  for (const receipt of receipts) {
+    if (receipt.sessionId !== row.id && retired && receipt.receivedAt < retired) continue;
+    const sentText = receipt.text || '附件：' + receipt.attachmentNames.join('、');
+    const withinReceipt = (message: Chat) => (receipt.turnId && message.requestId === receipt.turnId) ||
+      (Date.parse(message.ts) >= Date.parse(receipt.sentAt) && Date.parse(message.ts) <= Date.parse(receipt.receivedAt));
+    const relaySent = receipt.turnId && history?.some(entry => entry.sender === 'user' && entry.event_id === receipt.turnId && entry.text.trim() === sentText);
+    const nativeSent = receipt.sessionId === row.id && messages.find(message => message.mine && !copies.has(message.key) &&
+      message.text.trim() === sentText && withinReceipt(message));
+    if (nativeSent) copies.add(nativeSent.key);
     const result = receipt.result?.trim();
     const indexedResult = result && receipt.sessionId === row.id && relayMatchesDriver(receipt.driver, row.host) &&
-      messages.find(message => !copies.has(message.key) && message.text.trim() === result && (
-        (receipt.turnId && message.requestId === receipt.turnId) ||
-        (Date.parse(message.ts) >= Date.parse(receipt.sentAt) && Date.parse(message.ts) <= Date.parse(receipt.receivedAt))
-      ));
+      messages.find(message => !message.mine && !copies.has(message.key) && message.text.trim() === result && withinReceipt(message));
     if (indexedResult) copies.add(indexedResult.key);
     const relayResult = result && receipt.turnId && history?.some(entry => entry.sender === 'peer' &&
       entry.event_id === receipt.turnId && entry.session_id === receipt.sessionId &&
       relayMatchesDriver(entry.kind, receipt.driver) && entry.text.trim() === result);
-    const sent = relaySent ? '' : receipt.text;
-    return <div key={receipt.key}>
-      {(sent || receipt.attachmentNames.length > 0) && <article className="wb-message wb-relay-message mine">
-        <header>我<span className={`wb-result ${receipt.status}`}>{delivery[receipt.status]}</span><time>{dateTime(receipt.sentAt)}</time></header>
-        <div className="wb-bubble">{sent && <Sens>{sent}</Sens>}
-          {receipt.attachmentNames.length > 0 && <div>附件：<Sens>{receipt.attachmentNames.join('、')}</Sens></div>}
-        </div>
-      </article>}
-      {result && !indexedResult && !relayResult && <article className="wb-message">
-        <header>{receipt.backend}<time>{dateTime(receipt.receivedAt)}</time></header>
-        <div className="wb-bubble"><Sens>{receipt.result}</Sens></div>
-      </article>}
-    </div>;
-  });
+    const sent = relaySent || nativeSent ? '' : receipt.text;
+    if (sent || receipt.attachmentNames.length) items.push({ key: `sent:${receipt.key}`, ts: receipt.sentAt,
+      content: <Message ts={receipt.sentAt} label="我" mine text={sent} status={receipt.status} attachments={receipt.attachmentNames} /> });
+    if (receipt.status === 'completed' && result && !/^已送达[。！!\s]*$/.test(result) && !indexedResult && !relayResult) {
+      items.push({ key: `received:${receipt.key}`, ts: receipt.receivedAt,
+        content: <Message ts={receipt.receivedAt} label={receipt.backend} text={result} /> });
+    }
+  }
+  return items;
 }
 
 const slashActions = [
@@ -241,9 +371,12 @@ function editedPointers(text: string, next: string, pointers: Pointer[]) {
   });
 }
 
-export function Composer({ contextKey, target, driver, initialMode, bound, handoffLabel, disabledReason, onSent }: {
-  contextKey: string; target: Target | null; driver: string; initialMode: Mode; bound: boolean; handoffLabel?: string;
-  disabledReason?: string; onSent: () => void;
+export function Composer({ contextKey, target, driver, initialMode, workflowName, controllerPrepared, stagedHandoffs,
+  formId, firstTurnFailure, disabledReason, onSent, onHandoffError }: {
+  contextKey: string; target: Target | null; driver: string; initialMode: Mode; formId: string;
+  workflowName?: string; controllerPrepared: boolean; stagedHandoffs: WorkbenchStagedHandoff[];
+  firstTurnFailure?: { pluginId?: string; reason: string };
+  disabledReason?: string; onSent: () => void; onHandoffError?: (failure?: DiagnosticInfo) => void;
 }) {
   const state = useSyncExternalStore(subscribeDraft, () => readDraft(contextKey));
   const { text: draft, attachments, sending, error, notice } = state;
@@ -252,6 +385,7 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
   const { privacy } = usePrefs();
   const textarea = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const settings = useRef<HTMLDetailsElement>(null);
   const resetCaret = useRef<number | null>(null);
   const dragDepth = useRef(0);
   const [dragging, setDragging] = useState(false);
@@ -275,12 +409,29 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
   const effort = (selectedPlugin && state.effort && efforts.includes(state.effort) ? state.effort : undefined)
     ?? (model?.defaultEffort && efforts.includes(model.defaultEffort) ? model.defaultEffort : '');
   const selection = plugin && { mode, pluginId: plugin.id, model: model?.id, reasoningEffort: effort || undefined };
+  const selectedStage = stagedHandoffs.find(stage => stage.mode === mode && stage.pluginId === plugin?.id);
+  const prepared = controllerPrepared && mode === 'wish' && plugin?.driver === 'codex' || !!selectedStage;
+  const failureReason = firstTurnFailure?.reason;
+  const errorReason = typeof error === 'string' ? error : error?.reason;
+  useEffect(() => {
+    if (errorReason && errorReason === diagnosticText(failureReason)) updateDraft(contextKey, { error: undefined });
+  }, [contextKey, errorReason, failureReason]);
+  useEffect(() => {
+    function dismiss(event: PointerEvent) {
+      if (settings.current?.open && event.target instanceof Node && !settings.current.contains(event.target)) settings.current.open = false;
+    }
+    document.addEventListener('pointerdown', dismiss);
+    return () => document.removeEventListener('pointerdown', dismiss);
+  }, []);
   const baseReason = disabledReason ?? (!target ? '当前会话没有可用的工作区' : undefined);
   const pluginReason = plugin ? undefined : plugins.isError ? '无法读取后端插件' :
     plugins.isPending ? '正在读取后端插件…' : '当前模式没有可用的后端插件';
   const uploading = attachments.some(item => item.state === 'uploading');
   const failedUpload = attachments.some(item => item.state === 'failed');
-  const turnReason = baseReason ?? pluginReason ?? (uploading ? '附件正在上传…' : failedUpload ? '请移除上传失败的附件' : undefined);
+  const stagedUnknown = selectedStage?.firstTurnState === 'unknown';
+  const turnReason = baseReason ?? pluginReason ?? (stagedUnknown ? '等待后端确认新线程投递结果' :
+    uploading ? '附件正在上传…' : failedUpload ? '请移除上传失败的附件' : undefined);
+  const commandReason = baseReason ?? pluginReason ?? (prepared ? '已准备新线程，请发送消息接续' : undefined);
 
   const slashQuery = /^\s*\/([a-z-]*)\s*$/i.exec(draft)?.[1].toLowerCase();
   const exactAction = slashActions.find(item => slashQuery !== undefined && item.aliases.includes(slashQuery));
@@ -300,7 +451,7 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
         if (!controller.signal.aborted) setMentionResult({ workspace, query: mentionQuery, items });
       } catch (error) {
         if (!controller.signal.aborted) setMentionResult({ workspace, query: mentionQuery, items: [],
-          error: error instanceof Error ? error.message : '无法读取引用' });
+           error: errorDiagnostic(error).reason ?? '无法读取引用' });
       }
     }, 150);
     return () => { window.clearTimeout(timer); controller.abort(); };
@@ -342,7 +493,7 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
         if (!controller.signal.aborted) updateAttachment(key, { key, name: upload.name, isImage: upload.isImage, state: 'ready', id: upload.id });
       } catch (error) {
         if (!controller.signal.aborted) updateAttachment(key, { key, name, isImage, state: 'failed',
-          error: error instanceof Error ? error.message : '上传失败' });
+          error: errorDiagnostic(error).reason ?? '上传失败' });
       }
     });
   }
@@ -353,7 +504,7 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
     updateAttachment(item.key);
   }
 
-  async function submit(command?: Command) {
+  async function submit(command?: Command, consumeCommand = false, retry?: { directPluginId: string }) {
     const current = readDraft(contextKey);
     const message = current.text.trim();
     if (current.sending || !target || baseReason) return;
@@ -362,41 +513,68 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
       navigate(withReturnContext('/identities?workspace=' + encodeURIComponent(target.workspace), 'workbench'));
       return;
     }
-    if (!selection || (!command && ((!message && !current.attachments.length) ||
-      current.attachments.some(item => item.state !== 'ready')))) return;
+    if (command && commandReason) return;
+    if (!retry && !command && stagedUnknown) return;
+    const retryMode = retry?.directPluginId ? 'direct' : 'wish';
+    const retryPluginId = retry?.directPluginId
+      ? stagedHandoffs.find(stage => stage.mode === retryMode && stage.pluginId === retry.directPluginId && stage.firstTurnState === 'rejected')?.pluginId
+      : firstTurnFailure?.pluginId;
+    const retryPlugin = retry && plugins.data?.find(item => item.id === retryPluginId && item.modes.includes(retryMode));
+    if (retry && !retryPlugin) return;
+    const previous = current.lastSend;
+    const route: Selection | undefined = retryPlugin
+      ? previous?.mode === retryMode && previous.pluginId === retryPlugin.id ? previous : { mode: retryMode, pluginId: retryPlugin.id }
+      : selection;
+    const backend = retryPlugin ?? plugin;
+    if (!route || !backend) return;
+    if (retry) updateDraft(contextKey, { mode: route.mode, pluginId: route.pluginId, model: route.model, effort: route.reasoningEffort });
+    if (!command && ((!message && !current.attachments.length) || current.attachments.some(item => item.state !== 'ready'))) {
+      if (retry) textarea.current?.focus();
+      return;
+    }
     const sentAt = new Date().toISOString();
-    updateDraft(contextKey, { sending: true, error: undefined, notice: undefined });
+    updateDraft(contextKey, { sending: true, error: undefined, notice: undefined, ...(!command && { lastSend: route }) });
     try {
       if (command) {
-        const receipt = await runWorkbenchCommand({ ...target, ...selection, command });
-        updateDraft(contextKey, { text: '', pointers: [],
-          notice: receipt.outcome === 'prepared' ? '已准备新线程，下条消息将开启新线程' :
-            command === 'compact' ? '已发送上下文压缩请求' : '已提交线程换代请求' });
+        const receipt = await runWorkbenchCommand({ ...target, ...route, command });
+        updateDraft(contextKey, { ...(consumeCommand && { text: '', pointers: [] }),
+          notice: receipt.outcome === 'compacting' ? '已发送上下文压缩请求' : undefined });
+        onHandoffError?.();
         return;
       }
       const attachmentNames = current.attachments.map(item => item.name);
-      const receipt = await sendWorkbenchTurn({ ...target, ...selection, text: message || '附件：' + attachmentNames.join('、'),
+      const receipt = await sendWorkbenchTurn({ ...target, ...route, text: message || '附件：' + attachmentNames.join('、'),
         attachments: current.attachments.flatMap(item => item.state === 'ready' ? [{ id: item.id }] : []),
         contextPointers: [...new Set(current.pointers.map(pointer => pointer.path))] });
-      if (['failed', 'blocked', 'unknown', 'stopped'].includes(receipt.status)) {
+      if (receipt.firstTurnState === 'rejected' || receipt.firstTurnState === 'unknown') {
+        updateDraft(contextKey, { error: {
+          reason: diagnosticText(receipt.result), code: receipt.firstTurnState,
+          summary: receipt.firstTurnState === 'rejected' ? '后端拒绝了新线程的首条消息' : '后端尚未确认新线程的首条消息',
+        } });
+        return;
+      }
+      if (receipt.firstTurnState !== 'acknowledged' && ['failed', 'blocked', 'unknown', 'stopped'].includes(receipt.status)) {
         throw new Error(receipt.result || receipt.status);
       }
       updateDraft(contextKey, { text: '', pointers: [], attachments: [],
         receipts: [...current.receipts, {
           key: ++nextReceipt, sentAt, receivedAt: new Date().toISOString(), text: message, attachmentNames,
-          backend: plugin.label, driver: plugin.driver, sessionId: receipt.sessionId, turnId: receipt.turnId,
+          backend: backend.label, driver: backend.driver, sessionId: receipt.sessionId, turnId: receipt.turnId,
           status: receipt.status === 'completed' ? 'completed' : 'accepted', result: receipt.result,
         }] });
+      onHandoffError?.();
       onSent();
     } catch (e) {
-      updateDraft(contextKey, { error: e instanceof Error ? e.message : '操作失败' });
+      const info = errorDiagnostic(e);
+      if ((command === 'new' || command === 'handoff') && onHandoffError) onHandoffError(info);
+      else updateDraft(contextKey, { error: info });
     } finally { updateDraft(contextKey, { sending: false }); }
   }
 
   const matchingMentions = mentionResult?.workspace === workspace && mentionResult?.query === mentionQuery ? mentionResult : undefined;
   const suggestions = !showSuggestions ? [] : slashQuery !== undefined
     ? slashActions.filter(item => item.aliases.some(alias => alias.startsWith(slashQuery))).map(item => ({
-      key: item.name, label: item.label, detail: item.description, choose: () => void submit(item.name === 'new' && slashQuery.startsWith('h') ? 'handoff' : item.name),
+      key: item.name, label: item.label, detail: item.description, choose: () => void submit(item.name === 'new' && slashQuery.startsWith('h') ? 'handoff' : item.name, true),
     }))
     : mention ? (matchingMentions?.items ?? []).map(item => ({
       key: item.kind + ':' + item.path, label: item.label, detail: mentionLabels[item.kind], mention: item, choose: () => {
@@ -413,12 +591,19 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
     })) : [];
   const active = highlight.key === suggestionKey ? Math.min(highlight.index, suggestions.length - 1) : 0;
   const popup = showSuggestions && (suggestions.length > 0 || (mention && !!workspace));
-  const submitReason = exactCommand === 'identity' ? baseReason : exactCommand ? (baseReason ?? pluginReason) : turnReason;
+  const submitReason = exactCommand === 'identity' ? baseReason : exactCommand ? commandReason : turnReason;
   const inputDisabled = sending || !!baseReason;
-  const boundController = bound && mode === 'wish' && plugin?.driver === 'codex';
+  const settingsLabel = plugin && [plugin.label, model?.id ?? (plugin.models.length ? '默认模型' : ''), effort].filter(Boolean).join(' · ');
+  const hasSettings = compatible.length > 1 || !!plugin?.models.length || !!efforts.length;
+  const modeLabel = mode === 'wish' ? '许愿层' : '直发原生线程';
 
-  return <form className={'wb-composer' + (dragging ? ' wb-drop-active' : '')}
-    onSubmit={e => { e.preventDefault(); void submit(exactCommand); }}
+  return <form id={formId} className={'wb-composer' + (dragging ? ' wb-drop-active' : '')}
+    onSubmit={e => {
+      e.preventDefault();
+      const submitter = (e.nativeEvent as SubmitEvent).submitter;
+      if (submitter?.getAttribute('name') === 'retry-new-thread') void submit(undefined, false, { directPluginId: submitter.getAttribute('value') ?? '' });
+      else void submit(exactCommand, true);
+    }}
     onDragEnter={e => { if (!inputDisabled && e.dataTransfer.types.includes('Files')) { e.preventDefault(); dragDepth.current++; setDragging(true); } }}
     onDragOver={e => { if (e.dataTransfer.types.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = inputDisabled ? 'none' : 'copy'; } }}
     onDragLeave={() => { dragDepth.current = Math.max(0, dragDepth.current - 1); if (!dragDepth.current) setDragging(false); }}
@@ -426,12 +611,10 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
       if (!e.dataTransfer.types.includes('Files')) return;
       e.preventDefault(); dragDepth.current = 0; setDragging(false); addAttachments(Array.from(e.dataTransfer.files));
     }}>
-    <div className="wb-send-target"><span>实际发送目标</span>
-      {baseReason || !target ? <strong>{baseReason}</strong> : plugin ?
-        <strong title={target.workspace}>{plugin.label} · <Sens>{baseName(target.workspace)}{bound && ` / ${target.session}`}</Sens>
-          {' · '}{boundController ? handoffLabel ?? '绑定会话' : '由所选后端建立或续接会话'}</strong> :
-        <strong>{pluginReason}</strong>}
-    </div>
+    {target && <div className="wb-send-target">
+      <strong>发往：<Sens title={target.workspace}>{baseName(target.workspace)} / {workflowName ?? target.session}</Sens>
+        {' · '}{modeLabel}{plugin && ` · ${plugin.label}`}</strong>
+    </div>}
     <div className="wb-composer-input">
       {popup && <div className="wb-composer-popup">
         {suggestions.length > 0 ? <div id={listId} role="listbox" aria-label={mention ? '引用候选' : '命令候选'}>
@@ -469,7 +652,7 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
         }}
         onKeyDown={e => {
           if (e.nativeEvent.isComposing) return;
-          if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); void submit(exactCommand); return; }
+          if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); void submit(exactCommand, true); return; }
           if (popup && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setDismissed(suggestionKey); return; }
           if (!suggestions.length) return;
           if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -495,6 +678,7 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
         {([['wish', '许愿层'], ['direct', '直接执行']] as const).map(([next, label]) => (
           <button key={next} type="button" aria-pressed={mode === next}
             disabled={inputDisabled || (modeAvailable(next) === false && mode !== next)}
+            title={modeAvailable(next) === false ? '该模式没有可用的后端插件' : undefined}
             onClick={() => {
               if (mode === next) return;
               updateDraft(contextKey, { mode: next, error: undefined,
@@ -502,27 +686,47 @@ export function Composer({ contextKey, target, driver, initialMode, bound, hando
             }}>{label}</button>
         ))}
       </div>
-      <select aria-label="后端插件" value={plugin?.id ?? ''} disabled={inputDisabled || !compatible.length}
-        onChange={e => updateDraft(contextKey, { pluginId: e.target.value, model: undefined, effort: undefined, error: undefined })}>
-        {!compatible.length && <option value="">后端插件</option>}
-        {compatible.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-      </select>
-      <select aria-label="模型" value={model?.id ?? ''} disabled={inputDisabled || !plugin?.models.length}
-        onChange={e => updateDraft(contextKey, { pluginId: plugin?.id, model: e.target.value, effort: undefined, error: undefined })}>
-        {!plugin?.models.some(item => item.id === plugin.defaultModel) && <option value="">默认模型</option>}
-        {plugin?.models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
-      </select>
-      <select aria-label="思考强度" value={effort} disabled={inputDisabled || !efforts.length}
-        onChange={e => updateDraft(contextKey, { pluginId: plugin?.id, model: model?.id, effort: e.target.value, error: undefined })}>
-        {(!model?.defaultEffort || !efforts.includes(model.defaultEffort)) && <option value="">默认</option>}
-        {efforts.map(value => <option key={value} value={value}>{value}</option>)}
-      </select>
+      {plugin && hasSettings && !baseReason && <details ref={settings} className="wb-composer-settings" onKeyDown={event => {
+        if (event.key !== 'Escape' || !event.currentTarget.open) return;
+        event.stopPropagation();
+        event.currentTarget.open = false;
+        event.currentTarget.querySelector('summary')?.focus();
+      }}>
+        <summary className="btn sm" title={settingsLabel} aria-label={`发送设置：${settingsLabel}`}><span className="ellipsis">{settingsLabel}</span></summary>
+        <div className="wb-composer-options">
+          <label><span>后端插件</span><select value={plugin.id} disabled={sending || compatible.length === 1}
+            onChange={e => updateDraft(contextKey, { pluginId: e.target.value, model: undefined, effort: undefined, error: undefined })}>
+            {compatible.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+          </select></label>
+          {!!plugin.models.length && <label><span>模型</span><select value={model?.id ?? ''} disabled={sending}
+            onChange={e => updateDraft(contextKey, { pluginId: plugin.id, model: e.target.value, effort: undefined, error: undefined })}>
+            {!plugin.models.some(item => item.id === plugin.defaultModel) && <option value="">默认模型</option>}
+            {plugin.models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
+          </select></label>}
+          {!!efforts.length && <label><span>思考强度</span><select value={effort} disabled={sending}
+            onChange={e => updateDraft(contextKey, { pluginId: plugin.id, model: model?.id, effort: e.target.value, error: undefined })}>
+            {(!model?.defaultEffort || !efforts.includes(model.defaultEffort)) && <option value="">默认</option>}
+            {efforts.map(value => <option key={value} value={value}>{value}</option>)}
+          </select></label>}
+        </div>
+      </details>}
+      <div className="wb-compose-actions">
+        <button type="button" className="btn sm" disabled={sending || !!commandReason} title={commandReason ?? '准备新原生线程并保留交接包'}
+          onClick={() => void submit('new')}>/new 换代</button>
+        <button type="button" className="btn sm" disabled={sending || !!commandReason} title={commandReason ?? (plugin?.capabilities.nativeCompact ?
+          '请求原生线程压缩上下文' : '通过交接包接续上下文')}
+          onClick={() => void submit('compact')}>/compact 压缩</button>
+      </div>
       <input ref={picker} type="file" multiple hidden onChange={e => { addAttachments(Array.from(e.currentTarget.files ?? [])); e.currentTarget.value = ''; }} />
       <button type="button" className="btn sm" disabled={inputDisabled} onClick={() => picker.current?.click()}>添加附件</button>
-      <span className="wb-compose-reason" role="status">{submitReason !== baseReason ? submitReason : null}</span>
-      <button type="submit" className="btn primary" disabled={!!submitReason || sending || (!draft.trim() && !attachments.length)} title={submitReason}><IconSend />{sending ? '发送中…' : '发送介入'}</button>
+      <button type="submit" className="btn primary" disabled={!!submitReason || sending || (!draft.trim() && !attachments.length)} title={submitReason}>
+        <IconSend />{sending ? '发送中…' : prepared && !exactCommand ? '发送并开启新线程' : '发送'}
+      </button>
     </div>
+    {(baseReason || submitReason) && <p className="wb-compose-reason" role="status">{baseReason ?? submitReason}</p>}
     {notice && <div className="wb-notice" role="status">{notice}</div>}
-    {error && <div className="wb-error" role="alert"><Sens>{error}</Sens></div>}
+    {error && (!failureReason || errorReason !== diagnosticText(failureReason)) && (typeof error === 'string' ?
+      <div className="wb-error" role="alert">{error}</div> :
+      <Diagnostic info={error} summary={error.summary ?? '发令失败'} origin="workbench" alert />)}
   </form>;
 }

@@ -26,14 +26,14 @@
 .ov-situation > span + span { border-inline-start: 1px solid var(--line-2); padding-inline-start: 14px; }
 .ov-alerts { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px 16px; margin-top: 9px; }
 .ov-alerts > a { flex: none; padding: 5px 1px; }
-.ov-alerts ul { display: grid; gap: 5px; min-width: 0; max-height: 24vh; overflow: auto; flex: 1; }
-.ov-alerts li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 3px 7px; background: var(--warn-wash); border-radius: var(--radius-sm); }
+.ov-alerts > .ov-alert-list { display: grid; gap: 5px; min-width: 0; max-height: 24vh; overflow: auto; flex: 1; }
+.ov-alert-list > li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; padding: 3px 7px; background: var(--warn-wash); border-radius: var(--radius-sm); }
 .ov-alerts li.ov-serious { background: var(--crit-wash); }
 .ov-alerts li > span { color: var(--ink-2); font-size: 12px; min-width: 0; }
 .ov-alert-label { display: inline-flex; align-items: center; gap: 6px; color: var(--warn-ink); }
 .ov-alert-label svg { width: 15px; height: 15px; flex: none; }
 .ov-serious .ov-alert-label, .ov-error { color: var(--err); }
-.ov-attention > p { margin-top: 6px; }
+.ov-attention > p, .ov-attention > .diagnostic { margin-top: 6px; }
 .ov-metrics {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -63,6 +63,7 @@
 .ov-service > div { display: flex; align-items: baseline; justify-content: space-between; gap: 5px 12px; flex-wrap: wrap; }
 .ov-service strong { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 620; }
 .ov-service p { color: var(--ink-2); font-size: 12px; padding-left: 16px; }
+.ov-service > .diagnostic { display: block; margin-inline-start: 16px; }
 .ov-service [data-state] { color: var(--ink-2); font-size: 12px; }
 .ov-service [data-state='live'] { color: var(--ok); }
 .ov-service [data-state='err'] { color: var(--err); }
@@ -75,6 +76,6 @@
 }
 @media (max-width: 520px) {
   .ov-alerts { flex-direction: column; }
-  .ov-alerts ul { flex: auto; }
+  .ov-alerts > .ov-alert-list { flex: auto; }
   .ov-situation > span + span { border-inline-start: 0; padding-inline-start: 0; }
 }

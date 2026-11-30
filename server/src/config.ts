@@ -1,10 +1,12 @@
 import { DEFAULT_BACKEND_PLUGINS, DEFAULT_HANDOFF, DEFAULT_IDENTITY, DEFAULT_OBSERVATORY_PORT, DEFAULT_WISH_LOOP, resolveObservatoryHome } from '../../shared/defaults.mjs';
-import type { BackendCapabilities } from '../../shared/api.ts';
+import { sentinelFaultTripsCircuit } from '../../shared/api.ts';
+import type { BackendCapabilities, WishLoopPolicy } from '../../shared/api.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { expandHome } from './util/misc.ts';
 import type { CheckpointKind } from './wish/loop.ts';
 import type { WakeConfig } from './wish/wake.ts';
+import type { SentinelErrorCode } from './wish/evaluator.ts';
 import { clientKinds } from './wish/dispatcher.ts';
 import type { ClientKind } from './wish/dispatcher.ts';
 
@@ -13,6 +15,10 @@ export type FrontendWishClient = Exclude<ClientKind, 'unknown'>;
 export const frontendWishClientKinds = clientKinds.filter(kind => kind !== 'unknown');
 
 export const wishLoopTunableBounds = {
+  compaction_limit: [DEFAULT_WISH_LOOP.compactionLimit, 1, 1000],
+  max_rework: [DEFAULT_WISH_LOOP.maxRework, 0, 1000],
+  max_wakes: [DEFAULT_WISH_LOOP.maxWakes, 1, 1000],
+  sentinel_error_threshold: [DEFAULT_WISH_LOOP.sentinelErrorThreshold, 1, 1000],
   status_cooldown_ms: [DEFAULT_WISH_LOOP.statusCooldownMs, 0, Number.MAX_SAFE_INTEGER],
   idle_wait_softlock_ms: [DEFAULT_WISH_LOOP.idleWaitSoftlockMs, 0, 2_147_483_647],
   ds_reason_max_bytes: [DEFAULT_WISH_LOOP.dsReasonMaxBytes, 1, Number.MAX_SAFE_INTEGER],
@@ -31,6 +37,29 @@ export function wishLoopTunable(config: Config['wish_loop'], key: keyof typeof w
   const value = config?.[key];
   return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max ? value : fallback;
 }
+
+const sentinelImmediateCodes: readonly string[] = [
+  'timeout', 'http_401', 'http_403', 'http_429', 'http_4xx', 'http_5xx', 'invalid_json', 'incomplete_stop',
+  'connection_failed', 'invalid_config', 'credential_leak', 'packet_too_large', 'unknown',
+] satisfies Exclude<SentinelErrorCode, 'keyless'>[];
+
+export function validSentinelImmediateCodes(codes: unknown): codes is readonly string[] {
+  return Array.isArray(codes) && codes.length <= sentinelImmediateCodes.length &&
+    codes.length === new Set(codes).size && [...codes].every(code => sentinelImmediateCodes.includes(code));
+}
+
+export function effectiveWishLoopPolicy(config: Config['wish_loop']): WishLoopPolicy {
+  const codes = config?.sentinel_immediate_codes;
+  return {
+    compaction_limit: wishLoopTunable(config, 'compaction_limit'),
+    max_rework: wishLoopTunable(config, 'max_rework'),
+    max_wakes: wishLoopTunable(config, 'max_wakes'),
+    sentinel_error_threshold: wishLoopTunable(config, 'sentinel_error_threshold'),
+    sentinel_immediate_codes: validSentinelImmediateCodes(codes) ? codes : DEFAULT_WISH_LOOP.sentinelImmediateCodes,
+  };
+}
+
+export { sentinelFaultTripsCircuit };
 
 export function frontendWishClients(config: Config['wish_loop']): readonly FrontendWishClient[] {
   const clients = config?.frontend_wish_clients;
@@ -65,6 +94,8 @@ export function workbenchConfig(config: Config): WorkbenchConfig {
     handoff_on_audit_pass: typeof c.handoff_on_audit_pass === 'boolean' ? c.handoff_on_audit_pass : DEFAULT_HANDOFF.handoff_on_audit_pass,
     handoff_idle_ms: c.handoff_idle_ms === 0 || positiveInteger(c.handoff_idle_ms, Number.MAX_SAFE_INTEGER) ? c.handoff_idle_ms : DEFAULT_HANDOFF.handoff_idle_ms,
     handoff_context_ratio: typeof c.handoff_context_ratio === 'number' && c.handoff_context_ratio > 0 && c.handoff_context_ratio <= 1 ? c.handoff_context_ratio : DEFAULT_HANDOFF.handoff_context_ratio,
+    handoff_fallback_token_budget: positiveInteger(c.handoff_fallback_token_budget, Number.MAX_SAFE_INTEGER) ? c.handoff_fallback_token_budget : DEFAULT_HANDOFF.handoff_fallback_token_budget,
+    handoff_fallback_message_limit: positiveInteger(c.handoff_fallback_message_limit, Number.MAX_SAFE_INTEGER) ? c.handoff_fallback_message_limit : DEFAULT_HANDOFF.handoff_fallback_message_limit,
     upload_max_bytes: positiveInteger(c.upload_max_bytes, 256 * 1024 * 1024) ? c.upload_max_bytes : DEFAULT_HANDOFF.upload_max_bytes,
     upload_dir_name: typeof c?.upload_dir_name === 'string' && /^[a-z0-9_-]{1,64}$/i.test(c.upload_dir_name) &&
       !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i.test(c.upload_dir_name) ? c.upload_dir_name : DEFAULT_HANDOFF.upload_dir_name,
@@ -108,6 +139,9 @@ export interface Config extends Partial<WorkbenchConfig> {
     idle_wait_softlock_ms?: number;
     max_rework?: number;
     max_wakes?: number;
+    compaction_limit?: number;
+    sentinel_error_threshold?: number;
+    sentinel_immediate_codes?: readonly string[];
     max_packet_bytes?: number;
     status_cooldown_ms?: number;
     frontend_wish_clients?: FrontendWishClient[];

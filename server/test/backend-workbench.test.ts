@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -7,16 +8,20 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { DEFAULT_HANDOFF } from '../../shared/defaults.mjs';
 import { createApp } from '../src/http/server.ts';
-import { NativeClient } from '../src/wish/native.ts';
+import { NativeClient, NativeError, NativeRpcRejection } from '../src/wish/native.ts';
 import { buildHandoff, contextUsage, handoffReason } from '../src/wish/handoff.ts';
 import { auditSnapshot } from '../src/wish/audit-snapshot.ts';
 import type { LoopFrame } from '../src/wish/loop.ts';
+import type { RelayDriver } from '../src/wish/relay.ts';
 import { wishSessionKey } from '../src/wish/wake.ts';
 import { buildWorld, rmrf } from './helpers.ts';
 
 class WorkbenchNative extends NativeClient {
   calls: Array<{ method: string; params: any }> = [];
   threads = new Map<string, { id: string; projectId?: string; turns: any[] }>();
+  nextThreadError?: Error;
+  nextTurnError?: Error;
+  lateTurn?: { threadId: string; reply: NonNullable<Parameters<NativeClient['request']>[3]> };
   workspace: string;
   constructor(rt: NativeClient['rt'], workspace: string) {
     super(rt);
@@ -30,9 +35,14 @@ class WorkbenchNative extends NativeClient {
   }
   override async connect() {}
   override close() {}
-  override async request(method: string, params: any) {
+  override async request(method: string, params: any, _timeout?: number, late?: Parameters<NativeClient['request']>[3]) {
     this.calls.push({ method, params });
     if (method === 'thread/start') {
+      if (this.nextThreadError) {
+        const error = this.nextThreadError;
+        delete this.nextThreadError;
+        throw error;
+      }
       const thread = { id: 'thread-' + (this.threads.size + 1), projectId: params.projectId, turns: [] };
       this.threads.set(thread.id, thread);
       return { thread };
@@ -44,6 +54,12 @@ class WorkbenchNative extends NativeClient {
       return { status: 'unsubscribed' };
     }
     if (method === 'turn/start' && thread) {
+      if (this.nextTurnError) {
+        const error = this.nextTurnError;
+        delete this.nextTurnError;
+        if (late) this.lateTurn = { threadId: thread.id, reply: late };
+        throw error;
+      }
       const turn = { id: thread.id + '-turn-' + (thread.turns.length + 1), status: 'inProgress', items: [{ type: 'userMessage', content: params.input }] };
       thread.turns.push(turn);
       this.emit('fixtureTurnStart', params);
@@ -66,8 +82,10 @@ class WorkbenchNative extends NativeClient {
   }
 }
 
-async function setup(loop = false, workbenchFetch?: typeof fetch) {
+async function setup(loop = false, workbenchFetch?: typeof fetch, sendRelay?: RelayDriver['send'],
+    configureNative?: (w: ReturnType<typeof buildWorld>) => void) {
   const w = buildWorld();
+  configureNative?.(w);
   const workspace = path.join(w.root, 'work');
   fs.mkdirSync(workspace);
   const native = new WorkbenchNative(w.rt, workspace);
@@ -82,18 +100,24 @@ async function setup(loop = false, workbenchFetch?: typeof fetch) {
   const app = createApp(w.rt, {
     passive: true, noProcesses: true, token: 'workbench-test',
     wishClients: { controller: native, auditor: new WorkbenchNative(w.rt, workspace) },
-    workbenchNative: () => native,
+    workbenchNative: configureNative ? undefined : () => native,
     workbenchFetch,
     identity: { commandAvailable: () => true },
     relayDriver: () => ({ async send(packet) {
       packets.push({ text: packet.relay.text, target: packet.target_session_id });
+      if (sendRelay) return sendRelay(packet, () => true);
       return { status: 'completed', session_id: packet.target_session_id ?? 'relay-' + packets.length, result: 'peer response', desktop_visibility: 'unknown' };
     } }),
   });
   const url = 'http://127.0.0.1:' + await app.listen(0);
   const post = (route: string, body: object) => fetch(url + route, { method: 'POST',
     headers: { 'x-observatory-token': app.token, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  return { w, workspace, native, packets, app, url, post, cleanup: async () => { await app.close(); rmrf(w.root); } };
+  const workbench = async () => {
+    const response = await fetch(url + '/api/wish/workbench', { headers: { 'x-observatory-token': app.token } });
+    assert.equal(response.status, 200);
+    return response.json() as Promise<any>;
+  };
+  return { w, workspace, native, packets, app, url, post, workbench, cleanup: async () => { await app.close(); rmrf(w.root); } };
 }
 
 test('workbench registry resolves live replacement and attaches native Codex images before safe compaction', async () => {
@@ -186,7 +210,8 @@ test('non-native compaction archives continuity and sends file paths in a fresh 
   try {
     const image = await (await x.post('/api/workbench/uploads', { name: 'image.png', mimeType: 'image/png', base64: 'iVBORw0KGgo=' })).json() as any;
     const opts = { workspace: x.workspace, pluginId: 'antigravity', mode: 'direct' };
-    const first = await x.post('/api/workbench/turn', { ...opts, text: 'Initial user goal', attachments: [image] });
+    const first = await x.post('/api/workbench/turn', { ...opts, text: 'Open callback?code=bare-archive-value', attachments: [image],
+      contextPointers: ['/auth?token=rooted-archive-value', 'docs/readme.md:17', image.absolutePath] });
     assert.equal(first.status, 200);
     const firstReceipt = await first.json() as any;
     assert.ok(x.packets[0].text.includes(JSON.stringify(image.absolutePath)));
@@ -197,10 +222,16 @@ test('non-native compaction archives continuity and sends file paths in a fresh 
     const repeated = await x.post('/api/workbench/command', { workspace: x.workspace, command: 'compact' });
     assert.equal(repeated.status, 200);
     assert.deepEqual(await repeated.json(), outcome);
-    const archive = JSON.parse(fs.readFileSync(path.join(x.w.rt.home, 'workbench-handoffs', outcome.archiveId + '.json'), 'utf8'));
-    assert.equal(archive.goal, 'Initial user goal');
+    const raw = fs.readFileSync(path.join(x.w.rt.home, 'workbench-handoffs', outcome.archiveId + '.json'), 'utf8');
+    assert.doesNotMatch(raw, /bare-archive-value|rooted-archive-value/);
+    const archive = JSON.parse(raw);
+    assert.equal(archive.goal, 'Open callback?[redacted]');
+    assert.deepEqual(archive.context_pointers, ['/auth?[redacted]', 'docs/readme.md:17', image.absolutePath]);
     assert.equal(archive.prior.session_id, firstReceipt.sessionId);
     assert.equal(archive.remaining_or_unknown.length, 1);
+    const projected = await fetch(x.url + '/api/wish/handoffs/' + outcome.archiveId, { headers: { 'x-observatory-token': x.app.token } });
+    assert.equal(projected.status, 200);
+    assert.deepEqual(await projected.json(), { ...archive, transcriptAvailable: false });
     const second = await x.post('/api/workbench/turn', { ...opts, text: 'Continue user work' });
     assert.equal(second.status, 200);
     assert.notEqual((await second.json() as any).sessionId, firstReceipt.sessionId);
@@ -208,6 +239,444 @@ test('non-native compaction archives continuity and sends file paths in a fresh 
     assert.ok(x.packets[1].text.includes(outcome.archiveId));
   } finally { await x.cleanup(); }
 });
+
+test('cancel_new refuses unresolved first dispatch and persists cancellation only for the selected Wish session', async () => {
+  const x = await setup();
+  try {
+    const route = '/api/workbench/command';
+    const opts = { workspace: x.workspace, pluginId: 'codex', mode: 'wish', session: 'target' };
+    const other = { ...opts, session: 'other' };
+    const create = { command: 'new', createOnly: true };
+    assert.equal((await x.post(route, { ...opts, ...create })).status, 200);
+    assert.equal((await x.post(route, { ...opts, ...create })).status, 409);
+    assert.equal((await x.post(route, { ...opts, command: 'new' })).status, 200);
+    assert.equal((await x.post(route, { ...other, ...create })).status, 200);
+    const wish = x.app.wish;
+    const key = Object.keys(wish.pendingNewSessions).find(k => wish.pendingNewSessions[k].session === opts.session)!;
+    const staged = wish.pendingNewSessions[key];
+    wish.pendingBindings[key] = { threadId: 'unresolved-first-turn', workspace: x.workspace, session: opts.session, audits: [], receipts: [] };
+    await assert.rejects(wish.cancelPendingNewSession(opts), /First dispatch is unresolved/);
+    assert.equal((await x.post(route, { ...opts, command: 'cancel_new' })).status, 409);
+    assert.equal(wish.pendingNewSessions[key], staged);
+    delete wish.pendingBindings[key];
+    const cancelled = await x.post(route, { ...opts, command: 'cancel_new' });
+    assert.equal(cancelled.status, 200);
+    assert.deepEqual(await cancelled.json(), { session: opts.session, sessionId: null, archiveId: null, outcome: 'cancelled' });
+    const stored = JSON.parse(fs.readFileSync(path.join(x.w.rt.home, 'wish-bindings.json'), 'utf8'));
+    assert.deepEqual(Object.values(stored.pendingNewSessions).map(intent => (intent as { session: string }).session), ['other']);
+    assert.equal((await x.post(route, { ...opts, ...create })).status, 200);
+    assert.deepEqual(x.native.calls, []);
+  } finally { await x.cleanup(); }
+});
+
+test('registry /new stages the Wish peer and Direct routes independently and cancellation retains the exact peer thread', async () => {
+  const x = await setup();
+  try {
+    const base = { workspace: x.workspace, session: 'workflow' };
+    const controller = { ...base, pluginId: 'codex', mode: 'wish' };
+    const command = '/api/workbench/command';
+    const turn = '/api/workbench/turn';
+    assert.equal((await x.post(command, { ...controller, command: 'new', createOnly: true })).status, 200);
+    const routes = [{ ...base, mode: 'wish', pluginId: 'antigravity' }, { ...base, mode: 'direct', pluginId: 'antigravity' }];
+    const initial: { sessionId: string; archiveId: string }[] = [];
+    for (const opts of routes) {
+      const first = await x.post(turn, { ...opts, text: 'Initial ' + opts.mode + ' request' });
+      assert.equal(first.status, 200);
+      const { sessionId } = await first.json() as any;
+      const prepared = await x.post(command, { ...opts, command: 'new' });
+      assert.equal(prepared.status, 200);
+      const { archiveId } = await prepared.json() as { archiveId: string };
+      initial.push({ sessionId, archiveId });
+      assert.equal(readArchive(x, archiveId).prior.session_id, sessionId);
+    }
+    const stages = (await x.workbench()).stagedHandoffs;
+    assert.deepEqual(stages.map((stage: any) => [stage.mode, stage.workspace, stage.session, stage.pluginId, stage.sessionId, stage.archiveId]),
+      routes.map((route, index) => [route.mode, route.workspace, route.session, route.pluginId, initial[index].sessionId, initial[index].archiveId]));
+    assert.equal((await x.post(command, { ...routes[0], pluginId: 'claude', command: 'cancel_new' })).status, 409);
+    for (const [index, opts] of routes.entries()) {
+      const cancelled = await x.post(command, { ...opts, command: 'cancel_new' });
+      assert.equal(cancelled.status, 200);
+      assert.equal((await cancelled.json() as any).sessionId, initial[index].sessionId);
+      const second = await x.post(turn, { ...opts, text: 'Continue ' + opts.mode + ' request' });
+      assert.equal(second.status, 200);
+      assert.equal((await second.json() as any).sessionId, initial[index].sessionId);
+      assert.deepEqual(x.packets.at(-1), { text: 'Continue ' + opts.mode + ' request', target: initial[index].sessionId });
+      assert.equal(readArchive(x, initial[index].archiveId).goal, 'Initial ' + opts.mode + ' request');
+      assert.equal((await x.workbench()).stagedHandoffs.length, 1 - index);
+    }
+    assert.equal((await x.workbench()).bindings[0].pendingNewSession.pluginId, 'codex');
+  } finally { await x.cleanup(); }
+});
+
+test('Direct Codex keeps its native subscription after /handoff cancellation and replaces it after /new acknowledgement', async () => {
+  const x = await setup();
+  try {
+    const opts = { workspace: x.workspace, pluginId: 'codex', mode: 'direct' };
+    const command = '/api/workbench/command';
+    const turn = '/api/workbench/turn';
+    const first = await x.post(turn, { ...opts, text: 'Initial Direct goal' });
+    assert.equal(first.status, 200);
+    const { sessionId } = await first.json() as any;
+    x.native.complete(sessionId);
+    const prepared = await x.post(command, { ...opts, command: 'handoff' });
+    assert.equal(prepared.status, 200);
+    assert.equal(x.native.calls.filter(call => call.method === 'thread/unsubscribe').length, 0);
+    assert.equal((await x.post(command, { ...opts, command: 'cancel_new' })).status, 200);
+    const second = await x.post(turn, { ...opts, text: 'Stay on this thread' });
+    assert.equal(second.status, 200);
+    assert.equal((await second.json() as any).sessionId, sessionId);
+    assert.equal(x.native.calls.at(-1)?.params.input[0].text, 'Stay on this thread');
+    assert.equal(x.native.calls.filter(call => call.method === 'thread/unsubscribe').length, 0);
+    x.native.complete(sessionId);
+    const restaged = await x.post(command, { ...opts, command: 'new' });
+    assert.equal(restaged.status, 200);
+    const { archiveId } = await restaged.json() as any;
+    const third = await x.post(turn, { ...opts, text: 'Open the replacement thread' });
+    assert.equal(third.status, 200);
+    const replacement = await third.json() as any;
+    assert.notEqual(replacement.sessionId, sessionId);
+    assert.equal(replacement.firstTurnState, 'acknowledged');
+    assert.deepEqual(x.native.calls.slice(-3).map(call => call.method), ['thread/start', 'turn/start', 'thread/unsubscribe']);
+    assert.match(x.native.calls.at(-2)?.params.input[0].text, new RegExp(archiveId));
+    assert.equal(x.native.calls.at(-1)?.params.threadId, sessionId);
+    assert.equal((await x.workbench()).stagedHandoffs.length, 0);
+  } finally { await x.cleanup(); }
+});
+
+test('Direct /handoff preserves the old thread through stdio rejections and retries with fresh native options', async () => {
+  const localKey = 'specific-local-native-key';
+  const x = await setup(false, undefined, undefined, w => {
+    const script = path.join(w.root, 'direct-native-fixture.mjs');
+    fs.writeFileSync(script, `
+import fs from 'node:fs';
+import readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+const release = process.argv[2];
+const threadId = 'native-' + process.pid;
+const send = message => console.log(JSON.stringify(message));
+const input = readline.createInterface({ input: process.stdin });
+input.once('close', () => process.exit(0));
+for await (const line of input) {
+  const { id, method, params } = JSON.parse(line);
+  if (['thread/start', 'turn/start', 'thread/unsubscribe'].includes(method)) {
+    fs.appendFileSync(release + '-rpc.log', line + '\\n');
+  }
+  if (method === 'initialize') send({ id, result: { codexHome: process.env.CODEX_HOME } });
+  if (method === 'thread/start') {
+    if (fs.existsSync(release + '-block-thread')) {
+      send({ id, error: { code: -32000, message: '403 Forbidden while opening replacement for ${localKey}' } });
+    } else {
+      send({ id, result: { thread: { id: threadId, turns: [] } } });
+    }
+  }
+  if (method === 'thread/unsubscribe') send({ id, result: { status: 'unsubscribed' } });
+  if (method !== 'turn/start') continue;
+  const prompt = params.input[0].text;
+  if (prompt.endsWith('Immediate refusal')) {
+    send({ id, error: { code: -32000, message: '403 Forbidden: blocked model for ${localKey}, callback?code=native-query-value' } });
+  } else if (prompt.endsWith('Late refusal')) {
+    while (!fs.existsSync(release)) await delay(10);
+    send({ id, error: { code: -32001, message: 'Authentication expired during preflight. Refresh at /auth?token=native-late-value' } });
+  } else {
+    const turn = { id: threadId + '-turn', status: 'completed' };
+    send({ id, result: { turn } });
+    send({ method: 'turn/completed', params: { threadId, turn } });
+  }
+}
+`);
+    w.rt.config.codexCommand = [process.execPath, script, path.join(w.root, 'release-late-rpc')];
+    w.rt.config.codexHome = path.join(os.homedir(), '.codex');
+    const config = JSON.parse(fs.readFileSync(w.rt.configPath, 'utf8'));
+    config.plugins = { codex: { options: { timeout_ms: 750 } } };
+    fs.writeFileSync(w.rt.configPath, JSON.stringify(config));
+    fs.writeFileSync(path.join(w.appHome, 'wish-secrets.json'), JSON.stringify({ deepseek_api_key: localKey }));
+  });
+  try {
+    const opts = { workspace: x.workspace, pluginId: 'codex', mode: 'direct', session: 'native-staged-rpc' };
+    const command = (command: string) => x.post('/api/workbench/command', { ...opts, command });
+    const turn = (text: string, route?: { model: string; reasoningEffort: string }) =>
+      x.post('/api/workbench/turn', { ...opts, ...route, text });
+    const stage = async () => (await x.workbench()).stagedHandoffs[0];
+    const release = path.join(x.w.root, 'release-late-rpc');
+    const rpcs = (): Array<{ method: string; params: any }> =>
+      fs.readFileSync(release + '-rpc.log', 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const opens = () => rpcs().filter(rpc => rpc.method === 'thread/start').map(rpc => rpc.params.model);
+    const dispatches = () => rpcs().filter(rpc => rpc.method === 'turn/start').map(rpc => rpc.params);
+    const closed = () => rpcs().filter(rpc => rpc.method === 'thread/unsubscribe').map(rpc => rpc.params.threadId);
+    const original = await (await turn('Original Direct goal')).json() as any;
+    assert.ok(original.sessionId);
+    if (x.app.runs.get(original.runId)?.status !== 'exited') {
+      await once(x.app.runs, 'event:' + original.runId, { signal: AbortSignal.timeout(3000) });
+    }
+    const prepared = await (await command('handoff')).json() as any;
+    assert.equal(prepared.outcome, 'prepared');
+    assert.ok(prepared.archiveId);
+    assert.equal((await stage()).reason, 'handoff');
+    assert.deepEqual(closed(), []);
+    const blockThread = release + '-block-thread';
+    fs.writeFileSync(blockThread, '');
+    assert.equal((await (await turn('Thread refusal', { model: 'blocked-open-model', reasoningEffort: 'low' })).json() as any).firstTurnState, 'rejected');
+    const refusedThread = await stage();
+    assert.equal(refusedThread.sessionId, original.sessionId);
+    assert.equal(refusedThread.firstTurnError.code, 'thread_start_rejected');
+    assert.equal(refusedThread.firstTurnError.nativeCategory, 'http_403');
+    assert.equal(refusedThread.firstTurnError.detail, '403 Forbidden while opening replacement for [redacted]');
+    fs.unlinkSync(blockThread);
+    const immediate = await (await turn('Immediate refusal', { model: 'blocked-turn-model', reasoningEffort: 'medium' })).json() as any;
+    assert.equal(immediate.firstTurnState, 'rejected');
+    const immediateStage = await stage();
+    assert.equal(immediateStage.sessionId, original.sessionId);
+    assert.equal(immediateStage.firstTurnError.code, 'http_403');
+    assert.equal(immediateStage.firstTurnError.detail, '403 Forbidden: blocked model for [redacted], callback?[redacted]');
+    const late = await (await turn('Late refusal', { model: 'late-model', reasoningEffort: 'high' })).json() as any;
+    assert.equal(late.firstTurnState, 'unknown');
+    assert.equal((await stage()).firstTurnError.code, 'first_turn_transport_unconfirmed');
+    const [, refused, unresolved] = dispatches();
+    assert.deepEqual(closed(), [refused.threadId]);
+    const unresolvedWire = rpcs();
+    assert.equal((await command('cancel_new')).status, 409);
+    const redispatch = await turn('Do not duplicate', { model: 'ignored-model', reasoningEffort: 'low' });
+    assert.equal((await redispatch.json() as any).firstTurnState, 'unknown');
+    assert.deepEqual(rpcs(), unresolvedWire);
+    fs.writeFileSync(release, '');
+    const signal = AbortSignal.timeout(3000);
+    let lateStage = await stage();
+    while (lateStage.firstTurnState === 'unknown') {
+      await delay(20, undefined, { signal });
+      lateStage = await stage();
+    }
+    assert.equal(lateStage.firstTurnState, 'rejected');
+    assert.equal(lateStage.sessionId, original.sessionId);
+    assert.equal(lateStage.firstTurnError.code, 'authentication_failed');
+    assert.equal(lateStage.firstTurnError.detail, 'Authentication expired during preflight. Refresh at /auth?[redacted]');
+    assert.deepEqual(closed(), [refused.threadId, unresolved.threadId]);
+    const response = await turn('Retry after confirmed rejection', { model: 'replacement-model', reasoningEffort: 'xhigh' });
+    assert.equal(response.status, 200);
+    const replacement = await response.json() as any;
+    assert.equal(replacement.firstTurnState, 'acknowledged');
+    assert.notEqual(replacement.sessionId, original.sessionId);
+    assert.equal(await stage(), undefined);
+    assert.deepEqual(opens(), [undefined, 'blocked-open-model', 'blocked-turn-model', 'late-model', 'replacement-model']);
+    const [, ...attempts] = dispatches();
+    assert.deepEqual(attempts.map(({ model, effort }) => [model, effort]),
+      [['blocked-turn-model', 'medium'], ['late-model', 'high'], ['replacement-model', 'xhigh']]);
+    for (const attempt of attempts) assert.ok(attempt.input[0].text.includes(prepared.archiveId));
+    assert.equal(attempts.at(-1)?.threadId, replacement.sessionId);
+    assert.deepEqual(closed(), [refused.threadId, unresolved.threadId, original.sessionId]);
+    assert.deepEqual(rpcs().slice(-3).map(rpc => rpc.method), ['thread/start', 'turn/start', 'thread/unsubscribe']);
+  } finally { await x.cleanup(); }
+});
+
+test('Opening a staged Direct thread projects the native refusal with credentials removed', async () => {
+  const x = await setup();
+  try {
+    const opts = { workspace: x.workspace, pluginId: 'codex', mode: 'direct', session: 'workflow' };
+    const command = (command: string) => x.post('/api/workbench/command', { ...opts, command });
+    const turn = (text: string) => x.post('/api/workbench/turn', { ...opts, text });
+    const { sessionId: original } = await (await turn('Original Direct goal')).json() as any;
+    x.native.complete(original);
+    const { archiveId } = await (await command('new')).json() as any;
+    const localKey = 'local-staged-thread-test-key';
+    fs.writeFileSync(path.join(x.w.appHome, 'wish-secrets.json'), JSON.stringify({ deepseek_api_key: localKey }));
+    x.native.nextThreadError = new NativeRpcRejection('Replacement workspace unavailable for ' + localKey + ', password=fixture-password');
+    assert.equal((await (await turn('First turn')).json() as any).firstTurnState, 'rejected');
+    const [stage] = (await x.workbench()).stagedHandoffs;
+    assert.deepEqual([stage.sessionId, stage.archiveId, stage.firstTurnState], [original, archiveId, 'rejected']);
+    assert.deepEqual([stage.firstTurnError.code, stage.firstTurnError.detail, stage.firstTurnError.runId],
+      ['thread_start_rejected', 'Replacement workspace unavailable for [redacted], password=[redacted]', undefined]);
+    assert.ok(Number.isFinite(Date.parse(stage.firstTurnError.ts)));
+    assert.equal((await (await command('cancel_new')).json() as any).sessionId, original);
+  } finally { await x.cleanup(); }
+});
+
+for (const action of ['retry', 'cancel', 'late acceptance', 'late rejection', 'generic transport failure'] as const) {
+  test('Direct staged first-turn handling preserves ownership through ' + action, async () => {
+    const x = await setup();
+    try {
+      const opts = { workspace: x.workspace, pluginId: 'codex', mode: 'direct', session: 'workflow' };
+      const command = (command: string, route = {}) => x.post('/api/workbench/command', { ...opts, ...route, command });
+      const turn = (text: string, route = {}) => x.post('/api/workbench/turn', { ...opts, ...route, text });
+      const { sessionId: original } = await (await turn('Original Direct goal')).json() as any;
+      x.native.complete(original);
+      const { archiveId } = await (await command('new')).json() as any;
+      const stage = async () => (await x.workbench()).stagedHandoffs[0];
+      const explicitlyRejected = action === 'retry' || action === 'cancel';
+      x.native.nextTurnError = explicitlyRejected ? new NativeRpcRejection('Native refused first-turn input: api_key=fixture-private')
+        : action === 'generic transport failure' ? new NativeError('Native transport unavailable')
+        : new NativeError('Synthetic turn timeout', true);
+      const failed = await (await turn('First turn draft', { model: 'chosen-model', reasoningEffort: 'high' })).json() as any;
+      assert.deepEqual(failed, { session: opts.session, sessionId: original,
+        status: explicitlyRejected ? 'failed' : 'unknown', firstTurnState: explicitlyRejected ? 'rejected' : 'unknown' });
+      const failedStage = await stage();
+      assert.deepEqual([failedStage.sessionId, failedStage.archiveId, failedStage.firstTurnState], [original, archiveId, failed.firstTurnState]);
+      assert.equal(failedStage.firstTurnError.code, explicitlyRejected ? 'first_turn_rejected' : 'first_turn_transport_unconfirmed');
+      assert.match(failedStage.firstTurnError.detail, explicitlyRejected ? /Native refused first-turn input: api_key=\[redacted\]/ :
+        action === 'generic transport failure' ? /Native transport unavailable/ : /Synthetic turn timeout/);
+      assert.doesNotMatch(failedStage.firstTurnError.detail, /fixture-private/);
+      assert.ok(failedStage.firstTurnError.runId);
+      assert.ok(Number.isFinite(Date.parse(failedStage.firstTurnError.ts)));
+      const attempted = x.native.calls.filter(call => call.method === 'turn/start').at(-1)!;
+      const candidate = attempted.params.threadId;
+      assert.notEqual(candidate, original);
+      assert.equal(attempted.params.model, 'chosen-model');
+      assert.equal(attempted.params.effort, 'high');
+      assert.ok(attempted.params.input[0].text.includes(archiveId));
+      const unsubscribed = () => x.native.calls.filter(call => call.method === 'thread/unsubscribe').map(call => call.params.threadId);
+      assert.deepEqual(unsubscribed(), explicitlyRejected ? [candidate] : []);
+      assert.equal((await turn('Wrong plugin', { pluginId: 'antigravity' })).status, 409);
+      if (!explicitlyRejected) {
+        const blockedCalls = x.native.calls.length;
+        assert.equal((await command('cancel_new')).status, 409);
+        assert.equal((await command('new')).status, 409);
+        assert.equal((await (await turn('Do not redispatch')).json() as any).firstTurnState, 'unknown');
+        assert.equal(x.native.calls.length, blockedCalls);
+        assert.deepEqual((await stage()).firstTurnError, failedStage.firstTurnError);
+        if (action === 'generic transport failure') return;
+        const released = once(x.native, 'fixtureThreadUnsubscribe');
+        const late = x.native.lateTurn!;
+        assert.equal(late.threadId, candidate);
+        if (action === 'late acceptance') {
+          late.reply({ turn: { id: 'late-confirmed-turn' } });
+          assert.deepEqual(await released, [original]);
+          assert.equal(await stage(), undefined);
+          assert.equal((await turn('Candidate still running')).status, 409);
+          return;
+        }
+        late.reply(undefined, new NativeRpcRejection('Native reported a late refusal: Bearer fixture-late-key'));
+        assert.deepEqual(await released, [candidate]);
+        assert.equal((await stage()).firstTurnState, 'rejected');
+        assert.equal((await stage()).firstTurnError.code, 'first_turn_rejected');
+        assert.equal((await stage()).firstTurnError.detail, 'Native reported a late refusal: Bearer [redacted]');
+      }
+      if (action === 'retry') {
+        const retried = await (await turn('First turn draft', { model: 'different-model', reasoningEffort: 'low' })).json() as any;
+        assert.equal(retried.firstTurnState, 'acknowledged');
+        assert.notEqual(retried.sessionId, original);
+        assert.notEqual(retried.sessionId, candidate);
+        assert.deepEqual(x.native.calls.at(-2)?.params.input, attempted.params.input);
+        assert.equal(x.native.calls.at(-2)?.params.model, 'different-model');
+        assert.equal(x.native.calls.at(-2)?.params.effort, 'low');
+        assert.deepEqual(unsubscribed(), [candidate, original]);
+      } else {
+        const cancelled = await (await command('cancel_new')).json() as any;
+        assert.equal(cancelled.sessionId, original);
+        const continued = await (await turn('First turn draft')).json() as any;
+        assert.equal(continued.sessionId, original);
+        assert.equal(x.native.calls.at(-1)?.params.input[0].text, 'First turn draft');
+        assert.deepEqual(unsubscribed(), [candidate]);
+      }
+      assert.equal(await stage(), undefined);
+    } finally { await x.cleanup(); }
+  });
+}
+
+test('Direct relay preserves the previous conversation on explicit refusal and locks ambiguous failures', async () => {
+  const x = await setup(false, undefined, async packet => {
+    const text = packet.relay.text;
+    if (text.endsWith('Definite refusal')) return { status: 'failed', reason: 'http_429', http_status: 429,
+      detail: 'Relay rate limited at /v1/chat; Bearer fixture-relay-key' };
+    if (text.endsWith('Generic peer failure')) return { status: 'failed', reason: 'peer_terminal_failure',
+      detail: 'Peer run exited with status 1; password=fixture-peer-key' };
+    return { status: 'completed', session_id: packet.target_session_id ?? packet.event_id, result: 'completed', desktop_visibility: 'unknown' };
+  });
+  try {
+    const opts = { workspace: x.workspace, pluginId: 'antigravity', mode: 'direct', session: 'workflow' };
+    const command = (command: string) => x.post('/api/workbench/command', { ...opts, command });
+    const turn = (text: string) => x.post('/api/workbench/turn', { ...opts, text });
+    const { sessionId: original } = await (await turn('Original relay conversation')).json() as any;
+    const { archiveId } = await (await command('new')).json() as any;
+    assert.equal((await (await turn('Definite refusal')).json() as any).firstTurnState, 'rejected');
+    const [rejectedStage] = (await x.workbench()).stagedHandoffs;
+    assert.equal(rejectedStage.firstTurnError.code, 'http_429');
+    assert.equal(rejectedStage.firstTurnError.detail, 'Relay rate limited at /v1/chat; Bearer [redacted]');
+    assert.ok(x.packets.at(-1)?.text.includes(archiveId));
+    assert.equal(x.packets.at(-1)?.target, undefined);
+    assert.equal((await (await command('cancel_new')).json() as any).sessionId, original);
+    assert.equal((await (await turn('Continue the same relay conversation')).json() as any).sessionId, original);
+    assert.deepEqual(x.packets.at(-1), { text: 'Continue the same relay conversation', target: original });
+    await command('new');
+    assert.equal((await (await turn('Generic peer failure')).json() as any).firstTurnState, 'unknown');
+    const [failedStage] = (await x.workbench()).stagedHandoffs;
+    assert.equal(failedStage.firstTurnError.code, 'peer_terminal_failure');
+    assert.equal(failedStage.firstTurnError.detail, 'Peer run exited with status 1; password=[redacted]');
+    assert.equal((await command('cancel_new')).status, 409);
+    const dispatched = x.packets.length;
+    assert.equal((await (await turn('Do not duplicate')).json() as any).firstTurnState, 'unknown');
+    assert.equal(x.packets.length, dispatched);
+  } finally { await x.cleanup(); }
+});
+
+for (const recovery of ['retry', 'cancel', 'cancel after backend switch', 'unknown'] as const) {
+  test('Wish first-turn rejection history and original binding survive ' + recovery, async () => {
+    const x = await setup();
+    try {
+      const opts = { workspace: x.workspace, pluginId: 'codex', mode: 'wish', session: 'workflow' };
+      const command = '/api/workbench/command';
+      const turn = '/api/workbench/turn';
+      const first = await x.post(turn, { ...opts, text: 'Initial Wish goal' });
+      assert.equal(first.status, 200);
+      const { sessionId } = await first.json() as any;
+      x.native.complete(sessionId);
+      if (recovery === 'cancel after backend switch') {
+        const peer = await x.post(turn, { ...opts, pluginId: 'antigravity', text: 'Send once on a different backend' });
+        assert.equal(peer.status, 200, await peer.clone().text());
+      }
+      const prepared = await x.post(command, { ...opts, command: 'new' });
+      assert.equal(prepared.status, 200);
+      const { archiveId } = await prepared.json() as any;
+      const text = 'Preserve this draft on rejection';
+      x.native.nextTurnError = new NativeError('Synthetic rejection includes private-token=example-fixture-secret', recovery === 'unknown');
+      const failure = await x.post(turn, { ...opts, text });
+      assert.equal(failure.status, 409);
+      const key = Object.keys(x.app.wish.bindings)[0];
+      const saved = JSON.parse(fs.readFileSync(path.join(x.w.rt.home, 'wish-bindings.json'), 'utf8'));
+      const binding = (await x.workbench()).bindings[0];
+      assert.equal(binding.threadId, sessionId);
+      assert.equal(saved.bindings[key].threadId, sessionId);
+      assert.equal(binding.pendingNewSession.archiveId, archiveId);
+      if (recovery === 'unknown') {
+        assert.equal(binding.pendingSession.status, 'unknown');
+        assert.equal(binding.pendingNewSession.firstTurnFailure, null);
+        assert.deepEqual(saved.retiredBindings, []);
+        assert.equal((await x.post(command, { ...opts, command: 'cancel_new' })).status, 409);
+        const duplicate = await x.post(turn, { ...opts, text });
+        assert.equal(duplicate.status, 200);
+        assert.equal((await duplicate.json() as any).status, 'unknown');
+        assert.equal(x.native.calls.filter(call => call.method === 'turn/start').length, 2);
+        return;
+      }
+      assert.doesNotMatch(await failure.text(), /example-fixture-secret/);
+      assert.equal(binding.pendingSession, null);
+      assert.equal(binding.pendingNewSession.pluginId, opts.pluginId);
+      assert.equal(binding.retiredThreads[0].retirementKind, 'failed-new-session');
+      assert.equal(binding.pendingNewSession.firstTurnFailure.threadId, binding.retiredThreads[0].threadId);
+      assert.match(binding.retiredThreads[0].replacementReason, /rejected .*first turn/i);
+      assert.equal(binding.pendingNewSession.firstTurnFailure.reason, binding.retiredThreads[0].replacementReason);
+      assert.doesNotMatch(JSON.stringify(saved.retiredBindings), /example-fixture-secret/);
+      assert.equal(saved.pendingBindings[key], undefined);
+      if (recovery.startsWith('cancel')) {
+        assert.equal((await x.post(command, { ...opts, command: 'cancel_new' })).status, 200);
+      }
+      const next = await x.post(turn, { ...opts, text });
+      assert.equal(next.status, 200, await next.clone().text());
+      const receipt = await next.json() as any;
+      const prompt = JSON.parse(x.native.calls.at(-1)?.params.input[0].text);
+      assert.equal(prompt.message, text);
+      assert.equal(x.native.calls.filter(call => call.method === 'turn/start').length, 3);
+      if (recovery === 'retry') {
+        assert.notEqual(receipt.sessionId, sessionId);
+        assert.notEqual(receipt.sessionId, binding.retiredThreads[0].threadId);
+        assert.equal(prompt.continuity.archive_id, archiveId);
+      } else {
+        assert.equal(receipt.sessionId, sessionId);
+        assert.equal(prompt.continuity, undefined);
+      }
+      const resolved = (await x.workbench()).bindings[0];
+      assert.equal(resolved.pendingNewSession, null);
+      assert.equal(resolved.retiredThreads.filter((entry: any) => entry.retirementKind === 'failed-new-session').length, 1);
+    } finally { await x.cleanup(); }
+  });
+}
 
 test('Wish context pressure injects continuity in the background after native completion', async () => {
   const x = await setup();
@@ -240,6 +709,9 @@ test('Wish context pressure injects continuity in the background after native co
     await delay(30);
     assert.equal(x.native.calls.filter(c => c.method === 'turn/start').length, 2);
     assert.deepEqual(x.app.wish.retiredBindings.map(b => b.threadId), [receipt.sessionId]);
+    assert.equal(x.app.wish.retiredBindings[0].handoffArchiveId, prompt.continuity.archive_id);
+    assert.equal(x.app.wish.retiredBindings[0].replacement_reason, 'context');
+    assert.equal(x.app.wish.retiredBindings[0].retirement_kind, 'new-session');
   } finally { await x.cleanup(); }
 });
 

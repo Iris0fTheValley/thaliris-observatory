@@ -1,11 +1,16 @@
-import type { Harness, Overview, OverviewSystemStatus, QuotaWindow, Workbench, WorkbenchAttention } from '../lib/api.ts';
+import type { Harness, Overview, OverviewSystemStatus, QuotaWindow, Workbench } from '../lib/api.ts';
+import type { DiagnosticInfo } from '../lib/diagnostics.ts';
 import { ago, baseName, pct } from '../lib/format.ts';
-import { activeRun, auditStatus, copy, running, workbenchIssues } from '../lib/statusModel.ts';
-import type { Status } from '../lib/statusModel.ts';
+import { activeRun, attentionDiagnostic, attentionWhy, auditStatus, circuitDiagnostic, circuitFacts, copy, loopCounter,
+  running, sentinelDiagnostic, shouldAlertSentinel, workbenchDiagnosticIssues } from '../lib/statusModel.ts';
+import type { DiagnosticAttention, Status } from '../lib/statusModel.ts';
 import { workspaceKey } from '../lib/workspaceKey.ts';
 
 type Loop = OverviewSystemStatus['loop'];
-export type OverviewAlert = Omit<WorkbenchAttention, 'type'> & { type: WorkbenchAttention['type'] | 'sentinel_error' };
+export type OverviewAlert = DiagnosticAttention;
+type MetricStatus = Status & { diagnosis?: { info: DiagnosticInfo; summary?: string; facts?: string } };
+const sameBinding = (a: { workspace: string; session: string }, b: { workspace: string; session: string }) =>
+  a.session === b.session && workspaceKey(a.workspace) === workspaceKey(b.workspace);
 
 export const harnesses = ['codex', 'antigravity', 'claude'] as const;
 export const names: Record<Harness, string> = { codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude' };
@@ -35,38 +40,71 @@ export function liveRows(overview: Overview | undefined) {
 }
 
 export function overviewAlerts(workbench: Workbench | undefined, loop: Loop | undefined): OverviewAlert[] {
-  const { failures, intervention } = workbenchIssues(workbench);
+  const { failures, intervention } = workbenchDiagnosticIssues(workbench);
   const alerts: OverviewAlert[] = [...failures, ...intervention];
-  for (const b of workbench?.bindings ?? []) {
-    if (b.loop.sentinel?.status !== 'sentinel_error' ||
-        alerts.some(a => a.type === 'sentinel_error' && a.threadId === b.threadId)) continue;
-    alerts.push({ type: 'sentinel_error', workspace: b.workspace, session: b.session, threadId: b.threadId,
-      runId: b.runId, reason: b.loop.sentinel.last_code });
+  for (const row of loop?.bindings ?? []) {
+    const observed = (type: OverviewAlert['type']) => alerts.some(a => a.type === type && sameBinding(a, row));
+    const scope = { workspace: row.workspace, session: row.session, threadId: null, runId: row.runId ?? null };
+    if (row.circuitOpen && !observed('circuit_open')) {
+      alerts.push({ ...scope, ...circuitDiagnostic(row.circuitDetail, row.circuitReason), type: 'circuit_open' });
+    }
+    if (row.relayFailed && !observed('relay_failed')) {
+      alerts.push({ ...scope, type: 'relay_failed', eventId: row.relayEventId, code: row.relayError, detail: row.relayErrorDetail, ts: row.relayErrorAt });
+    }
+    if (row.status === 'failed' && !observed('run_failed')) {
+      alerts.push({ ...scope, type: 'run_failed', detail: row.runError, ts: row.runErrorAt });
+    }
   }
-  if (loop?.sentinel.status === 'sentinel_error' && !alerts.some(a => a.type === 'sentinel_error')) {
+  const sentinel = loop?.sentinel;
+  if (sentinel && shouldAlertSentinel(sentinel, loop?.policy) && !alerts.some(a => a.type === 'sentinel_error')) {
     alerts.push({ type: 'sentinel_error', workspace: '', session: '', threadId: null, runId: null,
-      reason: loop.sentinel.last_code });
+      ...sentinelDiagnostic(sentinel) });
   }
   return alerts;
 }
 
-export function sentinelStatus(s: Loop['sentinel'] | undefined, now: number): Status {
+export function overviewAlertDiagnostic(alert: OverviewAlert, workbench?: Workbench, loop?: Loop) {
+  const binding = workbench?.bindings.find(row => sameBinding(alert, row));
+  const diagnosis = attentionDiagnostic(alert, binding, workbench?.loopPolicy ?? loop?.policy);
+  if (alert.type === 'circuit_open' && !binding?.loop?.circuit_detail) {
+    const row = loop?.bindings?.find(row => row.circuitOpen && sameBinding(alert, row));
+    if (row) return {
+      info: { ...diagnosis.info, ...circuitDiagnostic(row.circuitDetail, row.circuitReason ?? diagnosis.info.code) },
+      summary: attentionWhy('circuit_open', row.circuitDetail?.code ?? row.circuitReason ?? diagnosis.info.code),
+      facts: circuitFacts(row.circuitDetail, { wake: row.wakeCount, rework: row.reworkCount }, loop?.policy ?? workbench?.loopPolicy),
+    };
+  }
+  if (alert.type === 'sentinel_error' && !alert.workspace && loop?.sentinel) {
+    return { ...diagnosis, facts: loopCounter('连续异常', loop.sentinel.consecutive_errors) };
+  }
+  return diagnosis;
+}
+
+export function sentinelStatus(s: Loop['sentinel'] | undefined, now: number): MetricStatus {
   switch (s?.status) {
     case 'healthy': return { label: '正常', dot: 'live', note: [s.last_action && `最近判定：${s.last_action}`, s.last_at && ago(s.last_at, now)].filter(Boolean).join(' · ') };
     case 'idle': return { label: '待命', dot: 'ended', note: '尚无本轮哨兵评估' };
-    case 'sentinel_error': return { label: '哨兵异常', dot: 'err', note: `错误码：${s.last_code ?? '未知'} · 连续 ${s.consecutive_errors} 次` };
+    case 'sentinel_error': return { label: '哨兵异常', dot: 'err', diagnosis: {
+      info: sentinelDiagnostic(s), summary: attentionWhy('sentinel_error', s.last_code),
+      facts: loopCounter('连续异常', s.consecutive_errors),
+    } };
     case 'keyless': return { label: '未配置密钥', dot: 'idle', note: '请前往配置中心填写 DeepSeek Key' };
     default: return { label: copy.unknown, dot: 'unknown' };
   }
 }
 
-export function loopStatus(loop: Loop | undefined, workbench: Workbench | undefined): Status {
-  const enabled = loop?.enabled ?? workbench?.bindings[0]?.loop.enabled;
+export function loopStatus(loop: Loop | undefined, workbench: Workbench | undefined): MetricStatus {
+  const enabled = loop?.enabled ?? workbench?.bindings[0]?.loop?.enabled;
   if (enabled === undefined) return { label: copy.unknown, dot: 'unknown' };
   if (!enabled) return { label: '循环已关闭', dot: 'ended' };
-  const circuit = workbench?.bindings.find(b => b.loop.circuit_open)?.loop.circuit_open;
-  const attention = workbench?.attention.find(a => a.type === 'circuit_open');
-  if (loop?.circuitOpenCount || circuit || attention) return { label: '熔断暂停', dot: 'err', note: circuit || attention?.reason || '熔断原因未知' };
+  const circuit = overviewAlerts(workbench, loop).find(a => a.type === 'circuit_open');
+  if (loop?.circuitOpenCount || circuit) return {
+    label: '熔断暂停', dot: 'err',
+    note: loop?.circuitOpenCount && loop.circuitOpenCount > 1 ? `${loop.circuitOpenCount} 个绑定熔断` : undefined,
+    diagnosis: circuit ? overviewAlertDiagnostic(circuit, workbench, loop) : {
+      info: {}, summary: '闭环已暂停，尚无对应的熔断详情。',
+    },
+  };
   const runningTurns = loop?.runningTurns ?? workbench?.bindings.filter(b => running(b.status)).length;
   if (runningTurns) {
     const counters = workbench && (workbench.bindings.length >= (loop?.activeBindings ?? 0))

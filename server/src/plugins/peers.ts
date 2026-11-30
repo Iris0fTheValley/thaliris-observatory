@@ -1,16 +1,17 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_DEEPSEEK_MODEL, DEFAULT_WISH_LOOP } from '../../../shared/defaults.mjs';
-import type { RunStreamEvent, WorkbenchTurnResult } from '../../../shared/api.ts';
+import type { RunStreamEvent } from '../../../shared/api.ts';
 import type { BackendPluginConfig, Runtime } from '../config.ts';
 import { bounded, completionEndpoint, localKey } from '../wish/evaluator.ts';
 import { contextUsage, type HandoffMessage } from '../wish/handoff.ts';
 import { configuredRelayDriver } from '../wish/relay-drivers.ts';
 import { delivered, type RelayDriver, type RelayKind, type RelayPacket } from '../wish/relay.ts';
 import { wishSessionKey } from '../wish/wake.ts';
-import { attachmentText, busySession, type BackendPlugin, type BackendSession, type BackendTurn } from './types.ts';
+import { attachmentText, busySession, FirstTurnRejected, type BackendPlugin, type BackendSession, type BackendTurn,
+  type BackendTurnReceipt } from './types.ts';
 
-type PeerSend = (session: BackendSession, turn: BackendTurn, text: string) => Promise<WorkbenchTurnResult>;
+type PeerSend = (session: BackendSession, turn: BackendTurn, text: string) => Promise<BackendTurnReceipt>;
 export type PeerDriverOptions = NonNullable<BackendPluginConfig['options']> & { context_window?: number };
 
 function peerPlugin(send: PeerSend, openNative?: BackendPlugin['openNative']): BackendPlugin {
@@ -42,8 +43,8 @@ function peerPlugin(send: PeerSend, openNative?: BackendPlugin['openNative']): B
         publish(session, receipt.status === 'completed' || receipt.status === 'accepted' ? 'result' : 'error', receipt.result);
         return receipt;
       } catch (error) {
-        session.status = 'unknown';
-        publish(session, 'error', 'Peer turn outcome is unknown');
+        session.status = error instanceof FirstTurnRejected ? 'failed' : 'unknown';
+        publish(session, 'error', session.status === 'failed' ? 'Peer rejected the first turn' : 'Peer turn outcome is unknown');
         throw error;
       }
     },
@@ -59,6 +60,10 @@ function peerPlugin(send: PeerSend, openNative?: BackendPlugin['openNative']): B
     ...(openNative && { openNative }),
   };
 }
+
+const relayRefusals = new Set(['invalid_claude_executable', 'claude_spawn_failed', 'invalid_loopback_endpoint',
+  'webhook_secret_missing', 'source_no_longer_current']);
+const refusedHttp = [400, 401, 403, 404, 405, 413, 415, 422, 429];
 
 export function relayPlugin(rt: Runtime, kind: 'claude-code' | 'antigravity', options: BackendPluginConfig['options'],
     override?: (kind: RelayKind) => RelayDriver | undefined): BackendPlugin {
@@ -86,7 +91,10 @@ export function relayPlugin(rt: Runtime, kind: 'claude-code' | 'antigravity', op
     const event_id = randomUUID();
     const key = keys.get(session) ?? wishSessionKey(session.workspace, session.session + ':' + randomUUID());
     keys.set(session, key);
-    if (!transport) return { session: session.session, sessionId: session.sessionId, turnId: event_id, status: 'blocked', result: 'Relay driver is unavailable' };
+    if (!transport) {
+      if (turn.onLateFirstTurn) throw new FirstTurnRejected('Relay driver is unavailable', 'relay_driver_unavailable');
+      return { session: session.session, sessionId: session.sessionId, turnId: event_id, status: 'blocked', result: 'Relay driver is unavailable' };
+    }
     const packet: RelayPacket = {
       event_id, type: 'WAKE_WISH', workspace: session.workspace, session: session.session,
       wish_session_key: key, thread_id: '', turn_id: null, git_head: null, ds_assessment: null, audit_verdict: null,
@@ -99,7 +107,15 @@ export function relayPlugin(rt: Runtime, kind: 'claude-code' | 'antigravity', op
       visibility.set(session, result.desktop_visibility);
       return { session: session.session, sessionId: result.session_id, turnId: event_id, status: result.status, result: result.result };
     }
-    return { session: session.session, sessionId: session.sessionId, turnId: event_id, status: result.status, result: result.reason };
+    if (turn.onLateFirstTurn && result.status !== 'unknown' &&
+        (relayRefusals.has(result.reason) || kind === 'antigravity' &&
+          (refusedHttp.some(status => result.reason === 'http_' + status) ||
+           result.http_status === 503 && result.terminal_code === 'key_delivery_unknown' &&
+           result.blocking_event_id && result.blocking_event_id !== event_id))) {
+      throw new FirstTurnRejected(result.detail || result.reason, result.terminal_code ?? result.reason);
+    }
+    return { session: session.session, sessionId: session.sessionId, turnId: event_id, status: result.status, result: result.reason,
+      ...(turn.onLateFirstTurn && { firstTurnFailure: { code: result.terminal_code ?? result.reason, detail: result.detail } }) };
   }, kind === 'antigravity' ? async session => {
     if (!session.sessionId) throw new Error('No native peer session is available');
     return driver()?.open?.({ kind, workspace: session.workspace, session_id: session.sessionId,
@@ -114,6 +130,7 @@ export function deepseekPlugin(rt: Runtime, options: PeerDriverOptions | undefin
     const endpoint = completionEndpoint(options?.endpoint ?? settings?.ds_base_url);
     const key = localKey(rt.home);
     if (!endpoint || typeof key !== 'string' || !/^[A-Za-z0-9._~+/-]+=*$/.test(key.trim())) {
+      if (turn.onLateFirstTurn) throw new FirstTurnRejected('DeepSeek provider is unavailable', 'provider_unavailable');
       return { session: session.session, sessionId: session.sessionId, status: 'blocked', result: 'DeepSeek provider is unavailable' };
     }
     const messages: HandoffMessage[] = [...(histories.get(session) ?? []), { role: 'user', content: text }];
@@ -129,7 +146,12 @@ export function deepseekPlugin(rt: Runtime, options: PeerDriverOptions | undefin
         messages,
       }),
     });
-    if (!response.ok) return { session: session.session, sessionId: session.sessionId, status: 'failed', result: 'Provider HTTP ' + response.status };
+    if (!response.ok) {
+      if (turn.onLateFirstTurn && refusedHttp.includes(response.status)) {
+        throw new FirstTurnRejected('Provider HTTP ' + response.status, 'http_' + response.status);
+      }
+      return { session: session.session, sessionId: session.sessionId, status: 'failed', result: 'Provider HTTP ' + response.status };
+    }
     const body = await response.json() as {
       choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown } }>;
       usage?: { total_tokens?: unknown; model_context_window?: unknown };

@@ -1,4 +1,7 @@
-import type { Health, OverviewSystemStatus, SessionStatus, Workbench, WorkbenchAttention, WorkbenchBinding } from './api.ts';
+import { sentinelFaultTripsCircuit } from '../../../shared/api.ts';
+import { DEFAULT_SENTINEL_POLICY } from '../../../shared/wish-policy.mjs';
+import type { Health, OverviewSystemStatus, SessionStatus, WishLoopPolicy, Workbench, WorkbenchAttention, WorkbenchBinding, WorkbenchCircuitDetail } from './api.ts';
+import type { DiagnosticInfo } from './diagnostics.ts';
 import { workspaceKey } from './workspaceKey.ts';
 
 export const copy = {
@@ -63,8 +66,122 @@ export function auditStatus(audit?: WorkbenchBinding['latestAudit']): Status {
 export const attentionLabels = {
   circuit_open: '闭环熔断', waiting_approval: '等待批准', waiting_input: '等待输入', audit_failed: auditLabels.FAIL,
   relay_failed: '唤醒投递失败', stalled: '疑似卡死', desktop_trust: '等待桌面信任', authentication: '需要重新认证',
+  sentinel_error: '哨兵异常', run_failed: '运行失败',
 };
-export function interventionStatus(items?: WorkbenchAttention[]): Status {
+
+type AttentionType = keyof typeof attentionLabels;
+export type DiagnosticAttention = Omit<WorkbenchAttention, 'type'> & DiagnosticInfo & { type: AttentionType };
+const attentionSummaries: Record<AttentionType, string> = {
+  circuit_open: '自动接续已暂停，闭环触发熔断。',
+  waiting_approval: '当前回合需要人工批准才能继续。',
+  waiting_input: '当前回合正在等待人工输入。',
+  audit_failed: '当前回合的独立验收未通过，等待处理未通过项。',
+  relay_failed: '唤醒消息未确认送达，自动接续受阻。',
+  stalled: '当前回合长时间未有进展，可能已卡住。',
+  desktop_trust: '原生桌面正在等待项目授权。',
+  authentication: '后端需要登录或重新认证。',
+  sentinel_error: '哨兵本次未能完成评估。',
+  run_failed: '后端报告当前运行失败。',
+};
+const circuitSummaries: Record<string, string> = {
+  wake_limit: '唤醒次数已达到上限，自动接续暂停。',
+  rework_limit: '独立验收未通过，返工次数已达到上限。',
+  multi_turn_compaction: '多个回合发生上下文压缩，自动接续暂停。',
+  repeated_compaction: '当前回合反复压缩上下文，自动接续暂停。',
+};
+const sentinelSummaries: Record<string, string> = {
+  http_401: '哨兵评估服务的身份验证失败。',
+  http_403: '哨兵评估服务拒绝访问，请核对密钥权限。',
+  http_429: '哨兵评估服务限制了请求频率。',
+  http_4xx: '哨兵评估服务拒绝了请求。',
+  http_5xx: '哨兵评估服务报告了服务器端错误。',
+  timeout: '哨兵评估请求超时。',
+  connection_failed: '无法连接哨兵评估服务。',
+  invalid_json: '哨兵评估服务返回的数据格式无效。',
+  incomplete_stop: '哨兵评估服务的响应提前结束，未返回完整判定。',
+  packet_too_large: '哨兵评估所需的数据超出大小限制。',
+  keyless: '哨兵尚未配置 DeepSeek 密钥。',
+  invalid_config: '哨兵评估服务的配置无效。',
+  credential_leak: '哨兵检测到评估数据含有凭据，已停止本次评估。',
+  unknown: '哨兵评估失败，原因未知。',
+};
+const relaySummaries: Record<string, string> = {
+  sidecar_unreachable: '无法连接中继服务，尚未确认唤醒消息送达。',
+  webhook_connection_failed: '无法连接中继服务，尚未确认唤醒消息送达。',
+  timeout: '中继请求超时，尚未确认唤醒消息是否送达。',
+  agentapi_timeout: '中继请求超时，尚未确认唤醒消息是否送达。',
+  native_outcome_unknown: '原生线程尚未确认是否收到唤醒消息。',
+  authentication_failed: '中继后端鉴权失败，唤醒消息未送达。',
+  target_not_configured: '尚未配置唤醒投递的目标后端。',
+};
+const reasonSummaries: Partial<Record<AttentionType, Record<string, string>>> = {
+  circuit_open: circuitSummaries,
+  sentinel_error: sentinelSummaries,
+  relay_failed: relaySummaries,
+};
+
+export function attentionWhy(type: AttentionType, code?: string | null) {
+  const reasons = reasonSummaries[type];
+  return (code && reasons && Object.hasOwn(reasons, code) ? reasons[code] : undefined) ?? attentionSummaries[type];
+}
+
+export function loopCounter(label: string, count?: number, limit?: number) {
+  if (typeof count !== 'number' || !Number.isFinite(count)) return;
+  return label + ' ' + count + (typeof limit === 'number' && Number.isFinite(limit) ? ' / ' + limit : ' 次');
+}
+
+export function circuitDiagnostic(detail?: WorkbenchCircuitDetail | null, code?: string | null): DiagnosticInfo {
+  return detail ? { ...detail, ts: detail.triggered_at, eventId: detail.wake_event_id ?? undefined } : { code: code ?? undefined };
+}
+
+export function circuitFacts(detail?: WorkbenchCircuitDetail | null, counts?: { wake?: number; rework?: number }, policy?: WishLoopPolicy) {
+  return [
+    loopCounter('唤醒', detail?.counters?.wake_count ?? counts?.wake, detail?.limits?.max_wakes),
+    loopCounter('返工', detail?.counters?.rework_count ?? counts?.rework, detail?.limits?.max_rework),
+    loopCounter('验收失败', detail?.counters?.failed_audits),
+    loopCounter('上下文压缩', detail?.counters?.compactions, detail?.limits?.compactions ?? policy?.compaction_limit),
+    loopCounter('发生压缩的回合', detail?.counters?.compaction_turns),
+  ].filter(Boolean).join(' · ');
+}
+
+export function sentinelDiagnostic(sentinel: OverviewSystemStatus['loop']['sentinel']): DiagnosticInfo {
+  return { code: sentinel.last_code, detail: sentinel.last_reason, ts: sentinel.last_at };
+}
+
+export function shouldAlertSentinel(sentinel?: OverviewSystemStatus['loop']['sentinel'], policy = DEFAULT_SENTINEL_POLICY) {
+  return sentinel?.status === 'sentinel_error' && (sentinel.alerting ??
+    sentinelFaultTripsCircuit(policy, sentinel.consecutive_errors, sentinel.last_code));
+}
+
+export function attentionDiagnostic(item: DiagnosticAttention, binding?: WorkbenchBinding, policy?: WishLoopPolicy) {
+  const loop = binding?.loop;
+  const circuit = loop?.circuit_detail;
+  const data: DiagnosticInfo = item.type === 'circuit_open' && circuit
+    ? { ...item, ...circuitDiagnostic(circuit), eventId: circuit.wake_event_id ?? item.eventId } : item;
+  return {
+    info: data,
+    summary: attentionWhy(item.type, data.code ?? data.reason),
+    facts: item.type === 'circuit_open' ? circuitFacts(circuit, { wake: loop?.wake_count, rework: loop?.rework_count }, policy)
+      : item.type === 'sentinel_error' && loop?.sentinel ? loopCounter('连续异常', loop.sentinel.consecutive_errors) : undefined,
+  };
+}
+
+export function bindingAlerts(binding: WorkbenchBinding, observed: readonly DiagnosticAttention[], policy?: WishLoopPolicy): DiagnosticAttention[] {
+  const alerts = [...observed];
+  const { workspace, session, threadId, runId, loop } = binding;
+  const scope = { workspace, session, threadId, runId };
+  if (loop?.circuit_open && !alerts.some(a => a.type === 'circuit_open')) {
+    alerts.push({ ...scope, ...circuitDiagnostic(loop.circuit_detail, loop.circuit_open), type: 'circuit_open' });
+  }
+  if (loop?.sentinel && shouldAlertSentinel(loop.sentinel, policy) && !alerts.some(a => a.type === 'sentinel_error')) {
+    alerts.push({ ...scope, ...sentinelDiagnostic(loop.sentinel), type: 'sentinel_error' });
+  }
+  if (binding.status === 'failed' && !alerts.some(a => a.type === 'run_failed')) {
+    alerts.push({ ...scope, detail: binding.runError, ts: binding.runErrorAt, type: 'run_failed' });
+  }
+  return alerts;
+}
+export function interventionStatus(items?: readonly DiagnosticAttention[]): Status {
   if (!items) return { label: copy.unknown, dot: 'unknown' };
   const kinds = [...new Set(items.filter(a => a.type !== 'audit_failed').map(a => a.type))];
   return kinds.length ? { label: kinds.map(kind => attentionLabels[kind]).join(' · '), dot: 'idle' }
@@ -74,7 +191,7 @@ export function interventionStatus(items?: WorkbenchAttention[]): Status {
 export function workbenchIssues(workbench?: Workbench) {
   const attention = workbench?.attention ?? [];
   const failures = new Map<string, WorkbenchAttention>();
-  const target = (item: {workspace: string; session: string}) => JSON.stringify([workspaceKey(item.workspace), item.session]);
+  const target = (item: {workspace: string; session: string}) => JSON.stringify([workspaceKey(item.workspace ?? ''), item.session]);
   for (const item of attention) if (item.type === 'audit_failed') failures.set(target(item), item);
   for (const b of workbench?.bindings ?? []) {
     const audit = b.latestAudit;
@@ -83,6 +200,17 @@ export function workbenchIssues(workbench?: Workbench) {
     }
   }
   return { failures: [...failures.values()], intervention: attention.filter(a => a.type !== 'audit_failed') };
+}
+
+export function workbenchDiagnosticIssues(workbench?: Workbench) {
+  const issues = workbenchIssues(workbench);
+  const intervention: DiagnosticAttention[] = [...issues.intervention];
+  for (const binding of workbench?.bindings ?? []) {
+    const existing = intervention.filter(a => binding.threadId && a.threadId === binding.threadId ||
+      a.session === binding.session && workspaceKey(a.workspace ?? '') === workspaceKey(binding.workspace ?? ''));
+    intervention.push(...bindingAlerts(binding, existing, workbench?.loopPolicy).slice(existing.length));
+  }
+  return { ...issues, intervention };
 }
 
 export function issueSummary(workbench?: Workbench): string {

@@ -3,25 +3,33 @@ import { Link } from 'wouter';
 import { sessionHref } from '../components/domain.tsx';
 import { IconAlert } from '../components/icons.tsx';
 import { Shell } from '../components/Shell.tsx';
-import { HarnessTag } from '../components/ui.tsx';
-import type { Health, Overview } from '../lib/api.ts';
-import { queryClient, resetWishCircuit, unlockRetryRelay, useHealth, useOverview, useWorkbench } from '../lib/api.ts';
+import { HarnessTag, Sens } from '../components/ui.tsx';
+import { Diagnostic } from '../components/Diagnostic.tsx';
+import type { Health, Overview, OverviewSystemStatus, Workbench } from '../lib/api.ts';
+import { errorDiagnostic, queryClient, resetWishCircuit, unlockRetryRelay, useHealth, useOverview, useWorkbench } from '../lib/api.ts';
+import type { DiagnosticInfo } from '../lib/diagnostics.ts';
 import { ago, baseName, duration, int, readableTitle } from '../lib/format.ts';
 import { withReturnContext } from '../lib/returnContext.ts';
-import { attentionLabels, copy, interventionStatus, issueSummary, serviceStatus } from '../lib/statusModel.ts';
+import { attentionLabels, copy, serviceStatus } from '../lib/statusModel.ts';
 import type { Status } from '../lib/statusModel.ts';
 import { useNow } from '../lib/store.ts';
-import { harnesses, liveRows, loopStatus, names, nativeQuota, overviewAlerts, sentinelStatus, taskStage } from './overviewModel.ts';
+import { harnesses, liveRows, loopStatus, names, nativeQuota, overviewAlertDiagnostic, overviewAlerts, sentinelStatus, taskStage } from './overviewModel.ts';
 import type { OverviewAlert } from './overviewModel.ts';
 import './Overview.css';
 
-const labels = { ...attentionLabels, sentinel_error: '哨兵异常' };
 const alertKey = (a: OverviewAlert) => JSON.stringify([a.type, a.workspace, a.session, a.threadId, a.eventId]);
 
-function Attention({ alerts, situation, service, readError }: { alerts: OverviewAlert[]; situation: string; service: Status; readError: boolean }) {
+export function Attention({ alerts, situation, service, errors, workbench, loop }: {
+  alerts: OverviewAlert[];
+  situation: string;
+  service: Status;
+  errors: { summary: string; info: DiagnosticInfo }[];
+  workbench?: Workbench;
+  loop?: OverviewSystemStatus['loop'];
+}) {
   const active = useRef(new Set<string>());
   const [pending, setPending] = useState(new Set<string>());
-  const [message, setMessage] = useState<{ text: string; error?: boolean }>();
+  const [message, setMessage] = useState<{ text: string; error?: DiagnosticInfo }>();
   async function act(alert: OverviewAlert) {
     const key = alertKey(alert);
     if (active.current.has(key)) return;
@@ -35,8 +43,8 @@ function Attention({ alerts, situation, service, readError }: { alerts: Overview
         if (result.status === 'unlocked') setMessage({ text: result.cleared ? '已解锁，原唤醒投递状态仍未知' : '没有匹配的锁，原唤醒投递状态仍未知' });
       } else if (alert.type === 'circuit_open') await resetWishCircuit(target);
       void queryClient.invalidateQueries({ queryKey: ['overview'] });
-    } catch {
-      setMessage({ text: alert.type === 'relay_failed' ? '解锁重试失败' : '重置熔断失败', error: true });
+    } catch (error) {
+      setMessage({ text: alert.type === 'relay_failed' ? '解锁重试失败' : '重置熔断失败', error: errorDiagnostic(error) });
     } finally {
       active.current.delete(key);
       setPending(new Set(active.current));
@@ -46,27 +54,27 @@ function Attention({ alerts, situation, service, readError }: { alerts: Overview
     <div className="ov-situation"><span><Dot state={service.dot} /><strong>{service.label}</strong></span>
       <span>{situation}</span>
     </div>
-    {readError && <p className="ov-error" role="alert">{copy.serviceError}</p>}
+    {errors.map(error => <Diagnostic key={error.summary} {...error} origin="overview" alert />)}
     {alerts.length > 0 && <div className="ov-alerts">
-      <ul>
+      <ul className="ov-alert-list">
         {alerts.map((a, i) => {
           const key = alertKey(a);
-          const serious = a.type === 'relay_failed' || a.type === 'sentinel_error' || a.type === 'audit_failed';
+          const serious = a.type === 'relay_failed' || a.type === 'sentinel_error' || a.type === 'audit_failed' || a.type === 'run_failed';
           return <li className={serious ? 'ov-serious' : ''} key={`${key}:${i}`}>
-            <div className="ov-alert-label"><IconAlert /><strong>{labels[a.type]}</strong></div>
-            {a.workspace && <span>{baseName(a.workspace)} / {a.session}</span>}
-            {a.reason && <span>{a.reason}</span>}
-            {a.type === 'audit_failed' && a.runId && <Link href={withReturnContext('/runs/' + encodeURIComponent(a.runId), 'overview')}>查看验收记录</Link>}
+            <div className="ov-alert-label"><IconAlert /><strong>{attentionLabels[a.type]}</strong></div>
+            {a.workspace && <Sens>{baseName(a.workspace)} / {a.session}</Sens>}
             {a.type === 'relay_failed' && a.eventId && <button type="button" className="btn ghost sm" aria-label="解锁并重试"
               disabled={pending.has(key)} onClick={() => void act(a)}>{pending.has(key) ? '正在解锁重试…' : '解锁并重试'}</button>}
             {a.type === 'circuit_open' && <button type="button" className="btn ghost sm" aria-label="重置熔断"
               disabled={pending.has(key)} onClick={() => void act(a)}>重置熔断</button>}
+            <Diagnostic origin="overview" {...overviewAlertDiagnostic(a, workbench, loop)} />
           </li>;
         })}
       </ul>
       <Link href="/workbench">前往工作台</Link>
     </div>}
-    {message && <p className={message.error ? 'ov-error' : undefined} role={message.error ? 'alert' : 'status'}>{message.text}</p>}
+    {message && (message.error ? <Diagnostic info={message.error} summary={message.text} origin="overview" alert /> :
+      <p role="status">{message.text}</p>)}
   </section>;
 }
 
@@ -74,11 +82,15 @@ function Dot({ state, pulse }: { state: Status['dot']; pulse?: boolean }) {
   return <i className={`sdot ${state}${pulse ? ' pulse' : ''}`} aria-hidden="true" />;
 }
 
-function Metric({ name, label, dot, note, href }: { name: string; label: string | number; dot?: Status['dot']; note?: string; href?: string }) {
+export function Metric({ name, label, dot, note, href, diagnosis }: {
+  name: string; label: string | number; dot?: Status['dot']; note?: string; href?: string;
+  diagnosis?: { info: DiagnosticInfo; summary?: string; facts?: string };
+}) {
   return <div className="ov-metric">
     <h2>{name}</h2>
     <strong>{dot && <Dot state={dot} />}{href ? <Link href={withReturnContext(href, 'overview')}>{label}</Link> : label}</strong>
     {note && <p>{note}</p>}
+    {diagnosis && <Diagnostic {...diagnosis} origin="overview" />}
   </div>;
 }
 
@@ -106,10 +118,11 @@ function ActiveSessions({ rows, ready, error, now }: { rows: ReturnType<typeof l
   </section>;
 }
 
-function Service({ name, label, dot, note, limited }: Status & { name: string; limited?: boolean }) {
+function Service({ name, label, dot, note, limited, diagnosis }: Status & { name: string; limited?: boolean; diagnosis?: DiagnosticInfo }) {
   return <li className="ov-service">
     <div><strong><Dot state={dot} />{name}</strong><span data-state={dot}>{label}</span></div>
     <p>{limited && <b className="ov-error">触发限流 · </b>}{note}</p>
+    {diagnosis && <Diagnostic info={diagnosis} origin="overview" />}
   </li>;
 }
 
@@ -137,7 +150,9 @@ function Services({ overview, health, offline, pending, now }: { overview?: Over
     <ul className="ov-service-list">
       <Service name="Observatory 后端" label={backendOnline ? '在线' : offline || backend ? '离线' : copy.unknown}
         dot={backendOnline ? 'live' : offline || backend ? 'err' : 'unknown'} note={backendNote} />
-      <Service name="Antigravity Sidecar" {...sidecarStatus} />
+      <Service name="Antigravity Sidecar" {...sidecarStatus}
+        diagnosis={sidecar && sidecarStatus.dot === 'err' ? { code: sidecar.statusCode ? 'HTTP ' + sidecar.statusCode : undefined,
+          detail: sidecar.error, ts: sidecar.checkedAt } : undefined} />
       {(['codex', 'claude', 'antigravity'] as const).map(harness => {
         const data = system?.harnesses[harness];
         const ag = harness === 'antigravity';
@@ -165,11 +180,19 @@ export function OverviewView() {
   const offline = health.isError && health.error instanceof TypeError;
   const servicePending = health.isPending || overview.isPending;
   const service = serviceStatus(data?.system, observedHealth, offline, servicePending);
-  const situation = issueSummary(wb) || (workbench.isError ? copy.workbenchError : workbench.isPending ? copy.workbenchLoading :
-    interventionStatus(wb?.attention).label);
+  const alerts = overviewAlerts(wb, loop);
+  const audits = alerts.filter(alert => alert.type === 'audit_failed').length;
+  const remaining = alerts.length - audits;
+  const situation = alerts.length ? [audits && `${audits} 项验收未通过待返工`, remaining && `${remaining} 项待介入`].filter(Boolean).join(' · ')
+    : workbench.isPending ? copy.workbenchLoading : wb ? '当前无待介入阻塞' : copy.unknown;
+  const errors = [
+    health.isError && { summary: '后端健康检查读取失败', info: errorDiagnostic(health.error) },
+    overview.isError && { summary: '总览状态读取失败', info: errorDiagnostic(overview.error) },
+    workbench.isError && { summary: copy.workbenchError, info: errorDiagnostic(workbench.error) },
+  ].filter(error => error !== false);
   return <Shell title="总览">
     <div className="ov-page">
-      <Attention alerts={overviewAlerts(wb, loop)} situation={situation} service={service} readError={health.isError || overview.isError} />
+      <Attention alerts={alerts} situation={situation} service={service} errors={errors} workbench={wb} loop={loop} />
       <section className="ov-metrics" aria-label="核心态势">
         <Metric name="运行中会话" label={data ? total : overview.isPending ? copy.loading : copy.unknown}
           note={data && harnesses.map(h => `${names[h]} ${counts[h]}`).join(' · ')} />

@@ -5,8 +5,6 @@ import type { Tone } from '../lib/statusModel.ts';
 import { workspaceKey } from '../lib/workspaceKey.ts';
 
 export type Host = Harness;
-export type RailMode = 'prioritized' | 'all' | 'bound';
-
 export interface FocusRow {
   key: string;
   contextKey: string;
@@ -17,6 +15,7 @@ export interface FocusRow {
   status: Tone;
   updated?: string;
   native?: SessionRow;
+  workflow?: string;
   binding?: WorkbenchBinding;
   controller?: boolean;
   activePeer?: boolean;
@@ -27,90 +26,143 @@ export interface FocusRow {
 
 const nativeKey = (host: Host, id: string) => `native:${host}:${id}`;
 export const workKey = (item: { workspace: string; session: string }) => `work:${workspaceKey(item.workspace)}:${item.session}`;
+export const isWorkflow = (row: FocusRow) => row.workflow !== undefined;
 
-export function collectRows(native: SessionRow[], wb?: Workbench): FocusRow[] {
-  const rows = new Map<string, FocusRow>();
-  const indexed = new Map(native.map(s => [nativeKey(s.harness, s.id), s]));
-  for (const s of native) {
+export function preparedWorkflow(workspace: string, session: string): FocusRow {
+  const key = workKey({ workspace, session });
+  return { key, contextKey: key, host: 'codex', id: '', workspace, workflow: session, title: session,
+    controller: true, status: 'idle', alerts: [] };
+}
+
+export function collectRows(index: SessionRow[], wb?: Workbench): FocusRow[] {
+  const native = new Map<string, FocusRow>();
+  const workflows = new Map<string, FocusRow>();
+  const owners = new Map<string, FocusRow>();
+  const retired = new Set((wb?.retiredThreadIds ?? []).map(id => nativeKey('codex', id)));
+  for (const s of index) {
     const key = nativeKey(s.harness, s.id);
-    rows.set(key, { key, contextKey: key, host: s.harness, id: s.id, workspace: s.project, title: sessionName(s),
+    native.set(key, { key, contextKey: key, host: s.harness, id: s.id, workspace: s.project, title: sessionName(s),
       updated: s.lastActivityAt, status: s.status, native: s, alerts: [] });
   }
 
-  const bindings = new Map<string, WorkbenchBinding>();
-  const { failures, intervention } = workbenchIssues(wb);
-  const attention = [...failures, ...intervention];
-  function boundRow(b: WorkbenchBinding, host: Host, id: string, kind: 'controller' | 'peer' | 'history', timestamp?: string) {
-    const contextKey = workKey(b);
-    const indexKey = nativeKey(host, id);
-    const s = indexed.get(indexKey);
-    const controller = kind === 'controller';
-    const key = controller ? contextKey : `${kind}:${contextKey}:${host}:${id}`;
-    rows.delete(indexKey);
-    const alerts = attention.filter(a => workKey(a) === contextKey && (controller || a.threadId === id));
-    const updated = [s?.lastActivityAt, timestamp].filter((t): t is string => !!t).sort().at(-1);
-    const status = controller ? executionTone(b.status) : s?.status ?? (kind === 'history' ? 'ended' : 'unknown');
-    const title = controller ? readableTitle(s?.title, b.session || id.slice(0, 8))
-      : s ? sessionName(s) : id.slice(0, 8);
-    rows.set(key, { key, contextKey, host, id, workspace: b.workspace, title,
-      updated, native: s, binding: b, controller, activePeer: kind === 'peer', historical: kind === 'history',
-      status, alerts, runId: controller ? b.runId : undefined });
+  for (const b of wb?.bindings ?? []) {
+    const base = preparedWorkflow(b.workspace, b.session);
+    const key = nativeKey('codex', b.threadId);
+    const s = b.threadId ? native.get(key)?.native : undefined;
+    const updated = [s?.lastActivityAt, b.recentMessages.at(-1)?.ts, b.last_dispatcher?.dispatched_at]
+      .filter((ts): ts is string => !!ts).sort().at(-1);
+    const row = { ...base, binding: b, id: b.threadId, runId: b.runId, native: s, updated, status: executionTone(b.status),
+      title: readableTitle(s?.title, b.session || b.threadId.slice(0, 8)) };
+    workflows.set(row.key, row);
+    if (row.id) {
+      owners.set(key, row);
+      native.delete(key);
+    }
   }
 
-  for (const b of wb?.bindings ?? []) {
-    const contextKey = workKey(b);
-    bindings.set(contextKey, b);
+  function observe(workflow: FocusRow | undefined, host: Host, id: string, workspace: string, kind: 'peer' | 'history' | 'pending', updated?: string) {
+    const key = nativeKey(host, id);
+    if (!id || retired.has(key) || owners.get(key)?.id === id) return;
+    const previous = native.get(key);
+    if (previous?.activePeer && kind === 'history') return;
+    if (workflow) owners.set(key, workflow);
+    native.set(key, {
+      key, contextKey: workflow?.key ?? key, host, id, workspace, title: previous?.title ?? id.slice(0, 8),
+      updated: [previous?.updated, updated].filter((ts): ts is string => !!ts).sort().at(-1),
+      native: previous?.native, status: kind === 'history' ? 'ended' : previous?.status ?? 'unknown',
+      activePeer: kind === 'peer', historical: kind === 'history', alerts: [],
+    });
+  }
+
+  for (const workflow of workflows.values()) {
+    const b = workflow.binding!;
+    for (const thread of b.retiredThreads ?? []) {
+      const key = nativeKey('codex', thread.threadId);
+      retired.add(key);
+      if (!owners.has(key)) owners.set(key, workflow);
+    }
+  }
+  for (const key of retired) native.delete(key);
+  for (const workflow of workflows.values()) {
+    const b = workflow.binding!;
+    if (b.pendingSession) observe(workflow, 'codex', b.pendingSession.threadId, b.workspace, 'pending');
     const peer = b.active_wish_peer;
-    boundRow(b, 'codex', b.threadId, 'controller', b.recentMessages.at(-1)?.ts ?? b.last_dispatcher?.dispatched_at);
-    for (const t of b.retiredThreads ?? []) boundRow(b, 'codex', t.threadId, 'history', t.retiredAt);
-    if (peer && (peer.kind === 'claude-code' || peer.kind === 'codex-desktop') && peer.session_id !== b.threadId) {
-      boundRow(b, peer.kind === 'claude-code' ? 'claude' : 'codex', peer.session_id, 'peer', peer.updated_at);
+    if (peer?.kind === 'claude-code' || peer?.kind === 'codex-desktop') {
+      observe(workflow, peer.kind === 'claude-code' ? 'claude' : 'codex', peer.session_id, b.workspace, 'peer', peer.updated_at);
     }
   }
   for (const s of wb?.antigravitySessions ?? []) {
-    const binding = bindings.get(workKey(s));
-    if (binding) boundRow(binding, 'antigravity', s.session_id, s.active ? 'peer' : 'history', s.updated_at);
-    else {
-      const key = nativeKey('antigravity', s.session_id);
-      if (!rows.has(key)) rows.set(key, { key, contextKey: key, host: 'antigravity', id: s.session_id, workspace: s.workspace,
-        title: s.session_id.slice(0, 8), updated: s.updated_at, status: 'unknown', alerts: [] });
+    const workflow = workflows.get(workKey(s));
+    if (workflow || !native.has(nativeKey('antigravity', s.session_id))) {
+      observe(workflow, 'antigravity', s.session_id, workflow?.workspace ?? s.workspace, s.active ? 'peer' : 'history', s.updated_at);
     }
   }
-  for (const a of attention) {
-    const contextKey = workKey(a);
-    if (bindings.has(contextKey)) continue;
-    const id = a.threadId ?? '';
-    const key = id ? nativeKey('codex', id) : contextKey;
-    const previous = rows.get(key);
-    if (previous) { previous.alerts.push(a); continue; }
-    rows.set(key, { key, contextKey: key, host: 'codex', id, title: a.session, workspace: a.workspace,
-      status: 'unknown', alerts: [a], runId: a.runId });
+
+  const { failures, intervention } = workbenchIssues(wb);
+  for (const item of [...failures, ...intervention]) {
+    const key = workKey(item);
+    const workflow = workflows.get(key) ?? { ...preparedWorkflow(item.workspace, item.session), status: 'unknown' as const };
+    workflow.alerts.push(item);
+    workflows.set(key, workflow);
+    const thread = item.threadId && native.get(nativeKey('codex', item.threadId));
+    if (thread) {
+      thread.alerts.push(item);
+      if (!owners.has(thread.key)) owners.set(thread.key, workflow);
+    }
   }
-  return [...rows.values()].sort((a, b) => Number(!!b.controller) - Number(!!a.controller)
-    || Number(!!b.activePeer) - Number(!!a.activePeer) || Number(!!a.historical) - Number(!!b.historical)
-    || Number(b.status === 'live') - Number(a.status === 'live') || Number(!!b.alerts.length) - Number(!!a.alerts.length)
-    || Number(!!a.native?.parentId) - Number(!!b.native?.parentId) || (b.updated ?? '').localeCompare(a.updated ?? ''));
+
+  // Resolve descendants through indexed ancestry, including a parent consumed by a workflow.
+  for (const row of native.values()) {
+    let key = row.key;
+    const seen = new Set<string>();
+    while (!seen.has(key)) {
+      const owner = owners.get(key);
+      if (owner) {
+        row.contextKey = owner.key;
+        row.workspace = owner.workspace;
+        owners.set(row.key, owner);
+        break;
+      }
+      seen.add(key);
+      const parent = native.get(key)?.native?.parentId;
+      if (!parent) break;
+      key = nativeKey(row.host, parent);
+    }
+  }
+  return [...workflows.values(), ...native.values()].sort((a, b) =>
+    Number(isWorkflow(b)) - Number(isWorkflow(a)) ||
+    Number(b.workflow === 'main') - Number(a.workflow === 'main') ||
+    Number(!!b.alerts.length) - Number(!!a.alerts.length) ||
+    Number(b.status === 'live') - Number(a.status === 'live') ||
+    (b.updated ?? '').localeCompare(a.updated ?? ''));
 }
 
 export const isTemporary = (key: string) => /(?:^|\/)(?:wish-e2e-[^/]*|test-[^/]*|temp|tmp)(?:\/|$)/i.test(key);
-const recentDays = 7 * 24 * 60 * 60 * 1000;
-export function projectGroups(rows: FocusRow[], filter: string, mode: RailMode, now: number) {
-  const query = filter.trim().toLowerCase();
-  const grouped = new Map<string, { key: string; items: FocusRow[]; rank: number }>();
+const recentWindow = 7 * 24 * 60 * 60 * 1000;
+export type WorkflowProject = { key: string; workspace: string; workflows: FocusRow[]; observations: FocusRow[]; rank: number };
+
+export function projectGroups(rows: FocusRow[], filter: string, attentionOnly: boolean, now: number) {
+  const query = filter.trim().replaceAll('\\', '/').toLowerCase();
+  const matches = (value?: string) => value?.replaceAll('\\', '/').toLowerCase().includes(query);
+  const groups = new Map<string, WorkflowProject>();
   for (const row of rows) {
     const key = workspaceKey(row.workspace);
-    const group = grouped.get(key) ?? { key, items: [], rank: 0 };
-    grouped.set(key, group);
-    const recent = row.updated && Date.parse(row.updated) >= now - recentDays;
-    group.rank = Math.max(group.rank, row.controller || row.activePeer ? 4 : row.status === 'live' ? 3 : row.alerts.length ? 2 : recent ? 1 : 0);
-    if (mode === 'bound' && !query && !row.binding) continue;
-    if (query && ![row.title, row.native?.title, row.workspace, row.id, row.host, row.binding?.session].some(
-      value => value?.toLowerCase().includes(query))) continue;
-    group.items.push(row);
+    const group = groups.get(key) ?? { key, workspace: row.workspace, workflows: [], observations: [], rank: 0 };
+    groups.set(key, group);
+    const managed = isWorkflow(row);
+    const recent = row.updated && Date.parse(row.updated) >= now - recentWindow;
+    if (!row.historical) group.rank = Math.max(group.rank, row.alerts.length ? 4 : row.status === 'live' ? 3 :
+      managed && (!row.updated || !!row.binding?.pendingNewSession || !!row.binding?.pendingSession) ? 2 : recent ? 1 : 0);
+    if (attentionOnly && !row.alerts.length) continue;
+    if (query && ![row.workspace, row.title, row.workflow, row.id, row.host, row.native?.title, row.native?.project,
+      row.native?.agentNickname, row.native?.agentRole, row.native?.model, row.native?.thalirisTaskId].some(matches)) continue;
+    (managed ? group.workflows : group.observations).push(row);
   }
-  const visible = [...grouped.values()].filter(group => group.items.length).sort((a, b) => b.rank - a.rank);
+  const visible = [...groups.values()].filter(group => group.workflows.length || group.observations.length)
+    .sort((a, b) => Number(!!b.workflows.length) - Number(!!a.workflows.length) || b.rank - a.rank || a.key.localeCompare(b.key));
+  const inHistory = (group: WorkflowProject) => !group.rank || isTemporary(group.key);
   return {
-    primary: visible.filter(group => group.rank && !isTemporary(group.key)),
-    history: visible.filter(group => !group.rank || isTemporary(group.key)),
+    primary: visible.filter(group => !inHistory(group)),
+    history: visible.filter(inHistory),
   };
 }

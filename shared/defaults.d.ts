@@ -26,6 +26,8 @@ export const DEFAULT_HANDOFF: Readonly<{
   handoff_enabled: boolean;
   handoff_idle_ms: number;
   handoff_context_ratio: number;
+  handoff_fallback_token_budget: number;
+  handoff_fallback_message_limit: number;
   upload_max_bytes: number;
   upload_dir_name: string;
   handoff_on_audit_pass: boolean;
@@ -44,6 +46,10 @@ export const DEFAULT_WISH_LOOP: Readonly<{
   idleWaitSoftlockMs: number;
   maxRework: number;
   maxWakes: number;
+  compactionLimit: number;
+  sentinelErrorThreshold: number;
+  sentinelImmediateCodes: readonly string[];
+  diagnosticBodyLimit: number;
   maxPacketBytes: number;
   statusCooldownMs: number;
   frontendWishClients: readonly ('antigravity' | 'claude-code' | 'claude-desktop')[];

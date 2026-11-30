@@ -15,7 +15,8 @@ import { createApp } from '../src/http/server.ts';
 import { configuredRelayDriver } from '../src/wish/relay-drivers.ts';
 import { WishRelay } from '../src/wish/relay.ts';
 import type { RelayBinding, RelayDriver, RelayOutcome, RelayPacket } from '../src/wish/relay.ts';
-import { wishSessionKey } from '../src/wish/wake.ts';
+import { WishWake, wishSessionKey } from '../src/wish/wake.ts';
+import type { Delivery } from '../src/wish/wake.ts';
 import { buildWorld, rmrf } from './helpers.ts';
 
 const complete = (id: string, result: string): RelayOutcome => ({ status: 'completed', session_id: id, result, desktop_visibility: 'openable' });
@@ -93,6 +94,47 @@ test('restart deduplicates an unresolved event and a stale result cannot take ov
     assert.equal(replies[0].text, 'late output');
     assert.equal(replies[0].superseded, true);
   } finally { pending.resolve(complete('late-target', '')); original.close(); restarted.close(); rmrf(w.root); }
+});
+
+test('a relay throw records redacted cause detail and still publishes one Desktop notification', async t => {
+  const w = buildWorld();
+  const localSecret = 'relay-local-secret-fixture';
+  const activeSecret = process.env.WISH_WAKE_WEBHOOK_SECRET;
+  delete process.env.WISH_WAKE_WEBHOOK_SECRET;
+  const reason = `Connection lost. password=private-fixture-value ${localSecret}`;
+  const error = new Error(reason, { cause: Object.assign(new Error('Socket closed'), { code: 'ECONNRESET' }) });
+  fs.writeFileSync(path.join(w.appHome, 'wish-secrets.json'), JSON.stringify({ wish_wake_webhook_secret: localSecret }));
+  const relay = new WishRelay(w.appHome, { driver: () => ({ async send() { throw error; } }),
+    fallback: () => ['claude-code'], emit() {}, guard: () => undefined, save() {}, dispatch: (_, send) => send() });
+  t.after(() => {
+    if (activeSecret !== undefined) process.env.WISH_WAKE_WEBHOOK_SECRET = activeSecret;
+    relay.close(); rmrf(w.root);
+  });
+  const b = { workspace: w.workspace, session: 'main', threadId: 'controller' };
+  const request = { sender: 'system', switch_to: 'dsh', text: 'fixture only', event_id: randomUUID() } as const;
+  const expected = 'Connection lost. password=[redacted] [redacted] · Socket closed · ECONNRESET';
+  const failure = await relay.send(b, request);
+  assert.equal(failure.status, 'unknown');
+  assert.equal('detail' in failure && failure.detail, expected);
+  assert.equal('detail' in (await relay.send(b, request)), true);
+  const entries = relay.history(b);
+  assert.equal(entries.some(entry => entry.sender === 'fallback'), false);
+  assert.equal(entries.some(entry => entry.sender === 'relay' && entry.final && entry.detail === expected), true);
+
+  const packet = { event_id: randomUUID(), type: 'WAKE_WISH' as const, workspace: w.workspace, session: 'main',
+    wish_session_key: wishSessionKey(w.workspace, 'main'), thread_id: b.threadId, turn_id: null, git_head: null,
+    ds_assessment: null, audit_verdict: null, last_3_messages: [], context_pointers: [], rework_count: 0, wake_count: 0 };
+  const progress: Delivery[] = [];
+  const noticeEvents: string[] = [];
+  const wake = new WishWake({ mode: 'relay' }, notice => noticeEvents.push(notice.event_id), undefined, () => localSecret);
+  const delivered = await wake.deliver(packet, false, {
+    progress: result => progress.push(result), canRoute: () => true, async relay() { throw error; },
+  });
+  assert.deepEqual(noticeEvents, [packet.event_id]);
+  assert.deepEqual(progress.map(item => item.result), ['sending', 'failed']);
+  assert.equal(delivered.relay_status, 'unknown');
+  assert.equal(delivered.attempts?.[0].result, 'notified');
+  assert.equal(delivered.attempts?.[0].detail, expected);
 });
 
 test('newer acknowledged dispatcher wins by sequence across kinds and within the same harness', async () => {
@@ -178,11 +220,12 @@ test('Claude uses a one-shot process and only resumes the target ID, then verifi
     assert.equal(outcome.status === 'completed' && outcome.result, reply);
     assert.deepEqual(calls[0], ['-p', '--output-format', 'json', '--resume', 'claude-actual']);
     for (const code of [403, 429]) {
-      errorOutput = `Claude API Error: ${code}`;
-      assert.deepEqual(await driver.send(packet, () => true), { status: 'failed', reason: `http_${code}`, http_status: code });
+      errorOutput = `Claude API Error: ${code} (api_key=fixture-cli-token)`;
+      assert.deepEqual(await driver.send(packet, () => true), { status: 'failed', reason: `http_${code}`, http_status: code,
+        detail: `Claude API Error: ${code} (api_key=[redacted]` });
     }
     errorOutput = 'This session is already running in the background';
-    assert.deepEqual(await driver.send(packet, () => true), { status: 'blocked', reason: 'claude_session_busy' });
+    assert.deepEqual(await driver.send(packet, () => true), { status: 'blocked', reason: 'claude_session_busy', detail: errorOutput });
     const peer = { kind: 'claude-code', session_id: 'claude-actual', workspace: w.workspace,
       updated_at: new Date().toISOString(), desktop_visibility: 'unknown' } as const;
     agentRows = [{ sessionId: 'other-session', status: 'busy' }];
@@ -209,6 +252,7 @@ test('correlated webhook requires a complete result, carries signed uncertainty 
   const seen: RelayPacket[] = [];
   let visibility: string | undefined = 'openable';
   let agFailure: string | undefined;
+  let networkFailed = false;
   const fetcher: typeof fetch = async (url, options) => {
     const body = String(options?.body);
     const packet = JSON.parse(body) as RelayPacket;
@@ -218,6 +262,9 @@ test('correlated webhook requires a complete result, carries signed uncertainty 
     assert.equal(headers['X-Wish-Signature'], 'sha256=' + createHmac('sha256', 'test-key').update(body).digest('hex'));
     assert.equal(options?.redirect, 'error');
     if (new URL(String(url)).port === '8122') {
+      if (networkFailed) throw new TypeError('Fetch failed with test-key', {
+        cause: Object.assign(new Error('Socket reset'), { code: 'ECONNRESET' }),
+      });
       if (agFailure) return Response.json({ event_id: packet.event_id, status: 'completed', session_id: packet.target_session_id ?? 'dsh-new',
         result: 'DSH handed over', desktop_visibility: 'unknown' });
       return Response.json({ event_id: packet.event_id, status: 'accepted' }, { status: 202 });
@@ -259,6 +306,10 @@ test('correlated webhook requires a complete result, carries signed uncertainty 
       assert.equal(entry?.sender === 'relay' && entry.terminal_code, code);
       assert.equal(entry?.sender === 'relay' && entry.http_status, 502);
     }
+    networkFailed = true;
+    const reset = await relay.send(b, { sender: 'user', text: 'network fixture', switch_to: 'dsh' });
+    assert.equal(reset.status, 'unknown');
+    assert.equal('detail' in reset && reset.detail, 'Fetch failed with [redacted] · Socket reset · ECONNRESET');
   } finally {
     relay.close(); rmrf(w.root);
     for (const [name, value] of [['WISH_WAKE_WEBHOOK_SECRET', secret], ['WISH_RELAY_DSH_URL', dsh], ['WISH_RELAY_ANTIGRAVITY_URL', ag]]) {
@@ -534,6 +585,7 @@ test('overview reports the exact structured failure code and reason for the late
   assert.equal((await send()).status, 'failed');
   assert.equal((await status())?.relayFailed, true);
   assert.equal((await status())?.relayError, 'workspace_mismatch');
+  assert.equal((await status())?.relayErrorDetail, 'http_403');
   outcome = { status: 'unknown', reason: 'agentapi_timeout' };
   assert.equal((await send()).status, 'unknown');
   assert.equal((await status())?.relayError, 'agentapi_timeout');
@@ -626,8 +678,11 @@ test('token-protected unlock retry surfaces the latest failure, retries the orig
   }
   const failure = randomUUID(); mode = 'failed';
   assert.equal((await send(failure)).status, 502);
-  assert.deepEqual((await attention()).find(a => a.type === 'relay_failed'), { ...address, runId: null, threadId: 'controller',
-    type: 'relay_failed', reason: 'workspace_mismatch', eventId: failure });
+  const failureAlert = (await attention()).find(a => a.type === 'relay_failed');
+  assert.equal(typeof failureAlert?.ts, 'string');
+  assert.deepEqual(failureAlert, { ...address, runId: null, threadId: 'controller',
+    type: 'relay_failed', reason: 'workspace_mismatch', eventId: failure, code: 'workspace_mismatch',
+    summary: 'Wish relay delivery failed', detail: 'workspace_mismatch', pointers: [], ts: failureAlert.ts });
   assert.equal((await fetch(base + '/relay/unlock-retry', { method: 'POST', body: '{}' })).status, 401);
   assert.equal((await retry(original)).status, 409);
   paths.length = 0;

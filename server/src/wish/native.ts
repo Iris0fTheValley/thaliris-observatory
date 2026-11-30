@@ -10,6 +10,8 @@ import { promisify } from 'node:util';
 import type { Runtime } from '../config.ts';
 import { observeDesktopProjects, readDesktopProjects } from './desktop.ts';
 import type { DesktopProject } from './desktop.ts';
+import { credentialFilter } from './handoff.ts';
+import { diagnosticText } from './wake.ts';
 
 const exec = promisify(execFile);
 export const auditDisabledFeatures = ['apps', 'plugins', 'skill_mcp_dependency_install', 'agent_message_board_mcp', 'multi_agent', 'multi_agent_v2'];
@@ -27,18 +29,34 @@ export function auditMcpOverride(inventory: unknown) {
 
 export class NativeError extends Error {
   uncertain: boolean;
-  constructor(message: string, uncertain = false) { super(message); this.uncertain = uncertain; }
+  readonly recovery?: NativeRecoveryReason;
+  constructor(message: string, uncertain = false, recovery?: NativeRecoveryReason) {
+    super(message);
+    this.uncertain = uncertain;
+    this.recovery = recovery;
+  }
 }
+
+// Only a correlated RPC error response establishes explicit native rejection.
+export class NativeRpcRejection extends NativeError {}
+
+type LateNativeResponse = (result: any, rejection?: NativeRpcRejection) => void;
 
 export type AuditTransport = Pick<NativeClient, 'connect' | 'reconnect' | 'assertAuditConfig' | 'request' | 'reply' | 'close' | 'facts'> & {
   on(event: string, listener: (...args: any[]) => void): unknown;
 };
 
-export function recoveryReason(error: unknown) {
-  const message = error instanceof Error ? error.message : '';
+type NativeRecoveryReason = 'http_403' | 'authentication_failed' | 'native_transport_disconnected';
+
+function classifyRecovery(message: string): NativeRecoveryReason | undefined {
   if (/http_403|\b403\b|forbidden/i.test(message)) return 'http_403';
   if (/\b401\b|unauthenticated|unauthorized|authentication|token expired|not logged in/i.test(message)) return 'authentication_failed';
   if (/native_transport_disconnected|transport (?:ended|unavailable|disconnected)|response timed out|write outcome UNKNOWN|ECONNRESET|EPIPE/i.test(message)) return 'native_transport_disconnected';
+}
+
+export function recoveryReason(error: unknown) {
+  if (error instanceof NativeError && error.recovery) return error.recovery;
+  return error instanceof Error ? classifyRecovery(error.message) : undefined;
 }
 
 export async function unsubscribeNativeThread(client: NativeClient, threadId: string) {
@@ -67,7 +85,7 @@ export class NativeClient extends EventEmitter {
   private restarting?: Promise<void>;
   facts: Record<string, unknown> = {};
   nextId = 0;
-  pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout; expired?: boolean; late?: LateNativeResponse }>();
   rt: Runtime;
   audit: boolean;
   constructor(rt: Runtime, audit = false) { super(); this.rt = rt; this.audit = audit; }
@@ -214,9 +232,17 @@ export class NativeClient extends EventEmitter {
         if (!p) return;
         clearTimeout(p.timer); this.pending.delete(message.id);
         if (message.error) {
-          const reason = recoveryReason(new Error(String(message.error.message ?? message.error.code)));
-          p.reject(new NativeError(reason ?? `Native RPC failed: ${message.error.message ?? message.error.code}`));
+          const { code, message: detail } = message.error;
+          const reason = typeof detail === 'string' ? classifyRecovery(detail) : undefined;
+          const diagnostic = diagnosticText(detail, credentialFilter(this.rt.home)) ?? 'Native RPC failed';
+          const rejection = Number.isInteger(code) && typeof detail === 'string'
+            ? new NativeRpcRejection(diagnostic, false, reason) : new NativeError(diagnostic, false, reason);
+          if (p.expired) {
+            if (rejection instanceof NativeRpcRejection) p.late?.(undefined, rejection);
+          }
+          else p.reject(rejection);
         }
+        else if (p.expired) p.late?.(message.result);
         else p.resolve(message.result);
       }
     });
@@ -247,9 +273,9 @@ export class NativeClient extends EventEmitter {
     return this.restarting;
   }
 
-  async request(method: string, params: unknown, timeoutMs = DEFAULT_WISH_LOOP.rpcTimeoutMs): Promise<any> {
+  async request(method: string, params: unknown, timeoutMs = DEFAULT_WISH_LOOP.rpcTimeoutMs, late?: LateNativeResponse): Promise<any> {
     const generation = this.child;
-    try { return await this.rpc(method, params, timeoutMs); }
+    try { return await this.rpc(method, params, timeoutMs, late); }
     catch (error) {
       // Queries can be safely repeated. Mutations retain their original uncertain receipt.
       if (!['thread/read', 'project/list'].includes(method) || !recoveryReason(error)) throw error;
@@ -258,14 +284,18 @@ export class NativeClient extends EventEmitter {
     }
   }
 
-  private rpc(method: string, params: unknown, timeoutMs = DEFAULT_WISH_LOOP.rpcTimeoutMs): Promise<any> {
+  private rpc(method: string, params: unknown, timeoutMs = DEFAULT_WISH_LOOP.rpcTimeoutMs, late?: LateNativeResponse): Promise<any> {
     if (!this.child || this.child.exitCode !== null) return Promise.reject(new NativeError('Native transport unavailable'));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new NativeError(`Native ${method} response timed out; do not redispatch`, true)); }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      const entry = { resolve, reject, late, expired: false, timer: setTimeout(() => {
+        entry.expired = true;
+        if (!late) this.pending.delete(id);
+        reject(new NativeError(`Native ${method} response timed out; do not redispatch`, true));
+      }, timeoutMs) };
+      this.pending.set(id, entry);
       this.child!.stdin.write(JSON.stringify({ id, method, params }) + '\n', (e) => {
-        if (e) { clearTimeout(timer); this.pending.delete(id); reject(new NativeError('Native write outcome UNKNOWN', true)); }
+        if (e) { clearTimeout(entry.timer); this.pending.delete(id); reject(new NativeError('Native write outcome UNKNOWN', true)); }
       });
     });
   }

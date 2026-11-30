@@ -8,6 +8,7 @@ import type { Harness, Health, RunStreamEvent, ServerEvent } from '../../../shar
 import { ConfigCenter } from '../config-center.ts';
 import { InvalidConfig } from '../config-storage.ts';
 import { wishWorkbench } from '../wish/workbench.ts';
+import { readArchivedHandoff } from '../wish/handoff.ts';
 import { WishSummary } from '../wish/summary.ts';
 import type { Runtime } from '../config.ts';
 import { Indexer } from '../index/indexer.ts';
@@ -350,6 +351,12 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
       return json(res, 202, { restarting: true, mode: opts.restartMode ?? 'self-respawn' });
     }
 
+    if (p === '/api/wish/handoffs' || p.startsWith('/api/wish/handoffs/')) {
+      if (!tokenOk(req, sec)) return json(res, 401, { error: 'missing or invalid X-Observatory-Token' });
+      const archive = m === 'GET' && readArchivedHandoff(rt, p.slice('/api/wish/handoffs/'.length));
+      return archive ? json(res, 200, archive) : json(res, 404, { error: 'Handoff archive not found' });
+    }
+
     if (p === '/api/config' || p.startsWith('/api/config/') || p === '/api/wish/workbench' || p === '/api/wish/summary') {
       if (!tokenOk(req, sec)) return json(res, 401, { error: 'missing or invalid X-Observatory-Token' });
       try {
@@ -359,7 +366,7 @@ export function createApp(rt: Runtime, opts: AppOptions = {}): App {
         if (m === 'GET' && p === '/api/config/probe-sidecar') return json(res, 200, await configCenter.probeSidecar());
         if (m === 'POST' && p === '/api/config/prompts/reset') return json(res, 200, configCenter.reset(await readBody(req)));
         if (m === 'POST' && p === '/api/config/prompts/sync-rules') return json(res, 200, await configCenter.syncRules());
-        if (m === 'GET' && p === '/api/wish/workbench') return json(res, 200, wishWorkbench(wish));
+        if (m === 'GET' && p === '/api/wish/workbench') return json(res, 200, { ...wishWorkbench(wish), stagedHandoffs: plugins.stagedHandoffs() });
         if (m === 'POST' && p === '/api/wish/summary') return json(res, 200, await summaries.summarize(await readBody(req)));
         return json(res, 404, { error: 'not found' });
       } catch (error) {

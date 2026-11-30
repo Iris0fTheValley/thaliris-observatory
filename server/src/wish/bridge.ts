@@ -13,11 +13,11 @@ import { identifyWorkspace, matchingWorkspace, pathIdentity, registerWorkspace }
 import type { WorkspaceIdentity } from './workspace.ts';
 import { auditFreshness, auditSnapshot } from './audit-snapshot.ts';
 import type { AuditSnapshot } from './audit-snapshot.ts';
-import { reworkCount, sentinelState, WishLoop } from './loop.ts';
+import { clearLoopPressure, reworkCount, sentinelState, WishLoop } from './loop.ts';
 import type { LoopFrame, LoopState } from './loop.ts';
 import type { WishEvaluator } from './evaluator.ts';
 import type { Delivery, WakePacket, WishWake } from './wake.ts';
-import { requiresDesktopAck, wishSessionKey } from './wake.ts';
+import { relayErrorDetail, requiresDesktopAck, wishSessionKey } from './wake.ts';
 import type { Rework } from './review-policy.ts';
 import { contractKey, syncAcceptance, trajectoryPacket } from './trajectory.ts';
 import { normalizeCallMetadata } from './dispatcher.ts';
@@ -32,18 +32,22 @@ import { prepareDispatchContext } from './context-prep.ts';
 import { maintainMemoryAfterPass } from './memory-maintainer.ts';
 import type { MemoryMaintenanceOptions, WorkspaceSentinelOptions } from './memory-maintainer.ts';
 import { indexedMemory } from '../plugins/files.ts';
-import { archiveHandoff, buildHandoff, compactionComplete, contextUsage, continuityInstruction, handoffDelay, handoffReason, noteHandoffCompletion, scheduleHandoff, type CompactBoundary, type HandoffBoundary, type HandoffPacket, type HandoffReason } from './handoff.ts';
+import { archiveHandoff, buildHandoff, compactionComplete, contextUsage, continuityInstruction, credentialFilter, handoffDelay, handoffReason, noteHandoffCompletion, scheduleHandoff, type CompactBoundary, type HandoffBoundary, type HandoffPacket, type HandoffReason } from './handoff.ts';
 
 export interface WishContract { goal: string; context_pointers: string[]; acceptance: string[]; autonomy: string }
 interface Receipt { fingerprint: string; state: 'sending' | 'acknowledged' | 'unknown' | 'rejected'; kind?: 'start' | 'steer'; turnId?: string; beforeTurnId?: string; runId: string; waitingForHuman?: boolean; relay_event_id?: string; continuity?: boolean; dispatched?: { sequence: number; source: LastDispatcher; contract: WishContract; steer_input_sha256?: string; selection?: NativeSelection } }
 interface AuditRecord { start: AuditSnapshot; sourceTurn?: string; sourceRun?: string; sourceContract?: string; result?: { end: AuditSnapshot; status: 'fresh' | 'stale' | 'unknown'; verdict: 'PASS' | 'FAIL' | null } }
 interface Target { threadId: string; runId?: string; turnId?: string; eventCursor?: number; bindingReady?: boolean; externalHistory?: boolean; nativePolicy?: any; receipts: Receipt[]; auditSnapshot?: AuditRecord; auditPid?: number }
 interface Binding extends Target, RelayBinding { authRecoveredAt?: string; audits: Target[]; contract?: WishContract; loop?: LoopState; dispatch_sequence?: number; contract_receipt_index?: number; humanBlock?: { turnId?: string; created_at?: string; type: 'authentication' | 'desktop_trust' }; release?: { state: 'unsubscribed' | 'released'; turnId?: string; manual: boolean }; handoffBoundary?: HandoffBoundary; memoryAtStart?: string[]; compacting?: CompactBoundary; priorArchiveId?: string; selection?: NativeSelection; }
-interface RetiredBinding extends Binding { retiredAt: string; binding_key?: string; replacement_reason?: string; retirement_kind?: 'new-session' | 'failed-new-session' | 'failed-empty' }
-interface NewSession { workspace: string; session: string; projectId: string; replacementReason?: string; handoff?: HandoffPacket; automaticHandoff?: boolean }
+interface RetiredBinding extends Binding { retiredAt: string; binding_key?: string; replacement_reason?: string; retirement_kind?: 'new-session' | 'failed-new-session' | 'failed-empty'; handoffArchiveId?: string | null }
+interface NewSession {
+  workspace: string; session: string; projectId: string; replacementReason?: string; handoff?: HandoffPacket;
+  automaticHandoff?: boolean; pluginId?: string; firstTurnFailure?: { threadId: string; reason: string };
+}
 type HandoffIntent = NewSession & { handoff: HandoffPacket };
 type NativeSelection = { model?: string; reasoningEffort?: string };
-type WorkbenchNativeTurn = NativeSelection & { text: string; images: WorkbenchUpload[] };
+type WorkbenchNativeTurn = NativeSelection & { text: string; images: WorkbenchUpload[]; pluginId?: string };
+const firstTurnRejectionReason = 'Native backend rejected the new thread’s first turn.';
 type ContinuitySource = { binding: Binding; turnId: string; intent: HandoffIntent };
 const workbenchIdentity = (turn?: WorkbenchNativeTurn) => turn && { workbench: {
   text: turn.text, model: turn.model, effort: turn.reasoningEffort, images: turn.images.map(image => image.id),
@@ -237,6 +241,7 @@ export class WishBridge {
         for (const [key, b] of this.ownedBindings()) for (const t of client === this.controller ? [b] : b.audits) {
           this.attached.delete(t.threadId);
           this.nativeStatus.delete(t);
+          if (t === b && b.loop) this.loop.forgetWaitHistory(b.loop);
           if (t.runId && active(this.runs.get(t.runId)?.status)) {
             interruptedLiveTurn ||= this.runs.get(t.runId)?.status !== 'unknown';
             this.runs.nativeEvent(t.runId, { kind: 'error', text: error }, { status: 'unknown', error });
@@ -309,24 +314,22 @@ export class WishBridge {
       }
       const index = b.receipts.indexOf(receipt);
       if (index > (b.contract_receipt_index ?? -1)) {
+        const priorContract = b.contract ? contractKey(b.contract) : b.loop?.trajectory_rollup?.acceptance_ledger?.contract_sha256;
         b.contract_receipt_index = index;
         b.contract = receipt.dispatched.contract;
         if (receipt.dispatched.selection) b.selection = receipt.dispatched.selection;
-        if (receipt.kind === 'start') {
-          const loop = b.loop ??= {};
-          loop.wake_count = 0;
-          if (loop.circuit_open === 'wake_limit') delete loop.circuit_open;
+        if (receipt.kind === 'start' && b.loop) {
+          if (priorContract === contractKey(b.contract)) this.loop.renewMilestone(b.loop);
+          else this.loop.reset(b.loop);
         } else if (receipt.kind === 'steer') {
           const start = b.receipts.find(entry => entry.runId === receipt.runId && entry.kind === 'start');
           if (start) delete start.continuity;
         }
         if (this.loop.enabled) {
           syncAcceptance((b.loop ??= {}).trajectory_rollup ??= {}, b.contract);
-          if (receipt.kind === 'steer') {
-            const key = Object.keys(this.bindings).find((key) => this.bindings[key] === b);
-            const frame = key && this.loopFrame(key, b);
-            if (frame) this.loop.rebase(frame);
-          }
+        }
+        if (receipt.kind === 'steer' && b.loop) {
+          this.loop.rebase(b.loop, turnId);
         }
       }
       delete receipt.dispatched;
@@ -495,11 +498,11 @@ export class WishBridge {
     return intent;
   }
 
-  private async prepareHandoff(key: string, b: Binding, reason: HandoffReason) {
+  private async prepareHandoff(key: string, b: Binding, reason: HandoffReason, pluginId?: string) {
     if (!this.canHandoff(key, b)) throw new Error('Session has an active or unresolved turn, callback or audit');
     const intent = await this.buildHandoffIntent(b, reason);
     if (this.closed || !this.canHandoff(key, b)) throw new Error('Session became active during handoff preparation');
-    return this.stageHandoff(key, intent);
+    return this.stageHandoff(key, { ...intent, pluginId });
   }
 
   async workbenchHandoff(a: { workspace: string; session: string }) {
@@ -533,12 +536,28 @@ export class WishBridge {
     } catch { return false; }
   }
 
-  async workbenchCommand(a: { workspace: string; session: string }, command: 'new' | 'handoff' | 'compact', nativeCompact: boolean) {
+  async cancelPendingNewSession(a: { workspace: string; session: string }, pluginId?: string) {
+    const { key, session } = this.key(a);
+    return this.exclusive(key, async () => {
+      if (this.pendingBindings[key]) throw new Error('First dispatch is unresolved; inspect wish_status');
+      const staged = this.pendingNewSessions[key];
+      if (staged) {
+        if (pluginId && staged.pluginId && pluginId !== staged.pluginId) throw new Error('A different plugin prepared this new session');
+        delete this.pendingNewSessions[key];
+        try { this.save(); }
+        catch (error) { this.pendingNewSessions[key] = staged; throw error; }
+      }
+      return { session, sessionId: this.bindings[key]?.threadId ?? null, archiveId: null, outcome: 'cancelled' as const };
+    });
+  }
+
+  async workbenchCommand(a: { workspace: string; session: string }, command: 'new' | 'handoff' | 'compact', nativeCompact: boolean, createOnly = false, pluginId?: string) {
     const { key, identity, session } = this.key(a);
     return this.exclusive(key, async () => {
       const b = this.bindings[key];
       if (this.pendingBindings[key]) throw new Error('First dispatch is unresolved; inspect wish_status');
       const staged = this.pendingNewSessions[key];
+      if (createOnly && (b || staged)) throw new Error('A workbench session with this name already exists');
       if (staged && command !== 'compact') {
         return { session, sessionId: null, archiveId: staged.handoff?.archive_id ?? null, outcome: 'prepared' as const };
       }
@@ -557,11 +576,11 @@ export class WishBridge {
         return { session, sessionId: b.threadId, archiveId: null, outcome: 'compacting' as const };
       }
       if (b) {
-        const intent = await this.prepareHandoff(key, b, command);
+        const intent = await this.prepareHandoff(key, b, command, pluginId);
         return { session, sessionId: null, archiveId: intent.handoff.archive_id, outcome: 'prepared' as const };
       }
       const registry = await this.register(identity);
-      this.pendingNewSessions[key] = { workspace: registry.desktop.workspace, session, projectId: registry.desktop.project_id };
+      this.pendingNewSessions[key] = { workspace: registry.desktop.workspace, session, projectId: registry.desktop.project_id, pluginId };
       this.save();
       return { session, sessionId: null, archiveId: null, outcome: 'prepared' as const };
     });
@@ -616,7 +635,9 @@ export class WishBridge {
     const text = packet.report ?? packet.ds_assessment?.reason ?? packet.detail ?? 'Review the current Wish state and decide the next action.';
     let outcome;
     try { outcome = await this.relay.send(b, { sender: 'system', text, event_id: packet.event_id }, { packet, canSend: canRoute }); }
-    catch { return { mode: 'relay', result: 'failed', relay_status: 'unknown' }; }
+    catch (error) {
+      throw new Error(relayErrorDetail(error, credentialFilter(this.rt.home)) ?? 'Wish relay outcome unknown');
+    }
     const attempts = new Map<RelayKind, NonNullable<Delivery['attempts']>[number]>();
     for (const entry of this.relay.history(b)) {
       if (entry.event_id !== packet.event_id || (entry.sender !== 'relay' && entry.sender !== 'peer') || !entry.kind || entry.sender === 'relay' && entry.final) continue;
@@ -626,7 +647,8 @@ export class WishBridge {
       attempts.set(entry.kind, { client_kind: entry.kind, mode, result, started_at: prior?.started_at ?? entry.ts,
         ...(entry.sender === 'relay' && entry.status === 'sending' && { session_mode: entry.target_session_id ? 'resume' : 'new' }),
         ...(prior?.session_mode && { session_mode: prior.session_mode }), ...(result !== 'sending' && { finished_at: entry.ts }),
-        ...(entry.sender === 'relay' && entry.reason && { reason: entry.reason, http_status: entry.http_status, terminal_code: entry.terminal_code }),
+        ...(entry.sender === 'relay' && entry.reason && { reason: entry.reason, ...(entry.detail && { detail: entry.detail }),
+          http_status: entry.http_status, terminal_code: entry.terminal_code }),
       });
     }
     if (delivered(outcome)) return { mode: 'relay', result: 'delivered', relay_status: outcome.status, attempts: [...attempts.values()] };
@@ -636,7 +658,7 @@ export class WishBridge {
     }
     const now = new Date().toISOString();
     return { mode: 'relay', result: 'failed', relay_status: outcome.status, attempts: [...attempts.values(), {
-      mode: 'notify_only', result: 'notified', reason: outcome.reason, started_at: now, finished_at: now,
+      mode: 'notify_only', result: 'notified', reason: outcome.reason, ...(outcome.detail && { detail: outcome.detail }), started_at: now, finished_at: now,
     }] };
   }
 
@@ -1012,9 +1034,16 @@ export class WishBridge {
     const intent = this.pendingNewSessions[key];
     if (intent) {
       const first = b.receipts[0];
-      if (first?.state === 'rejected') {
+      if (first?.kind === 'start' && first.state === 'rejected') {
         this.attached.delete(b.threadId);
         delete this.pendingBindings[key];
+        b.bindingReady = false;
+        delete b.priorArchiveId;
+        const failed = Object.assign(b, { binding_key: key, retiredAt: new Date().toISOString(),
+          retirement_kind: 'failed-new-session' as const, replacement_reason: firstTurnRejectionReason, handoffArchiveId: null });
+        this.retiredBindings.push(failed);
+        intent.firstTurnFailure = { threadId: b.threadId, reason: firstTurnRejectionReason };
+        intent.automaticHandoff = false;
         return;
       }
       if (first?.kind !== 'start' || first.state !== 'acknowledged' || !first.turnId) return;
@@ -1026,9 +1055,11 @@ export class WishBridge {
     if (!b.bindingReady && (!status || active(status))) return;
     const previous = this.bindings[key];
     const retiring = b.bindingReady ? previous : b;
+    const replacementReason = intent?.replacementReason ?? (b.bindingReady ? intent?.handoff?.reason : undefined);
     // Keep the actual object: live callbacks, subscriptions and interrupts refer to it.
     if (retiring) Object.assign(retiring, { binding_key: key, retiredAt: new Date().toISOString(), retirement_kind: intent?.replacementReason ? 'failed-empty' : b.bindingReady ? 'new-session' : 'failed-new-session',
-      ...(intent?.replacementReason && { replacement_reason: intent.replacementReason }) });
+      handoffArchiveId: b.bindingReady ? intent?.handoff?.archive_id ?? null : null,
+      ...(replacementReason && { replacement_reason: replacementReason }) });
     delete this.pendingBindings[key];
     if (b.bindingReady) this.bindings[key] = b;
     if (retiring) this.retiredBindings.push(retiring as RetiredBinding);
@@ -1509,7 +1540,8 @@ export class WishBridge {
       pending_callbacks: this.pending(t, t === b ? this.controller : this.auditor).map(([key, c]) => ({ key, method: c.request.method, params: /auth|token/i.test(c.request.method) ? { redacted: true } : c.request.params })),
       ...(b.last_dispatcher && { last_dispatcher: b.last_dispatcher }),
       ...(b.active_wish_peer && { active_wish_peer: b.active_wish_peer }),
-      loop: { enabled: this.loop.enabled, circuit_open: b.loop?.circuit_open ?? null, sentinel: sentinelState(b.loop),
+      loop: { enabled: this.loop.enabled, circuit_open: b.loop?.circuit_open ?? null,
+        circuit_detail: b.loop?.circuit_detail ?? null, sentinel: sentinelState(b.loop),
         rework_count: reworkCount(b.loop), wake_count: b.loop?.wake_count ?? 0,
         wake_event_id: b.loop?.wakes?.at(-1)?.packet.event_id ?? null, audit_dispatch: b.loop?.audit_intent ? 'unknown' : null },
       ...(b.release && { release: b.release }),
@@ -1749,7 +1781,10 @@ export class WishBridge {
             if (continuity) {
               await this.assertHandoffSource(key, b, continuity.turnId);
               const loop = b.loop && structuredClone(b.loop);
-              if (loop) delete loop.sentinel;
+              if (loop) {
+                clearLoopPressure(loop);
+                delete loop.trajectory_rollup;
+              }
               Object.assign(fresh, { contract, selection, loop, last_dispatcher: b.last_dispatcher,
                 dispatcher_sequence: b.dispatcher_sequence, dispatch_sequence: b.dispatch_sequence });
             }
@@ -1834,6 +1869,7 @@ export class WishBridge {
               ...(workbench && { selection: { model: workbench.model, reasoningEffort: workbench.reasoningEffort } }),
               ...(steering && { steer_input_sha256: inputDigest(prompt) }) } }) };
           if (intent) {
+            if (workbench?.pluginId) intent.pluginId = workbench.pluginId;
             this.attached.add(b.threadId);
             this.pendingBindings[key] = b;
           }
@@ -1871,15 +1907,18 @@ export class WishBridge {
           } catch (e) {
             if (receipt.state !== 'acknowledged') receipt.state = e instanceof NativeError && !e.uncertain ? 'rejected' : 'unknown';
             if (receipt.state === 'rejected') delete receipt.dispatched;
+            const rejectedFirstTurn = !!intent && receipt.kind === 'start' && receipt.state === 'rejected';
+            const diagnostic = rejectedFirstTurn ? firstTurnRejectionReason : String(e);
             const began = this.runs.get(receipt.runId)?.status;
             if (active(began) && receipt.state !== 'acknowledged') {
-              this.runs.nativeEvent(receipt.runId, { kind: 'error', text: String(e) }, { status: receipt.state === 'unknown' ? 'unknown' : steering ? began : 'failed', error: String(e) });
+              this.runs.nativeEvent(receipt.runId, { kind: 'error', text: diagnostic }, { status: receipt.state === 'unknown' ? 'unknown' : steering ? began : 'failed', error: diagnostic });
             }
             if (receipt.state === 'rejected' && transport instanceof CliAuditClient && transport.hasObservedExit(t.threadId)) delete t.auditPid;
             const blocked = interactionError(e);
             if (blocked) this.notifyBlock(key, b, blocked, 'dispatch');
             if (intent) this.finishPending(b);
             this.save();
+            if (rejectedFirstTurn && workbench) throw new Error(firstTurnRejectionReason);
             if (receipt.state !== 'acknowledged') throw e;
           }
           this.save(); return this.summary(b, t);
