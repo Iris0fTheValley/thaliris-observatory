@@ -1,0 +1,25 @@
+{
+  "amendments": [
+    {
+      "from_version": 0,
+      "id": "A-0001",
+      "path": "amendments/A-0001.md",
+      "recorded_at": "2026-12-20T05:47:51.100585+00:00",
+      "sha256": "532195e456a00da9e0772667f6ba1f4b71c2e86620f6577da76e943212105d42",
+      "summary": "建立Thaliris Observatory 项目身份",
+      "to_version": 1
+    }
+  ],
+  "format": "thaliris-project-identity-v1",
+  "version": 1,
+  "versions": [
+    {
+      "amendment": "A-0001",
+      "path": "versions/v0001.md",
+      "raw_sha256": "c20fbbe1167f4b71f345160f1679d8c155ba3fa681c393b8958514b8daf8c4db",
+      "recorded_at": "2026-12-20T05:47:51.100585+00:00",
+      "sha256": "c20fbbe1167f4b71f345160f1679d8c155ba3fa681c393b8958514b8daf8c4db",
+      "version": 1
+    }
+  ]
+}
